@@ -1,0 +1,55 @@
+name: Bug 反馈 / Bug Report
+description: 报告计算偏差、3D/CAD/Gerber 导出异常、界面交互问题或桌面端故障
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！为了帮助我们快速定位并复现问题，请尽量填写以下信息。
+        如方便，建议在软件右上角 **「交付签核包 → 故障诊断包 .JSON」** 导出脱敏诊断包，或附上复现用的 `.rfproj.json` 工程文件。
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 问题发生的阶段 / 模块
+      options:
+        - "① 综合与实时调谐（多项式 / 耦合矩阵 / 双工器 / 频标 / Smith）"
+        - "② 物理尺寸与 3D 建模（同轴 / 微带 / SIW / 波导 / 介质 / 带阻）"
+        - "③ 全波 EM 与制造交付（HFSS pyAEDT / openEMS / Palace / STEP / DXF / Gerber / BOM）"
+        - "④ 实测诊断与 CAT 调谐（CME / 色散 CME / VNA / CAT）"
+        - "⑤ 可靠性与容差（TDR / 蒙特卡洛 / 灵敏度 / 寄生模 / 功率 / 温漂）"
+        - "桌面端打包与运行（Tauri v2 / 绿色版 / 安装启动）"
+        - "其他"
+    validations:
+      required: true
+  - type: input
+    id: filter_spec
+    attributes:
+      label: 滤波器参数摘要（工艺族 / 拓扑 / 阶数 / 频段）
+      placeholder: "例如：同轴腔体 / CQ / N=6 / f0=2400 MHz / BW=100 MHz / RL=20 dB"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: |
+        1. 进入阶段 ...
+        2. 修改参数 ...
+        3. 点击按钮 ...
+        4. 实际结果 vs 期望结果：
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境
+      placeholder: |
+        - 操作系统：Windows 11 / macOS / Linux
+        - 运行方式：Tauri 桌面端 / 绿色包 / 本地源码 (`dev.ps1`)
+        - 可选联动软件版本（如涉及）：Ansys AEDT / openEMS / Palace / VNA 型号
+  - type: textarea
+    id: attachments
+    attributes:
+      label: 截图、日志或工程文件（可直接拖拽上传）
+      description: 建议上传脱敏的「故障诊断包 .JSON」、`.rfproj.json`、`.s2p` 或界面截图。

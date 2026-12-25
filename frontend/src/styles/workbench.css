@@ -1,0 +1,1213 @@
+/* ======================================================================
+   V4 Shell Chrome: 38px TopBar + 30px ContextBar + 20px StatusBar = 88px
+   Wrapped in @layer components so Tailwind v4 @layer utilities always win.
+   ====================================================================== */
+@layer components {
+.rf-tb {
+  height: 38px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  background: var(--s1);
+  border-bottom: 1px solid var(--ln);
+  min-width: 0;
+}
+
+.rf-ctx {
+  height: 30px;
+  flex: none;
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 0 8px;
+  background: var(--s1);
+  border-bottom: 1px solid var(--ln);
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.rf-sb {
+  height: 20px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 8px;
+  background: var(--s1);
+  border-top: 1px solid var(--ln);
+  font: 10px / 20px var(--mono);
+  color: var(--t3);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.rf-vsep {
+  width: 1px;
+  height: 16px;
+  background: var(--ln);
+  flex: none;
+  align-self: center;
+}
+
+/* V6 Segmented 5-Workspace Lifecycle Bar & Segmented Controls */
+.rf-wsnav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--s0);
+  border: 1px solid var(--ln2);
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.rf-wsnav::-webkit-scrollbar {
+  display: none;
+}
+
+@media (min-width: 1200px) {
+  .rf-wsnav {
+    flex: 0 0 auto;
+    overflow-x: visible;
+  }
+}
+
+@media (max-width: 1380px) {
+  .rf-tb {
+    gap: 6px;
+    padding: 0 6px;
+  }
+  .rf-lnb {
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 3px;
+  }
+  .rf-kpi {
+    padding: 0 6px;
+  }
+}
+
+@media (max-width: 1120px) {
+  .rf-tb {
+    gap: 5px;
+    padding: 0 6px;
+  }
+  .rf-lnb {
+    padding: 0 5.5px;
+    font-size: 11px;
+    gap: 3px;
+  }
+}
+
+  .rf-seg {
+    display: inline-flex;
+    align-items: center;
+    align-self: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 5px;
+    background: var(--s0);
+    border: 1px solid var(--ln2);
+    flex: none;
+  }
+  .rf-seg button {
+    height: 19px;
+    padding: 0 7px;
+    border-radius: 3.5px;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--t2);
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .rf-seg button:hover {
+    color: var(--t0);
+  }
+  .rf-seg button.on {
+    background: var(--ac-s);
+    color: var(--ac-tx);
+    box-shadow: inset 0 0 0 1px var(--ac-l);
+    font-weight: 600;
+  }
+
+/* Lineage Stage Buttons in TopBar */
+.rf-lnb {
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  padding: 0 8px;
+  border-radius: 4px;
+  color: var(--t2);
+  font-weight: 500;
+  font-size: 11.5px;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+  cursor: pointer;
+}
+.rf-lnb:hover {
+  color: var(--t0);
+  background: var(--s2);
+}
+.rf-lnb.on {
+  background: var(--ac-s);
+  color: var(--ac-tx);
+  border-color: var(--ac-l);
+  font-weight: 600;
+}
+.rf-lnb .no {
+  font: 600 10px var(--mono);
+  color: var(--t3);
+}
+.rf-lnb.on .no {
+  color: var(--ac);
+}
+.rf-lst {
+  font: 600 10px var(--mono);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.rf-lst.ok {
+  color: var(--ok);
+}
+.rf-lst.stale {
+  color: var(--wa);
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--wa-s);
+  box-shadow: inset 0 0 0 1px var(--wa-l);
+}
+
+/* Inline KPI Strip (no heavy boxes) */
+.rf-kpi {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 0 8px;
+  border-left: 1px solid var(--ln);
+  white-space: nowrap;
+}
+.rf-kpi span {
+  color: var(--t3);
+  font-size: 10.5px;
+}
+.rf-kpi b {
+  font: 600 11.5px var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.rf-mpill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font: 600 10.5px var(--mono);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.rf-mpill.ok {
+  color: var(--ok);
+  background: var(--ok-s);
+  box-shadow: inset 0 0 0 1px var(--ok-l);
+}
+.rf-mpill.bad {
+  color: var(--er);
+  background: var(--er-s);
+  box-shadow: inset 0 0 0 1px var(--er-l);
+}
+.rf-mpill.warn {
+  color: var(--wa);
+  background: var(--wa-s);
+  box-shadow: inset 0 0 0 1px var(--wa-l);
+}
+
+/* Command Palette Search Pill */
+.rf-kpill {
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--ln2);
+  background: var(--s0);
+  color: var(--t3);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.12s, color 0.12s;
+}
+.rf-kpill:hover {
+  border-color: var(--ac-l);
+  color: var(--t1);
+}
+
+/* Unified 24px Button System (90/8/2 discipline) */
+  .rf-btn {
+    height: var(--h-ctl);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 0 9px;
+    border-radius: var(--r);
+    border: 1px solid var(--ln2);
+    background: var(--s2);
+    color: var(--t1);
+    white-space: nowrap;
+    font-weight: 500;
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .rf-btn:hover:not(:disabled) {
+    border-color: var(--ln3);
+    color: var(--t0);
+    background: var(--s4);
+  }
+  .rf-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+  .rf-btn.pri {
+    background: var(--pri-bg);
+    border-color: var(--pri-bd);
+    color: var(--pri-tx);
+    font-weight: 600;
+  }
+  .rf-btn.pri:hover:not(:disabled) {
+    background: var(--pri-bg-hover);
+    border-color: var(--ac);
+    color: var(--pri-tx);
+  }
+  .rf-btn.acc,
+  .rf-btn.on {
+    background: var(--ac-s);
+    border-color: var(--ac-l);
+    color: var(--ac-tx);
+  }
+  .rf-btn.acc:hover:not(:disabled),
+  .rf-btn.on:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.2);
+    color: var(--ac-tx);
+  }
+  .rf-btn.ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--t2);
+  }
+  .rf-btn.ghost:hover:not(:disabled) {
+    background: var(--s3);
+    border-color: var(--ln2);
+    color: var(--t0);
+  }
+  .rf-btn.ok {
+    color: var(--ok);
+    border-color: var(--ok-l);
+    background: var(--ok-s);
+  }
+  .rf-btn.warn {
+    color: var(--wa);
+    border-color: var(--wa-l);
+    background: var(--wa-s);
+  }
+  .rf-btn.danger {
+    color: var(--er);
+    border-color: var(--er-l);
+    background: transparent;
+  }
+  .rf-btn.icon {
+    width: var(--h-ctl);
+    padding: 0;
+  }
+  .rf-btn.sm {
+    height: 20px;
+    padding: 0 7px;
+    font-size: 11px;
+    gap: 4px;
+  }
+  .rf-btn.sm.icon {
+    width: 20px;
+    padding: 0;
+  }
+
+  /* Context Bar Underline Tabs & Stepper */
+  .rf-tab {
+    padding: 0 9px;
+    color: var(--t2);
+    border-bottom: 2px solid transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 500;
+    font-size: 12px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: color 0.12s, border-color 0.12s;
+  }
+  .rf-tab:hover {
+    color: var(--t0);
+  }
+  .rf-tab.on {
+    color: var(--t0);
+    border-bottom-color: var(--ac);
+  }
+
+.rf-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 9px;
+  color: var(--t2);
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.rf-step:hover {
+  color: var(--t0);
+}
+.rf-step .sn {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font: 600 10px var(--mono);
+  border: 1px solid var(--ln3);
+  color: var(--t2);
+}
+.rf-step.done .sn {
+  background: var(--ok-s);
+  border-color: var(--ok-l);
+  color: var(--ok);
+}
+.rf-step.on {
+  color: var(--t0);
+  border-bottom-color: var(--ac);
+}
+.rf-step.on .sn {
+  background: var(--ac);
+  border-color: var(--ac);
+  color: var(--pri-tx);
+}
+
+/* Closed-loop Chain & HFSS Companion Pill */
+.rf-chain {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--t3);
+  white-space: nowrap;
+  align-self: center;
+}
+.rf-chain span {
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--ln2);
+  line-height: 17px;
+}
+.rf-chain span.on {
+  color: var(--ok-tx);
+  border-color: var(--ok-l);
+  background: var(--ok-s);
+}
+.rf-chain span.cur {
+  color: var(--ac-tx);
+  border-color: var(--ac-l);
+  background: var(--ac-s);
+}
+.rf-pill {
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 9px;
+  border-radius: 11px;
+  border: 1px solid var(--ln2);
+  background: var(--s2);
+  color: var(--t1);
+  font-size: 11px;
+  white-space: nowrap;
+  align-self: center;
+  cursor: pointer;
+}
+.rf-pill:hover {
+  border-color: var(--ac-l);
+}
+.rf-pill.warn {
+  border-color: var(--wa-l);
+}
+.rf-pill.run {
+  border-color: var(--ac-l);
+  background: var(--ac-s);
+}
+
+/* Panels, Headers, Inspectors, Accordions */
+  .rf-panel {
+    background: var(--s2);
+    border: 1px solid var(--ln);
+    border-radius: 7px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .rf-ph {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 7px 0 10px;
+    height: 28px;
+    border-bottom: 1px solid var(--ln);
+    flex: none;
+    min-width: 0;
+    background: var(--s2);
+  }
+  .rf-ph b {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--t0);
+    white-space: nowrap;
+  }
+  .rf-pnh {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 6px 0 10px;
+    height: 30px;
+    border-bottom: 1px solid var(--ln);
+    flex: none;
+    background: var(--s2);
+  }
+  .rf-pnh b {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--t0);
+  }
+  .rf-pnf {
+    flex: none;
+    border-top: 1px solid var(--ln);
+    padding: 7px 10px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    background: var(--s2);
+  }
+
+.rf-insp {
+  width: 100%;
+  min-width: 0;
+  flex: none;
+  border-right: 1px solid var(--ln);
+  background: var(--s2);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.rf-spec-pane,
+.rf-split-lg {
+  width: 100%;
+  min-width: 0;
+  flex: none;
+}
+@media (min-width: 768px) {
+  .rf-insp.rf-insp-md {
+    width: var(--pane-w, 276px);
+  }
+}
+@media (min-width: 1024px) {
+  .rf-insp.rf-insp-lg {
+    width: var(--pane-w, 320px);
+  }
+  .rf-spec-pane {
+    width: var(--pane-w, 268px);
+  }
+  .rf-split-lg {
+    width: var(--pane-w, 50%);
+  }
+  .rf-step5-row {
+    height: var(--stage-h, 370px);
+  }
+}
+
+.rf-acc {
+  border-bottom: 1px solid var(--ln);
+}
+.rf-acc-h {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  font-weight: 600;
+  font-size: 11.5px;
+  color: var(--t1);
+  cursor: pointer;
+  user-select: none;
+  text-align: left;
+}
+.rf-acc-h:hover {
+  color: var(--t0);
+}
+.rf-acc-b {
+  padding: 0 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+/* Inputs, Tags, Segmented Controls, KPI Cards, Banners, Tables */
+  .rf-inp {
+    height: var(--h-ctl);
+    background: var(--s0);
+    border: 1px solid var(--ln2);
+    border-radius: var(--r);
+    padding: 0 7px;
+    color: var(--t0);
+    font: 11.5px var(--mono);
+    font-variant-numeric: tabular-nums;
+    width: 100%;
+    min-width: 0;
+    outline: none;
+  }
+  .rf-inp:hover {
+    border-color: var(--ln3);
+  }
+  .rf-inp:focus {
+    border-color: var(--ac);
+    box-shadow: 0 0 0 2px var(--ac-s);
+  }
+  select.rf-inp {
+    font-family: var(--sans);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .rf-inp.sm {
+    height: 20px;
+    font-size: 11px;
+    padding: 0 5px;
+  }
+
+.rf-nf {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 108px;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+}
+.rf-nf .lab {
+  color: var(--t2);
+  font-size: 11.5px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rf-cardsel {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+.rf-cardsel button {
+  border: 1px solid var(--ln2);
+  border-radius: 6px;
+  padding: 6px 7px;
+  text-align: left;
+  background: var(--s0);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+.rf-cardsel button:hover {
+  border-color: var(--ln3);
+}
+.rf-cardsel button.on {
+  border-color: var(--ac-l);
+  background: var(--ac-s);
+}
+
+  .rf-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 4px;
+    font-size: 10px;
+    color: var(--t2);
+    border: 1px solid var(--ln2);
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  .rf-tag.cy,
+  .rf-tag.ac {
+    color: var(--ac-tx);
+    border-color: var(--ac-l);
+    background: var(--ac-s);
+  }
+  .rf-tag.em,
+  .rf-tag.ok {
+    color: var(--ok-tx);
+    border-color: var(--ok-l);
+    background: var(--ok-s);
+  }
+  .rf-tag.am,
+  .rf-tag.warn,
+  .rf-tag.wa {
+    color: var(--wa-tx);
+    border-color: var(--wa-l);
+    background: var(--wa-s);
+  }
+  .rf-tag.ro,
+  .rf-tag.bad,
+  .rf-tag.er {
+    color: var(--er-tx);
+    border-color: var(--er-l);
+    background: var(--er-s);
+  }
+
+.rf-kstrip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px;
+}
+.rf-kc {
+  background: var(--s2);
+  border: 1px solid var(--ln);
+  border-radius: 7px;
+  padding: 5px 9px;
+  min-width: 0;
+}
+.rf-kc span {
+  display: block;
+  color: var(--t3);
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rf-kc b {
+  font: 600 13.5px var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.rf-kc small {
+  color: var(--t3);
+  font: 10px var(--mono);
+  margin-left: 3px;
+}
+
+.rf-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid;
+  font-size: 11.5px;
+  flex-wrap: wrap;
+}
+.rf-banner.ok {
+  border-color: var(--ok-l);
+  background: var(--ok-s);
+  color: var(--ok-tx);
+}
+.rf-banner.warn {
+  border-color: var(--wa-l);
+  background: var(--wa-s);
+  color: var(--wa-tx);
+}
+.rf-banner.info {
+  border-color: var(--ln3);
+  background: var(--s3);
+  color: var(--t1);
+}
+.rf-banner.bad {
+  border-color: var(--er-l);
+  background: var(--er-s);
+  color: var(--er-tx);
+}
+
+.rf-trc {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+}
+.rf-trc button {
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  color: var(--t3);
+  border: 1px solid var(--ln2);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.rf-trc button.on {
+  color: var(--t1);
+  background: var(--s3);
+}
+
+.rf-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.rf-tbl th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--t3);
+  font-size: 10.5px;
+  padding: 5px 7px;
+  border-bottom: 1px solid var(--ln);
+  white-space: nowrap;
+  position: sticky;
+  top: 0;
+  background: var(--s2);
+  z-index: 1;
+}
+.rf-tbl td {
+  padding: 5px 7px;
+  border-bottom: 1px solid var(--ln);
+  white-space: nowrap;
+}
+.rf-tbl td.wrap {
+  white-space: normal;
+  word-break: break-word;
+}
+.rf-tbl.compact th,
+.rf-tbl.compact td {
+  padding: 4px 3px;
+  font-size: 10.5px;
+}
+.rf-tbl td.n,
+.rf-tbl th.n {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.rf-tbl tbody tr:hover td {
+  background: rgba(56, 189, 248, 0.04);
+}
+.rf-tbl tbody tr.hl td {
+  background: rgba(56, 189, 248, 0.1);
+}
+.rf-tbl tbody tr.hl td:first-child {
+  box-shadow: inset 2px 0 0 var(--ac);
+}
+
+/* Right-side sliding HFSS Companion Drawer (.xd) — sits cleanly between 68px chrome & 20px statusbar */
+.rf-xd {
+  position: fixed;
+  right: 0;
+  top: 68px;
+  bottom: 20px;
+  width: 400px;
+  max-width: 92vw;
+  z-index: 40;
+  background: var(--s2);
+  border-left: 1px solid var(--ln3);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+}
+
+/* V7 Semantic Interactive Surfaces, 3D HUD & Collapsed Vertical Rail */
+.rf-hover-row {
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.rf-hover-row:hover {
+  background-color: var(--s-hover);
+}
+.rf-card-btn {
+  border-radius: 8px;
+  border: 1px solid var(--ln);
+  background: var(--s0);
+  color: var(--t0);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, transform 80ms ease;
+}
+.rf-card-btn:hover:not(:disabled) {
+  border-color: var(--ac-l);
+  background: var(--s3);
+}
+.rf-card-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.rf-3d-hud {
+  background: var(--vp3d-hud-bg);
+  border: 1px solid var(--vp3d-hud-bd);
+  color: var(--vp3d-hud-tx);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
+}
+.rf-3d-hud-btn {
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--vp3d-hud-tx);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.rf-3d-hud-btn:hover {
+  background: var(--s-hover);
+}
+.rf-3d-hud-btn.on {
+  background: var(--ac-s);
+  color: var(--ac-tx);
+  box-shadow: inset 0 0 0 1px var(--ac-l);
+  font-weight: 600;
+}
+.rf-3d-hud-btn.warn-on {
+  background: var(--wa-s);
+  color: var(--wa-tx);
+  box-shadow: inset 0 0 0 1px var(--wa-l);
+  font-weight: 600;
+}
+.rf-3d-hud-btn.err-on {
+  background: var(--er-s);
+  color: var(--er-tx);
+  box-shadow: inset 0 0 0 1px var(--er-l);
+  font-weight: 600;
+}
+.rf-3d-hud-muted {
+  color: var(--vp3d-hud-muted);
+}
+
+.rf-collapsed-rail {
+  width: 36px;
+  flex: none;
+  background: var(--s1);
+  border-left: 1px solid var(--ln);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 4px;
+  gap: 8px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.rf-collapsed-rail:hover {
+  background: var(--s4);
+}
+.rf-collapsed-rail .vlabel {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ac-tx);
+  letter-spacing: 0.08em;
+}
+
+/* Theme-aware overrides for React Flow controls (high specificity, zero !important) */
+html .react-flow .react-flow__controls .react-flow__controls-button {
+  background-color: var(--s2);
+  border-color: var(--ln2);
+  color: var(--t1);
+}
+html .react-flow .react-flow__controls .react-flow__controls-button:hover {
+  background-color: var(--s4);
+}
+
+/* ======================================================================
+   V5.1 Flagship Primitives: Dual Metal Swatches, Scrub Fields, DFM Bar,
+   3-Tab Live Tuning Rack & Zero-Scroll EM Workbench
+   ====================================================================== */
+.rf-msw {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 4px 2px;
+  border-radius: 5px;
+  border: 1px solid var(--ln2);
+  background: var(--s0);
+  color: var(--t2);
+  font-size: 10px;
+  cursor: pointer;
+  transition: border-color 120ms, background-color 120ms, color 120ms;
+}
+.rf-msw:hover {
+  border-color: var(--ln3);
+  color: var(--t0);
+}
+.rf-msw.on {
+  border-color: var(--ac-l);
+  background: var(--ac-s);
+  color: var(--ac-tx);
+  box-shadow: inset 0 0 0 1px var(--ac-l);
+}
+.rf-msw .chip {
+  width: 18px;
+  height: 8px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+/* Scrubbable numeric field row: [label ew-resize] [Δ badge] [NumericInput + unit] */
+.rf-snf {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--snf-inp-w, 108px);
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  min-width: 0;
+}
+.rf-nf-lab {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--t2);
+  cursor: ew-resize;
+  user-select: none;
+  overflow: hidden;
+  transition: color 120ms;
+}
+.rf-nf-lab:hover,
+.rf-nf-lab.dragging {
+  color: var(--ac);
+}
+.rf-snf-box {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  height: var(--h-ctl);
+  background: var(--s0);
+  border: 1px solid var(--ln2);
+  border-radius: var(--r);
+  padding: 0 6px;
+  gap: 4px;
+  transition: border-color 120ms, box-shadow 120ms;
+}
+.rf-snf-box:hover {
+  border-color: var(--ln3);
+}
+.rf-snf-box:focus-within {
+  border-color: var(--ac);
+  box-shadow: 0 0 0 2px var(--ac-s);
+}
+.rf-snf-box.is-warn,
+.rf-snf-box.is-warn:focus-within,
+.rf-snf-box:has(input[data-validity="warn"]),
+.rf-snf-box:has(input[data-validity="warn"]):focus-within {
+  border-color: var(--wa);
+  border-style: dashed;
+  box-shadow: 0 0 0 2px var(--wa-s);
+}
+.rf-snf-box.is-error,
+.rf-snf-box.is-error:focus-within,
+.rf-snf-box:has(input[data-validity="error"]),
+.rf-snf-box:has(input[data-validity="error"]):focus-within {
+  border-color: var(--er);
+  box-shadow: 0 0 0 2px var(--er-s);
+}
+.rf-snf-box.is-disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+html body .rf-snf-box input,
+html body .rf-snf-box input.rf-input {
+  flex: 1 1 0%;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+  color: var(--t0);
+  font: 11.5px var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  outline: none;
+}
+.rf-snf-unit {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--t3);
+  user-select: none;
+  white-space: nowrap;
+}
+.rf-nf-delta {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--ac-s);
+  color: var(--ac-tx);
+  border: 1px solid var(--ac-l);
+  white-space: nowrap;
+}
+
+/* Single-line docked DFM engineering lint bar */
+.rf-dfm {
+  flex: none;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 10px;
+  background: var(--s1);
+  border-top: 1px solid var(--ln);
+}
+
+/* Segmented rack tabs (Step 5 Live Tuning Rack) */
+.rf-rseg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--s0);
+  border: 1px solid var(--ln);
+}
+.rf-rseg button {
+  height: 24px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--t2);
+  cursor: pointer;
+  transition: background-color 120ms, color 120ms;
+}
+.rf-rseg button:hover {
+  color: var(--t0);
+}
+.rf-rseg button.on {
+  background: var(--ac-s);
+  color: var(--ac-tx);
+  box-shadow: inset 0 0 0 1px var(--ac-l);
+  font-weight: 600;
+}
+
+/* Cleanroom Light scrollbar & slider fine-tuning (all component surfaces use semantic CSS variables directly — zero !important overrides) */
+html[data-theme="light"] ::-webkit-scrollbar-thumb {
+  background: #b9c8dc;
+}
+html[data-theme="light"] ::-webkit-scrollbar-thumb:hover {
+  background: #8fa6c2;
+}
+html[data-theme="light"] input[type="range"]::-webkit-slider-thumb {
+  background: #ffffff;
+  border-color: var(--ac);
+}
+
+/* Draggable adaptive split-pane resizer (V4/V5.1 Opus-style IDE divider) */
+.rf-splitter {
+  flex: none;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  user-select: none;
+  touch-action: none;
+  z-index: 20;
+  transition: background 120ms ease;
+}
+.rf-splitter-h {
+  width: 8px;
+  cursor: col-resize;
+}
+.rf-splitter-v {
+  height: 8px;
+  cursor: row-resize;
+}
+.rf-splitter::before {
+  content: '';
+  position: absolute;
+  background: var(--ln);
+  transition: background 120ms ease, box-shadow 120ms ease;
+}
+.rf-splitter-h::before {
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+}
+.rf-splitter-v::before {
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  transform: translateY(-50%);
+}
+.rf-splitter:hover::before,
+.rf-splitter.dragging::before {
+  background: var(--ac);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.55);
+}
+.rf-splitter-h:hover::before,
+.rf-splitter-h.dragging::before {
+  width: 2px;
+}
+.rf-splitter-v:hover::before,
+.rf-splitter-v.dragging::before {
+  height: 2px;
+}
+.rf-splitter-grip {
+  position: relative;
+  border-radius: 999px;
+  background: var(--ln3);
+  opacity: 0.45;
+  transition: opacity 120ms ease, background 120ms ease, transform 120ms ease;
+}
+.rf-splitter-h .rf-splitter-grip {
+  width: 2px;
+  height: 28px;
+}
+.rf-splitter-v .rf-splitter-grip {
+  width: 28px;
+  height: 2px;
+}
+.rf-splitter:hover .rf-splitter-grip,
+.rf-splitter.dragging .rf-splitter-grip,
+.rf-splitter:focus-visible .rf-splitter-grip {
+  opacity: 1;
+  background: var(--ac);
+}
+.rf-splitter:focus-visible {
+  outline: 2px solid var(--ac);
+  outline-offset: -1px;
+  background: var(--ac-s);
+}
+}
+

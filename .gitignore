@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/src-tauri/target/
+frontend/src-tauri/gen/schemas/
+*.tsbuildinfo
+*.local
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Project outputs
+*.s2p
+*.s3p
+*.step
+*.msh
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.zip
+exports/
+projects/
+logs/
+dist_pkg/
+build_pkg/
+solvers/
+frontend/src-tauri/resources/rf-filter-backend/*
+!frontend/src-tauri/resources/rf-filter-backend/.gitkeep
+frontend/src-tauri/resources/solvers/*
+!frontend/src-tauri/resources/solvers/.gitkeep

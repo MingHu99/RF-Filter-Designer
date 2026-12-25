@@ -1,0 +1,1639 @@
+"""Local Open-Source 3D EM Solver Runner (openEMS FDTD + AWS Palace FEM / Gmsh) — Wave B2.
+
+Provides:
+  * Executable capability probing (`shutil.which` + Python `CSXCAD`/`openEMS` binding check)
+  * Strict filter_kind allowlist & isolated, path-traversal/symlink-proof job workspaces
+  * Thread-safe asynchronous execution of openEMS or Gmsh(MSH2)+Palace with persistent `status.json`
+  * Mandatory `.s2p` output verification upon completion (never falsely marks silent no-ops completed)
+"""
+
+from __future__ import annotations
+
+import csv
+import importlib.util
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+
+from bridge_em.geometry_3d import Filter3DModel, export_step_string
+from bridge_em.hfss_scripts import build_openems_palace_bundle
+from bridge_em.model_factory import build_model_from_payload
+from bridge_em.primitives_3d import AnnularCylinderPrimitive3D, CylinderPrimitive3D, _make_part
+from bridge_em.solvers import extract_coaxial_port_planes
+
+_JOB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$")
+_VALID_FILTER_KINDS = frozenset(
+    {
+        "coaxial_cavity",
+        "siw_cavity",
+        "microstrip_coupled_line",
+        "microstrip_hairpin",
+        "microstrip_open_loop",
+        "microstrip_interdigital",
+        "microstrip_stub_lc",
+        "microstrip_stepped_lpf",
+        "microstrip_radial_stub",
+        "microstrip_spiral_lc",
+        "waveguide_iris",
+        "waveguide_circular",
+        "bandstop_notch",
+        "dielectric_resonator",
+        "diplexer_manifold",
+    }
+)
+
+
+def get_opensource_jobs_root() -> Path:
+    """Return canonical directory storing isolated openEMS/Palace job runs (overridable via RF_OPENSOURCE_JOBS_DIR)."""
+    env_dir = os.environ.get("RF_OPENSOURCE_JOBS_DIR")
+    if env_dir:
+        root = Path(env_dir).resolve()
+    elif os.environ.get("RF_PROJECTS_DIR"):
+        root = (Path(os.environ["RF_PROJECTS_DIR"]).resolve() / "_opensource_jobs").resolve()
+    elif os.environ.get("RF_DATA_DIR"):
+        root = (Path(os.environ["RF_DATA_DIR"]).resolve() / "projects" / "_opensource_jobs").resolve()
+    elif getattr(sys, "frozen", False) or os.environ.get("RF_OFFLINE_DESKTOP") == "1":
+        if os.name == "nt":
+            base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "RF Filter Designer"
+        else:
+            base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "rf-filter-designer"
+        root = (base / "projects" / "_opensource_jobs").resolve()
+    else:
+        repo_root = Path(__file__).resolve().parents[1]
+        root = (repo_root / "projects" / "_opensource_jobs").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+_WSL_PALACE_CACHE: bool | None = None
+_ACTIVE_JOBS_LOCK = threading.Lock()
+_ACTIVE_JOBS: dict[str, dict[str, Any]] = {}
+_JOB_TLS = threading.local()
+_GMSH_PYTHON_LOCK = threading.Lock()
+
+
+class _JobCancelledError(RuntimeError):
+    """Raised internally when a user requests cancellation of a running openEMS/Palace job."""
+
+
+def _terminate_proc_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a running solver subprocess and any Windows child process tree cleanly."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4.0,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _candidate_solver_roots() -> list[Path]:
+    """Return ordered directories where bundled or user-installed solver binaries may reside."""
+    roots: list[Path] = []
+    env_dir = os.environ.get("RF_SOLVERS_DIR")
+    if env_dir and env_dir.strip():
+        roots.append(Path(env_dir.strip()).resolve())
+    meipass = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and meipass:
+        roots.append((Path(meipass) / "solvers").resolve())
+        exe_parent = Path(sys.executable).resolve().parent
+        roots.append((exe_parent / "solvers").resolve())
+        roots.append((exe_parent.parent / "solvers").resolve())
+    repo_root = Path(__file__).resolve().parents[1]
+    roots.append((repo_root / "solvers").resolve())
+    if os.environ.get("RF_DATA_DIR"):
+        roots.append((Path(os.environ["RF_DATA_DIR"]) / "solvers").resolve())
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            roots.append((Path(local_app) / "RF Filter Designer" / "solvers").resolve())
+            roots.append((Path(local_app) / "com.rffilterdesigner.desktop" / "solvers").resolve())
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            unique.append(r)
+    return unique
+
+
+def _locate_solver_binary(which_name: str, rel_candidates: tuple[str, ...]) -> str | None:
+    """Locate a solver executable from bundled solver directories first, then system PATH."""
+    for root in _candidate_solver_roots():
+        for rel in rel_candidates:
+            cand = root / rel
+            if cand.is_file():
+                return str(cand)
+    return shutil.which(which_name)
+
+
+def _probe_wsl_palace() -> bool:
+    """Return True if Windows WSL2 has `palace` installed on Linux PATH (cached once)."""
+    global _WSL_PALACE_CACHE
+    if _WSL_PALACE_CACHE is not None:
+        return _WSL_PALACE_CACHE
+    if os.name != "nt" or shutil.which("wsl") is None:
+        _WSL_PALACE_CACHE = False
+        return False
+    try:
+        proc = subprocess.run(
+            ["wsl", "-e", "sh", "-lc", "command -v palace >/dev/null 2>&1"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.5,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        _WSL_PALACE_CACHE = proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        _WSL_PALACE_CACHE = False
+    return _WSL_PALACE_CACHE
+
+
+def _win_to_wsl_path(p: Path) -> str:
+    """Convert Windows absolute path ``C:\\foo\\bar`` to WSL ``/mnt/c/foo/bar``."""
+    resolved = str(p.resolve())
+    if len(resolved) >= 2 and resolved[1] == ":":
+        drive = resolved[0].lower()
+        rest = resolved[2:].replace("\\", "/")
+        return f"/mnt/{drive}{rest}"
+    return resolved.replace("\\", "/")
+
+
+def _load_openems_probe_series(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read an openEMS ASCII time-domain probe file (t, val) ignoring '#' comment lines."""
+    ts: list[float] = []
+    vals: list[float] = []
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("%"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            ts.append(float(parts[0]))
+            vals.append(float(parts[1]))
+        except ValueError:
+            continue
+    return np.asarray(ts, dtype=np.float64), np.asarray(vals, dtype=np.float64)
+
+
+def _dft_openems_port_pair(
+    ut_path: Path,
+    it_path: Path,
+    f_sweep: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray | None] | None:
+    """DFT a voltage/current probe pair using each probe's own exact Yee timestamps."""
+    if not ut_path.is_file():
+        return None
+    tu, u_vals = _load_openems_probe_series(ut_path)
+    if tu.size < 4:
+        return None
+    dt_u = float(np.median(np.diff(tu)))
+    if not (np.isfinite(dt_u) and dt_u > 0.0):
+        return None
+    uf = (np.exp(-2j * np.pi * np.outer(f_sweep, tu)) * dt_u) @ u_vals
+    if not it_path.is_file():
+        return uf, None
+    ti, i_vals = _load_openems_probe_series(it_path)
+    if ti.size < 4:
+        return uf, None
+    dt_i = float(np.median(np.diff(ti)))
+    if not (np.isfinite(dt_i) and dt_i > 0.0):
+        return uf, None
+    if_vec = (np.exp(-2j * np.pi * np.outer(f_sweep, ti)) * dt_i) @ i_vals
+    return uf, if_vec
+
+
+def convert_openems_probes_to_s2p(
+    job_dir: Path,
+    *,
+    f_start_hz: float,
+    f_stop_hz: float,
+    num_points: int = 201,
+    z0_ohm: float = 50.0,
+) -> Path | None:
+    """Compute full multi-port Touchstone .s2p/.s3p from native openEMS.exe port probes via DFT."""
+    z0_val = max(1.0, float(z0_ohm))
+    f_sweep = np.linspace(float(f_start_hz), float(f_stop_hz), max(11, int(num_points)))
+
+    # 1. Preferred full multi-port excitation path: port_p{exc}_ut{r} / port_p{exc}_it{r}
+    exc_ports: list[int] = []
+    for k in range(1, 5):
+        if (job_dir / f"port_p{k}_ut{k}").is_file() and (job_dir / f"port_p{k}_it{k}").is_file():
+            exc_ports.append(k)
+        else:
+            break
+    if len(exc_ports) >= 2:
+        n_ports = len(exc_ports)
+        s_mat = np.zeros((f_sweep.size, n_ports, n_ports), dtype=np.complex128)
+        for c_idx in exc_ports:
+            exc_pair = _dft_openems_port_pair(
+                job_dir / f"port_p{c_idx}_ut{c_idx}",
+                job_dir / f"port_p{c_idx}_it{c_idx}",
+                f_sweep,
+            )
+            if exc_pair is None or exc_pair[1] is None:
+                return None
+            uf_c, if_c = exc_pair
+            u_inc_c = 0.5 * (uf_c + z0_val * if_c)
+            denom_c = np.where(np.abs(u_inc_c) > 1e-18, u_inc_c, 1e-18 + 0j)
+            for r_idx in exc_ports:
+                resp_pair = _dft_openems_port_pair(
+                    job_dir / f"port_p{c_idx}_ut{r_idx}",
+                    job_dir / f"port_p{c_idx}_it{r_idx}",
+                    f_sweep,
+                )
+                if resp_pair is None:
+                    s_rc = np.zeros(f_sweep.size, dtype=np.complex128)
+                else:
+                    uf_r, if_r = resp_pair
+                    if if_r is not None:
+                        s_rc = (0.5 * (uf_r - z0_val * if_r)) / denom_c
+                    else:
+                        s_rc = uf_r / denom_c
+                s_abs = np.abs(s_rc)
+                s_rc = np.where(s_abs > 1.0, s_rc / np.maximum(s_abs, 1e-18), s_rc)
+                s_mat[:, r_idx - 1, c_idx - 1] = s_rc
+
+        if n_ports == 3:
+            lines = [
+                "! openEMS native full 3-port FDTD output (multi-excitation XML + STL solver)",
+                f"# MHz S RI R {z0_val:g}",
+            ]
+            for k_f, f_hz in enumerate(f_sweep):
+                s11, s12, s13 = s_mat[k_f, 0, 0], s_mat[k_f, 0, 1], s_mat[k_f, 0, 2]
+                s21, s22, s23 = s_mat[k_f, 1, 0], s_mat[k_f, 1, 1], s_mat[k_f, 1, 2]
+                s31, s32, s33 = s_mat[k_f, 2, 0], s_mat[k_f, 2, 1], s_mat[k_f, 2, 2]
+                lines.append(
+                    f"{f_hz / 1e6:.6f} {s11.real:.6e} {s11.imag:.6e} "
+                    f"{s12.real:.6e} {s12.imag:.6e} {s13.real:.6e} {s13.imag:.6e}"
+                )
+                lines.append(
+                    f"           {s21.real:.6e} {s21.imag:.6e} "
+                    f"{s22.real:.6e} {s22.imag:.6e} {s23.real:.6e} {s23.imag:.6e}"
+                )
+                lines.append(
+                    f"           {s31.real:.6e} {s31.imag:.6e} "
+                    f"{s32.real:.6e} {s32.imag:.6e} {s33.real:.6e} {s33.imag:.6e}"
+                )
+            s3p_out = job_dir / "openems_result.s3p"
+            s3p_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return s3p_out
+
+        lines = [
+            "! openEMS native full 2-port FDTD output (multi-excitation XML + STL solver)",
+            f"# MHz S RI R {z0_val:g}",
+        ]
+        for k_f, f_hz in enumerate(f_sweep):
+            s11, s21 = s_mat[k_f, 0, 0], s_mat[k_f, 1, 0]
+            s12, s22 = s_mat[k_f, 0, 1], s_mat[k_f, 1, 1]
+            lines.append(
+                f"{f_hz / 1e6:.6f} {s11.real:.6e} {s11.imag:.6e} {s21.real:.6e} {s21.imag:.6e} "
+                f"{s12.real:.6e} {s12.imag:.6e} {s22.real:.6e} {s22.imag:.6e}"
+            )
+        s2p_out = job_dir / "openems_result.s2p"
+        s2p_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return s2p_out
+
+    # 2. Legacy single-port excitation fallback (port_ut1/it1 .. port_ut3/it3)
+    ut1_p = job_dir / "port_ut1"
+    it1_p = job_dir / "port_it1"
+    ut2_p = job_dir / "port_ut2"
+    it2_p = job_dir / "port_it2"
+    pair1 = _dft_openems_port_pair(ut1_p, it1_p, f_sweep)
+    if pair1 is None or pair1[1] is None:
+        return None
+    uf1, if1 = pair1
+
+    u1_inc = 0.5 * (uf1 + z0_val * if1)
+    u1_ref = 0.5 * (uf1 - z0_val * if1)
+    denom = np.where(np.abs(u1_inc) > 1e-18, u1_inc, 1e-18 + 0j)
+    s11 = u1_ref / denom
+
+    pair2 = _dft_openems_port_pair(ut2_p, it2_p, f_sweep)
+    if pair2 is None:
+        s21 = np.zeros_like(s11)
+    elif pair2[1] is not None:
+        s21 = (0.5 * (pair2[0] - z0_val * pair2[1])) / denom
+    else:
+        s21 = pair2[0] / denom
+
+    # Clamp numerical edge spikes above unity for clean passive Touchstone output
+    s11_abs = np.abs(s11)
+    s11 = np.where(s11_abs > 1.0, s11 / np.maximum(s11_abs, 1e-18), s11)
+    s21_abs = np.abs(s21)
+    s21 = np.where(s21_abs > 1.0, s21 / np.maximum(s21_abs, 1e-18), s21)
+
+    ut3_p = job_dir / "port_ut3"
+    it3_p = job_dir / "port_it3"
+    if ut3_p.is_file():
+        pair3 = _dft_openems_port_pair(ut3_p, it3_p, f_sweep)
+        if pair3 is None:
+            s31 = np.zeros_like(s11)
+        elif pair3[1] is not None:
+            s31 = (0.5 * (pair3[0] - z0_val * pair3[1])) / denom
+        else:
+            s31 = pair3[0] / denom
+        s31_abs = np.abs(s31)
+        s31 = np.where(s31_abs > 1.0, s31 / np.maximum(s31_abs, 1e-18), s31)
+        lines = [
+            "! openEMS native 3-port FDTD output (legacy Port-1-only excitation fallback)",
+            f"# MHz S RI R {z0_val:g}",
+        ]
+        for f_hz, a, b, c in zip(f_sweep, s11, s21, s31, strict=True):
+            lines.append(
+                f"{f_hz / 1e6:.6f} {a.real:.6e} {a.imag:.6e} {b.real:.6e} {b.imag:.6e} {c.real:.6e} {c.imag:.6e}"
+            )
+            lines.append(f"           {b.real:.6e} {b.imag:.6e} 0.000000e+00 0.000000e+00 0.000000e+00 0.000000e+00")
+            lines.append(f"           {c.real:.6e} {c.imag:.6e} 0.000000e+00 0.000000e+00 0.000000e+00 0.000000e+00")
+        s3p_out = job_dir / "openems_result.s3p"
+        s3p_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return s3p_out
+
+    lines = [
+        "! openEMS native FDTD output (legacy Port-1-only excitation fallback; assumes symmetric S22=S11)",
+        f"# MHz S RI R {z0_val:g}",
+    ]
+    for f_hz, a, b in zip(f_sweep, s11, s21, strict=True):
+        lines.append(
+            f"{f_hz / 1e6:.6f} {a.real:.6e} {a.imag:.6e} {b.real:.6e} {b.imag:.6e} "
+            f"{b.real:.6e} {b.imag:.6e} {a.real:.6e} {a.imag:.6e}"
+        )
+    s2p_out = job_dir / "openems_result.s2p"
+    s2p_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return s2p_out
+
+
+def _run_gmsh_python(geo_path: Path, msh_path: Path) -> str:
+    """Generate MSH2 tetrahedral mesh via bundled Python `gmsh` package when CLI binary is absent."""
+    import gmsh
+
+    with _GMSH_PYTHON_LOCK:
+        gmsh.initialize()
+        try:
+            gmsh.option.setNumber("General.Terminal", 0)
+            gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)
+            gmsh.open(str(geo_path))
+            gmsh.model.mesh.generate(3)
+            gmsh.write(str(msh_path))
+        finally:
+            gmsh.finalize()
+    return f"gmsh-python generated {msh_path.name} ({msh_path.stat().st_size} bytes)"
+
+
+def probe_opensource_capabilities() -> dict[str, Any]:
+    """Check bundled/local openEMS (native CLI or Python), Gmsh (CLI or Python), and AWS Palace (native or WSL2)."""
+    has_csxcad = importlib.util.find_spec("CSXCAD") is not None
+    has_openems_py = importlib.util.find_spec("openEMS") is not None
+    openems_bin = _locate_solver_binary(
+        "openEMS",
+        ("openems/openEMS.exe", "openEMS/openEMS.exe", "openems/bin/openEMS", "openEMS.exe"),
+    )
+    palace_bin = _locate_solver_binary(
+        "palace",
+        ("palace/palace.exe", "palace/bin/palace", "palace.exe"),
+    )
+    gmsh_bin = _locate_solver_binary(
+        "gmsh",
+        ("gmsh/gmsh.exe", "gmsh/bin/gmsh", "gmsh.exe"),
+    )
+    has_gmsh_py = importlib.util.find_spec("gmsh") is not None
+    wsl_palace = False if palace_bin else _probe_wsl_palace()
+    octave_bin = shutil.which("octave-cli") or shutil.which("octave")
+
+    openems_avail = bool((has_csxcad and has_openems_py) or openems_bin)
+    gmsh_avail = bool(gmsh_bin or has_gmsh_py)
+    palace_avail = bool((palace_bin or wsl_palace) and gmsh_avail)
+
+    return {
+        "openems": {
+            "available": openems_avail,
+            "python_bindings": bool(has_csxcad and has_openems_py),
+            "binary": openems_bin,
+            "mode": (
+                "python"
+                if (has_csxcad and has_openems_py and not getattr(sys, "frozen", False))
+                else ("native_cli" if openems_bin else "unavailable")
+            ),
+            "octave_binary": octave_bin,
+        },
+        "palace": {
+            "available": palace_avail,
+            "palace_binary": palace_bin or ("wsl:palace" if wsl_palace else None),
+            "palace_via_wsl": wsl_palace,
+            "gmsh_available": gmsh_avail,
+            "gmsh_python": has_gmsh_py,
+            "gmsh_binary": gmsh_bin,
+        },
+    }
+
+
+def _resolve_job_dir(job_id: str) -> Path:
+    clean = (job_id or "").strip()
+    if not clean or not _JOB_ID_RE.match(clean):
+        raise ValueError(f"Invalid job_id: {job_id!r}")
+    root = get_opensource_jobs_root().resolve()
+    raw_target = root / clean
+    if raw_target.is_symlink():
+        raise ValueError(f"Symlinked job directory is not allowed: {job_id!r}")
+    target = raw_target.resolve()
+    if target.parent != root:
+        raise ValueError(f"Unsafe job path for id {job_id!r}")
+    return target
+
+
+def _write_status_atomic(job_dir: Path, status_obj: dict[str, Any]) -> None:
+    tmp = job_dir / f"status.{uuid.uuid4().hex[:6]}.tmp"
+    payload = json.dumps(status_obj, ensure_ascii=False, indent=2)
+    tmp.write_text(payload, encoding="utf-8")
+    last_err: OSError | None = None
+    for attempt in range(5):
+        try:
+            os.replace(tmp, job_dir / "status.json")
+            return
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.02 * (attempt + 1))
+    tmp.unlink(missing_ok=True)
+    if last_err is not None:
+        raise last_err
+
+
+_DIELECTRIC_SUBSTRINGS = (
+    "ptfe",
+    "teflon",
+    "glass",
+    "bead",
+    "ceramic",
+    "alumina",
+    "quartz",
+    "rogers",
+    "substrate",
+    "diel",
+    "insulator",
+    "support",
+)
+
+
+def _is_air_or_void_part(part: Any) -> bool:
+    """Return True for air/void slot markers (e.g. SIW etched slots) that must NEVER become PEC metal."""
+    mat = str(getattr(part, "material", "") or "").strip().lower()
+    pid = str(getattr(part, "id", "") or "").strip().lower()
+    if mat in ("air", "vacuum", "void"):
+        return True
+    return "siw_cross_slot" in pid or "air_slot" in pid
+
+
+def _is_dielectric_part(part: Any) -> bool:
+    """Return True when a Filter3DModel part is dielectric (never PEC conductor)."""
+    if getattr(part, "category", "") == "substrate":
+        return True
+    mat = str(getattr(part, "material", "") or "").lower()
+    pid = str(getattr(part, "id", "") or "").lower()
+    if "top_load_ceramic" in pid or "top_load_ceramic" in mat or "topload_diel" in pid:
+        return True
+    return any(tok in mat for tok in _DIELECTRIC_SUBSTRINGS) or (
+        ("diel" in pid or "ptfe" in pid or "insulator" in pid or "support" in pid or "puck" in pid)
+        and "pin" not in pid
+        and "barrel" not in pid
+        and "shell" not in pid
+    )
+
+
+def _classify_dielectric_bucket(
+    part: Any,
+    meta: dict[str, Any],
+    geometry_payload: dict[str, Any] | None,
+) -> tuple[str, float, float]:
+    """Map a dielectric part to (bucket_key, er, tan_d) so distinct dielectrics never merge."""
+    mat = str(getattr(part, "material", "") or "").lower()
+    pid = str(getattr(part, "id", "") or "").lower()
+    pl = geometry_payload or {}
+
+    if "top_load_ceramic" in pid or "top_load_ceramic" in mat or "topload_diel" in pid:
+        er = float(meta.get("top_diel_er", pl.get("top_diel_er", 9.8)))
+        tan_d = float(meta.get("top_diel_tan_d", pl.get("top_diel_tan_d", 2.0e-4)))
+        return "top_load_ceramic", er, tan_d
+    if "ceramic" in mat or "puck" in pid:
+        er = float(meta.get("ceramic_er", pl.get("ceramic_er", 36.0)))
+        tan_d = float(meta.get("ceramic_tan_d", pl.get("ceramic_tan_d", 1.0e-4)))
+        return "ceramic", er, tan_d
+    if "quartz" in mat or "support" in pid:
+        er = float(meta.get("support_er", pl.get("support_er", 3.78)))
+        return "quartz_support", er, 2.0e-4
+    # Coaxial feedthrough glass bead or PTFE insulator (check BEFORE generic category=="substrate"
+    # because DR/diplexer port PTFE insulators use category="substrate" for 3D viewer grouping!)
+    if "glass" in mat or "bead" in mat:
+        er = float(meta.get("feedthrough_er", 4.1))
+        return "feedthrough_glass", er, 1.0e-3
+    if (
+        "ptfe" in mat
+        or "teflon" in mat
+        or "insulator" in pid
+        or ("port" in pid and "diel" in pid)
+    ):
+        er = float(meta.get("feedthrough_er", 2.1)) if ("port" in pid and "diel" in pid) else 2.1
+        return "feedthrough_ptfe", er, 2.0e-4
+    if getattr(part, "category", "") == "substrate" or "substrate" in pid or "rogers" in mat:
+        er = float(meta.get("substrate_er", pl.get("substrate_er", 3.55)))
+        tan_d = float(meta.get("substrate_tan_d", pl.get("substrate_tan_d", 0.002)))
+        return "substrate", er, tan_d
+    return "feedthrough_ptfe", 2.1, 2.0e-4
+
+
+def _is_external_decorative_hardware(part: Any, filter_kind: str) -> bool:
+    """Return True for external decorative hardware outside the RF cavity walls.
+
+    Omits un-bored/overhanging external SMA shells (`*_flange`, `*_hex_nut`, `*_barrel`) on
+    coaxial/DR/diplexer filters and decorative fasteners/dowels (`category == 'fastener'`) so
+    open-source EM ports sit flush on the grounded housing bore with zero parasitic exterior cavities.
+    """
+    if filter_kind in ("waveguide_iris", "waveguide_circular"):
+        return getattr(part, "category", "") == "fastener"
+    if filter_kind not in ("coaxial_cavity", "dielectric_resonator", "diplexer_manifold", "bandstop_notch"):
+        return False
+    if getattr(part, "category", "") == "fastener":
+        return True
+    pid = str(getattr(part, "id", "") or "").lower()
+    return ("port" in pid) and pid.endswith(("_flange", "_hex_nut", "_barrel"))
+
+
+def _trim_coax_part_to_housing(
+    part: Any,
+    h_min: tuple[float, float, float],
+    h_max: tuple[float, float, float],
+    *,
+    port_x_limits: dict[str, tuple[float | None, float | None]] | None = None,
+) -> Any:
+    """Trim protruding external coax port dielectric/pin and tuning-screw shafts flush to housing."""
+    pid = str(getattr(part, "id", "") or "").lower()
+    cat = getattr(part, "category", "")
+    is_port_trim = ("port" in pid) and (
+        pid.endswith("_diel")
+        or pid.endswith("_pin")
+        or pid.endswith("_ptfe")
+        or pid.endswith("_ptfe_insulator")
+        or pid.endswith("_feed_pin")
+    )
+    is_screw_trim = cat == "tuning_screw"
+    if not (is_port_trim or is_screw_trim):
+        return part
+    eff_min = list(h_min)
+    eff_max = list(h_max)
+    if is_port_trim and port_x_limits:
+        for p_tag, (px_lo, px_hi) in port_x_limits.items():
+            if p_tag in pid:
+                if px_lo is not None:
+                    eff_min[0] = max(eff_min[0], float(px_lo))
+                if px_hi is not None:
+                    eff_max[0] = min(eff_max[0], float(px_hi))
+                break
+    prims = getattr(part, "primitives", ())
+    if not prims:
+        return part
+    new_prims: list[Any] = []
+    changed = False
+    for pr in prims:
+        if isinstance(pr, (AnnularCylinderPrimitive3D, CylinderPrimitive3D)):
+            ax_idx = {"x": 0, "y": 1, "z": 2}[pr.axis]
+            start = list(pr.center_start)
+            p0 = float(start[ax_idx])
+            p1 = p0 + float(pr.length)
+            c0 = max(float(eff_min[ax_idx]), p0)
+            c1 = min(float(eff_max[ax_idx]), p1)
+            if c1 - c0 <= 0.05:
+                changed = True
+                continue
+            if abs(c0 - p0) > 1e-5 or abs(c1 - p1) > 1e-5:
+                start[ax_idx] = c0
+                changed = True
+                if isinstance(pr, AnnularCylinderPrimitive3D):
+                    new_prims.append(
+                        AnnularCylinderPrimitive3D(
+                            center_start=(start[0], start[1], start[2]),
+                            axis=pr.axis,
+                            length=c1 - c0,
+                            r_inner=pr.r_inner,
+                            r_outer=pr.r_outer,
+                            segments=pr.segments,
+                            dxf_layer=pr.dxf_layer,
+                            dxf_emit=pr.dxf_emit,
+                        )
+                    )
+                else:
+                    new_prims.append(
+                        CylinderPrimitive3D(
+                            center_start=(start[0], start[1], start[2]),
+                            axis=pr.axis,
+                            length=c1 - c0,
+                            radius=pr.radius,
+                            segments=pr.segments,
+                            dxf_layer=pr.dxf_layer,
+                            dxf_emit=pr.dxf_emit,
+                        )
+                    )
+                continue
+        elif is_screw_trim:
+            # Drop external hex locknuts sitting strictly outside the housing lid envelope
+            b_pr = getattr(pr, "bounds_mm", None)
+            if isinstance(b_pr, tuple) and len(b_pr) == 2:
+                if (
+                    float(b_pr[0][2]) >= float(eff_max[2]) - 1e-3
+                    or float(b_pr[1][2]) <= float(eff_min[2]) + 1e-3
+                ):
+                    changed = True
+                    continue
+        new_prims.append(pr)
+    if not changed:
+        return part
+    if not new_prims:
+        return None
+    return _make_part(
+        part_id=part.id,
+        name=part.name,
+        category=part.category,
+        material=part.material,
+        color=part.color,
+        opacity=part.opacity,
+        cutaway_hide=part.cutaway_hide,
+        primitives=new_prims,
+    )
+
+
+def _partition_model_materials(
+    model: Filter3DModel,
+    geometry_payload: dict[str, Any] | None,
+    *,
+    filter_kind: str = "",
+) -> tuple[list[Any], list[dict[str, Any]], tuple[float, float, float] | None, tuple[float, float, float] | None]:
+    """Split Filter3DModel parts strictly into conductor parts and per-material dielectric groups."""
+    metal_parts: list[Any] = []
+    buckets: dict[str, dict[str, Any]] = {}
+    meta = getattr(model, "metadata", {}) or {}
+
+    housing_min: tuple[float, float, float] | None = None
+    housing_max: tuple[float, float, float] | None = None
+    port_x_limits: dict[str, tuple[float | None, float | None]] | None = None
+    if filter_kind in ("coaxial_cavity", "dielectric_resonator", "diplexer_manifold") or (
+        filter_kind == "bandstop_notch" and str(meta.get("style", "coax_notch")) == "coax_notch"
+    ):
+        h_parts = [p for p in model.parts if getattr(p, "category", "") in ("housing", "lid")]
+        if h_parts:
+            housing_min = (
+                min(float(p.bounds_mm[0][0]) for p in h_parts),
+                min(float(p.bounds_mm[0][1]) for p in h_parts),
+                min(float(p.bounds_mm[0][2]) for p in h_parts),
+            )
+            housing_max = (
+                max(float(p.bounds_mm[1][0]) for p in h_parts),
+                max(float(p.bounds_mm[1][1]) for p in h_parts),
+                max(float(p.bounds_mm[1][2]) for p in h_parts),
+            )
+        if filter_kind == "diplexer_manifold" and isinstance(meta.get("port_faces_x_mm"), dict):
+            pfx = meta["port_faces_x_mm"]
+            port_x_limits = {
+                "port1": (float(pfx["port1"]), None) if "port1" in pfx else (None, None),
+                "port2": (None, float(pfx["port2"])) if "port2" in pfx else (None, None),
+                "port3": (None, float(pfx["port3"])) if "port3" in pfx else (None, None),
+            }
+    elif filter_kind == "waveguide_iris" and meta.get("port_x_min_mm") is not None and meta.get("port_x_max_mm") is not None:
+        wg_a = float(meta.get("a_mm", 22.86))
+        wg_b = float(meta.get("b_mm", 10.16))
+        wg_tw = max(0.4, float(meta.get("wall_thickness_mm", 1.6)))
+        if str(meta.get("layout", "inline")) == "u_folded":
+            wg_ti = max(0.2, float(meta.get("iris_thickness_mm", 2.0)))
+            y_half_env = wg_a + 0.5 * wg_ti + 0.5 * wg_tw
+            # Folded waveguide has both ports on -X (port_x_min_mm) and solid turnaround end wall at port_x_max_mm
+            housing_min = (float(meta["port_x_min_mm"]), -y_half_env, -0.5 * wg_tw)
+            housing_max = (float(meta["port_x_max_mm"]) - 0.5 * wg_tw, +y_half_env, wg_b + 0.5 * wg_tw)
+        else:
+            # Keep Gmsh air_box strictly inside metal sidewalls vertically/laterally and flush on X port planes
+            housing_min = (float(meta["port_x_min_mm"]), -0.5 * wg_a - 0.5 * wg_tw, -0.5 * wg_tw)
+            housing_max = (float(meta["port_x_max_mm"]), +0.5 * wg_a + 0.5 * wg_tw, wg_b + 0.5 * wg_tw)
+
+    elif filter_kind == "waveguide_circular" and meta.get("port_x_min_mm") is not None and meta.get("port_x_max_mm") is not None:
+        wg_r = float(meta.get("radius_mm", 11.5))
+        wg_tw = max(0.4, float(meta.get("wall_thickness_mm", 2.0)))
+        housing_min = (float(meta["port_x_min_mm"]), -(wg_r + 0.5 * wg_tw), -(wg_r + 0.5 * wg_tw))
+        housing_max = (float(meta["port_x_max_mm"]), +(wg_r + 0.5 * wg_tw), +(wg_r + 0.5 * wg_tw))
+
+    for raw_part in model.parts:
+        if _is_external_decorative_hardware(raw_part, filter_kind):
+            continue
+        if _is_air_or_void_part(raw_part):
+            continue
+        part = (
+            _trim_coax_part_to_housing(raw_part, housing_min, housing_max, port_x_limits=port_x_limits)
+            if (housing_min is not None and housing_max is not None and filter_kind not in ("waveguide_iris", "waveguide_circular"))
+            else raw_part
+        )
+        if part is None:
+            continue
+        if _is_dielectric_part(part):
+            key, er, tan_d = _classify_dielectric_bucket(part, meta, geometry_payload)
+            if key not in buckets:
+                buckets[key] = {
+                    "key": key,
+                    "er": er,
+                    "tan_d": tan_d,
+                    "stl_file": f"dielectric_{key}.stl",
+                    "step_file": f"dielectric_{key}.step",
+                    "parts": [],
+                    "part_bboxes": [],
+                }
+            buckets[key]["parts"].append(part)
+            b_mm = getattr(part, "bounds_mm", None)
+            if isinstance(b_mm, tuple) and len(b_mm) == 2:
+                buckets[key]["part_bboxes"].append(
+                    [
+                        round(float(b_mm[0][0]), 5),
+                        round(float(b_mm[0][1]), 5),
+                        round(float(b_mm[0][2]), 5),
+                        round(float(b_mm[1][0]), 5),
+                        round(float(b_mm[1][1]), 5),
+                        round(float(b_mm[1][2]), 5),
+                    ]
+                )
+        else:
+            metal_parts.append(part)
+    # Deterministic priority order: higher er / inner dielectrics get higher openEMS priority (< metal=100)
+    groups = sorted(buckets.values(), key=lambda g: (g["er"], g["key"]))
+    for idx, grp in enumerate(groups, start=1):
+        grp["priority"] = 50 + idx
+    return metal_parts, groups, housing_min, housing_max
+
+
+def _write_ascii_stl(parts: list[Any], out_path: Path, solid_name: str) -> int:
+    """Export triangulated closed 2-manifold Filter3DModel parts into a standard ASCII STL file."""
+    buf = io.StringIO()
+    buf.write(f"solid {solid_name}\n")
+    tri_count = 0
+    for part in parts:
+        verts = getattr(part, "vertices", None)
+        indices = getattr(part, "indices", None)
+        if verts is None or indices is None or len(indices) < 3:
+            continue
+        v_arr = np.asarray(verts, dtype=np.float64)
+        f_arr = np.asarray(indices, dtype=np.int64).reshape((-1, 3))
+        if v_arr.ndim != 2 or v_arr.shape[1] != 3 or f_arr.size == 0:
+            continue
+        for i0, i1, i2 in f_arr:
+            p0, p1, p2 = v_arr[i0], v_arr[i1], v_arr[i2]
+            n_vec = np.cross(p1 - p0, p2 - p0)
+            n_norm = float(np.linalg.norm(n_vec))
+            if n_norm > 1e-12:
+                n_vec = n_vec / n_norm
+            else:
+                n_vec = np.array([0.0, 0.0, 1.0])
+            buf.write(
+                f"  facet normal {n_vec[0]:.6e} {n_vec[1]:.6e} {n_vec[2]:.6e}\n"
+                "    outer loop\n"
+                f"      vertex {p0[0]:.6f} {p0[1]:.6f} {p0[2]:.6f}\n"
+                f"      vertex {p1[0]:.6f} {p1[1]:.6f} {p1[2]:.6f}\n"
+                f"      vertex {p2[0]:.6f} {p2[1]:.6f} {p2[2]:.6f}\n"
+                "    endloop\n"
+                "  endfacet\n"
+            )
+            tri_count += 1
+    buf.write(f"endsolid {solid_name}\n")
+    if tri_count > 0:
+        out_path.write_text(buf.getvalue(), encoding="utf-8")
+    return tri_count
+
+
+def convert_palace_csv_to_s2p(csv_path: Path, out_s2p_path: Path, *, z0_ohm: float = 50.0) -> str:
+    """Convert AWS Palace `postpro/port-S.csv` into a standard Touchstone v1.0 `.s2p` or `.s3p` file."""
+    z0_val = max(1.0, float(z0_ohm))
+    with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fp:
+        reader = csv.reader(fp)
+        header = [h.strip().lower() for h in next(reader, [])]
+        if not header:
+            raise ValueError(f"Palace CSV {csv_path.name} is empty.")
+
+        def _find_col(tokens: tuple[str, ...]) -> int | None:
+            for idx, col in enumerate(header):
+                if all(tok in col for tok in tokens):
+                    return idx
+            return None
+
+        c_f = _find_col(("f",)) if _find_col(("f",)) is not None else 0
+        c_s11_db = _find_col(("|s[1][1]|",))
+        c_s11_deg = _find_col(("arg(s[1][1])",))
+        c_s21_db = _find_col(("|s[2][1]|",))
+        c_s21_deg = _find_col(("arg(s[2][1])",))
+        c_s31_db = _find_col(("|s[3][1]|",))
+        c_s31_deg = _find_col(("arg(s[3][1])",))
+        if c_s11_db is None or c_s11_deg is None or c_s21_db is None or c_s21_deg is None:
+            raise ValueError(f"Palace CSV {csv_path.name} missing required S[1][1]/S[2][1] columns: {header}")
+        f_hdr = header[c_f]
+        if "ghz" in f_hdr:
+            f_scale_mhz = 1000.0
+        elif "mhz" in f_hdr:
+            f_scale_mhz = 1.0
+        elif "khz" in f_hdr:
+            f_scale_mhz = 1e-3
+        elif "hz" in f_hdr:
+            f_scale_mhz = 1e-6
+        else:
+            f_scale_mhz = 1000.0  # AWS Palace default frequency unit is GHz
+
+        is_3port = c_s31_db is not None and c_s31_deg is not None
+        if is_3port:
+            col_map = {
+                (r, c): (_find_col((f"|s[{r}][{c}]|",)), _find_col((f"arg(s[{r}][{c}])",)))
+                for r in (1, 2, 3)
+                for c in (1, 2, 3)
+            }
+            rows3: list[tuple[float, dict[tuple[int, int], tuple[float, float]]]] = []
+            for row in reader:
+                if not row or len(row) <= max(c_f, c_s11_db, c_s11_deg, c_s21_db, c_s21_deg, c_s31_db, c_s31_deg):
+                    continue
+                try:
+                    f_mhz = float(row[c_f]) * f_scale_mhz
+                    mat_vals: dict[tuple[int, int], tuple[float, float]] = {}
+                    for r in (1, 2, 3):
+                        for c in (1, 2, 3):
+                            cd, ca = col_map[(r, c)]
+                            if cd is not None and ca is not None and len(row) > max(cd, ca):
+                                mat_vals[(r, c)] = (float(row[cd]), float(row[ca]))
+                    # Fill any missing reciprocal entries symmetrically
+                    for r in (1, 2, 3):
+                        for c in (1, 2, 3):
+                            if (r, c) not in mat_vals:
+                                mat_vals[(r, c)] = mat_vals.get((c, r), (-80.0, 0.0))
+                except ValueError:
+                    continue
+                rows3.append((f_mhz, mat_vals))
+            if len(rows3) < 2:
+                raise ValueError(f"Palace CSV {csv_path.name} contained fewer than 2 valid frequency rows.")
+            lines = ["! Converted from AWS Palace 3-port postpro/port-S.csv", f"# MHz S DB R {z0_val:g}"]
+            for f_mhz, mv in rows3:
+                s11, s12, s13 = mv[(1, 1)], mv[(1, 2)], mv[(1, 3)]
+                s21, s22, s23 = mv[(2, 1)], mv[(2, 2)], mv[(2, 3)]
+                s31, s32, s33 = mv[(3, 1)], mv[(3, 2)], mv[(3, 3)]
+                lines.append(
+                    f"{f_mhz:.6f} {s11[0]:.6f} {s11[1]:.4f} {s12[0]:.6f} {s12[1]:.4f} {s13[0]:.6f} {s13[1]:.4f}"
+                )
+                lines.append(
+                    f"           {s21[0]:.6f} {s21[1]:.4f} {s22[0]:.6f} {s22[1]:.4f} {s23[0]:.6f} {s23[1]:.4f}"
+                )
+                lines.append(
+                    f"           {s31[0]:.6f} {s31[1]:.4f} {s32[0]:.6f} {s32[1]:.4f} {s33[0]:.6f} {s33[1]:.4f}"
+                )
+            s3p_text = "\n".join(lines) + "\n"
+            out_s2p_path.with_suffix(".s3p").write_text(s3p_text, encoding="utf-8")
+            return s3p_text
+
+        c_s12_db = _find_col(("|s[1][2]|",))
+        c_s12_deg = _find_col(("arg(s[1][2])",))
+        c_s22_db = _find_col(("|s[2][2]|",))
+        c_s22_deg = _find_col(("arg(s[2][2])",))
+        rows: list[tuple[float, float, float, float, float, float, float, float, float]] = []
+        for row in reader:
+            if not row or len(row) <= max(c_f, c_s11_db, c_s11_deg, c_s21_db, c_s21_deg):
+                continue
+            try:
+                f_mhz = float(row[c_f]) * f_scale_mhz
+                s11_db = float(row[c_s11_db])
+                s11_deg = float(row[c_s11_deg])
+                s21_db = float(row[c_s21_db])
+                s21_deg = float(row[c_s21_deg])
+                s12_db = float(row[c_s12_db]) if (c_s12_db is not None and len(row) > c_s12_db) else s21_db
+                s12_deg = float(row[c_s12_deg]) if (c_s12_deg is not None and len(row) > c_s12_deg) else s21_deg
+                s22_db = float(row[c_s22_db]) if (c_s22_db is not None and len(row) > c_s22_db) else s11_db
+                s22_deg = float(row[c_s22_deg]) if (c_s22_deg is not None and len(row) > c_s22_deg) else s11_deg
+            except ValueError:
+                continue
+            rows.append((f_mhz, s11_db, s11_deg, s21_db, s21_deg, s12_db, s12_deg, s22_db, s22_deg))
+
+    if len(rows) < 2:
+        raise ValueError(f"Palace CSV {csv_path.name} contained fewer than 2 valid frequency rows.")
+
+    lines = ["! Converted from AWS Palace postpro/port-S.csv", f"# MHz S DB R {z0_val:g}"]
+    for f_mhz, s11_db, s11_deg, s21_db, s21_deg, s12_db, s12_deg, s22_db, s22_deg in rows:
+        lines.append(
+            f"{f_mhz:.6f} {s11_db:.6f} {s11_deg:.4f} {s21_db:.6f} {s21_deg:.4f} "
+            f"{s12_db:.6f} {s12_deg:.4f} {s22_db:.6f} {s22_deg:.4f}"
+        )
+    s2p_text = "\n".join(lines) + "\n"
+    out_s2p_path.write_text(s2p_text, encoding="utf-8")
+    return s2p_text
+
+
+def _discover_s2p_text(job_dir: Path) -> tuple[str | None, str | None]:
+    """Locate the first Touchstone `.s2p` or `.s3p` output strictly inside `job_dir` (no symlink escape)."""
+    root_res = job_dir.resolve()
+    candidates = sorted(job_dir.rglob("*.s2p")) + sorted(job_dir.rglob("*.s3p"))
+    for p in candidates:
+        if p.is_symlink() or not p.is_file():
+            continue
+        p_res = p.resolve()
+        if not p_res.is_relative_to(root_res):
+            continue
+        return p.name, p_res.read_text(encoding="utf-8", errors="replace")
+    return None, None
+
+
+def _run_subprocess_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    timeout_s: int,
+) -> subprocess.CompletedProcess[str]:
+    """Isolated cancellable subprocess invocation wrapper (cleanly mockable in unit tests)."""
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    job_id: str | None = getattr(_JOB_TLS, "job_id", None)
+    stop_ev: threading.Event | None = None
+    live_hook = getattr(_JOB_TLS, "live_log_hook", None)
+    if job_id:
+        with _ACTIVE_JOBS_LOCK:
+            rec = _ACTIVE_JOBS.get(job_id)
+            if rec is not None:
+                stop_ev = rec.get("stop_event")
+    if stop_ev is not None and stop_ev.is_set():
+        raise _JobCancelledError("任务已被用户中止。")
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **kwargs,
+    )
+    if job_id:
+        with _ACTIVE_JOBS_LOCK:
+            rec = _ACTIVE_JOBS.get(job_id)
+            if rec is not None:
+                rec["proc"] = proc
+
+    out_buf: list[str] = []
+    err_buf: list[str] = []
+    buf_lock = threading.Lock()
+
+    def _drain(stream: Any, target: list[str]) -> None:
+        if stream is None:
+            return
+        try:
+            for line in iter(stream.readline, ""):
+                with buf_lock:
+                    target.append(line)
+                    if len(target) > 400:
+                        del target[:200]
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + max(1.0, float(timeout_s))
+    last_flush = time.monotonic()
+    try:
+        while proc.poll() is None:
+            if stop_ev is not None and stop_ev.is_set():
+                _terminate_proc_tree(proc)
+                raise _JobCancelledError("任务已被用户中止。")
+            now = time.monotonic()
+            if now >= deadline:
+                _terminate_proc_tree(proc)
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout_s)
+            if live_hook is not None and (now - last_flush) >= 1.5:
+                with buf_lock:
+                    o_tail = "".join(out_buf)[-2000:]
+                    e_tail = "".join(err_buf)[-2000:]
+                try:
+                    live_hook(o_tail, e_tail)
+                except Exception:  # noqa: BLE001
+                    pass
+                last_flush = now
+            time.sleep(0.15)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        with buf_lock:
+            stdout_str = "".join(out_buf)
+            stderr_str = "".join(err_buf)
+        return subprocess.CompletedProcess(cmd, int(proc.returncode or 0), stdout_str, stderr_str)
+    finally:
+        if job_id:
+            with _ACTIVE_JOBS_LOCK:
+                rec = _ACTIVE_JOBS.get(job_id)
+                if rec is not None and rec.get("proc") is proc:
+                    rec["proc"] = None
+
+
+def prepare_openems_palace_bundle(
+    *,
+    filter_kind: str,
+    center_freq_mhz: float,
+    bandwidth_mhz: float,
+    geometry_payload: dict[str, Any] | None = None,
+    step_content: str | None = None,
+) -> tuple[dict[str, Any], Filter3DModel | None, str | None, list[Any], list[dict[str, Any]], float]:
+    """Resolve real 3D CAD geometry, material groups, port planes, shield & domain boxes for openEMS/Palace."""
+    resolved_step = step_content
+    built_model: Filter3DModel | None = None
+    if geometry_payload is not None:
+        pl = dict(geometry_payload)
+        pl["filter_kind"] = filter_kind
+        built_model = build_model_from_payload(pl)
+        if resolved_step is None:
+            resolved_step = export_step_string(built_model, use_cadquery=False)
+
+    if built_model is not None:
+        bbox_min_mm, bbox_max_mm = built_model.bounding_box_mm
+    else:
+        bbox_min_mm, bbox_max_mm = None, None
+    port_specs: list[dict[str, Any]] | None = None
+    metal_parts: list[Any] = []
+    diel_groups: list[dict[str, Any]] = []
+    sub_h_mm: float | None = None
+    cu_t_mm: float | None = None
+    shield_enabled = False
+    shield_air_h_mm: float | None = None
+    board_x_bounds_mm: list[float] | None = None
+    air_domain_boxes_mm: list[list[float]] | None = None
+    if built_model is not None:
+        metal_parts, diel_groups, housing_min, housing_max = _partition_model_materials(
+            built_model, geometry_payload, filter_kind=filter_kind
+        )
+        exported_parts = [*metal_parts, *(p for g in diel_groups for p in g["parts"])]
+        if housing_min is not None and housing_max is not None:
+            bbox_min_mm = housing_min
+            bbox_max_mm = housing_max
+        elif exported_parts:
+            xs0 = [float(p.bounds_mm[0][0]) for p in exported_parts]
+            ys0 = [float(p.bounds_mm[0][1]) for p in exported_parts]
+            zs0 = [float(p.bounds_mm[0][2]) for p in exported_parts]
+            xs1 = [float(p.bounds_mm[1][0]) for p in exported_parts]
+            ys1 = [float(p.bounds_mm[1][1]) for p in exported_parts]
+            zs1 = [float(p.bounds_mm[1][2]) for p in exported_parts]
+            bbox_min_mm = (min(xs0), min(ys0), min(zs0))
+            bbox_max_mm = (max(xs1), max(ys1), max(zs1))
+        meta = built_model.metadata or {}
+        if meta.get("substrate_height_mm") is not None:
+            sub_h_mm = float(meta["substrate_height_mm"])
+        if meta.get("copper_thickness_mm") is not None:
+            cu_t_mm = float(meta["copper_thickness_mm"])
+        shield_enabled = bool(meta.get("shield_enabled", False))
+        if shield_enabled and meta.get("shield_air_height_mm") is not None:
+            shield_air_h_mm = float(meta["shield_air_height_mm"])
+        raw_bxb = meta.get("board_x_bounds_mm")
+        if isinstance(raw_bxb, (list, tuple)) and len(raw_bxb) == 2:
+            board_x_bounds_mm = [float(raw_bxb[0]), float(raw_bxb[1])]
+        elif isinstance(meta.get("board_bounds_xy_mm"), (list, tuple)) and len(meta["board_bounds_xy_mm"]) == 2:
+            board_x_bounds_mm = [
+                float(meta["board_bounds_xy_mm"][0][0]),
+                float(meta["board_bounds_xy_mm"][1][0]),
+            ]
+        if (
+            shield_enabled
+            and board_x_bounds_mm is not None
+            and bbox_min_mm is not None
+            and bbox_max_mm is not None
+            and (filter_kind == "siw_cavity" or filter_kind.startswith("microstrip_"))
+        ):
+            # Clamp ported X faces strictly to board_x_bounds_mm (matching hfss_planar_siw.py)
+            # so p1_rect / p2_rect lie on the exterior boundary instead of sealed inside shield overhang!
+            p_sides_ms = {str(ps.get("side", "")).lower() for ps in (meta.get("port_specs") or [])}
+            bx0_c = board_x_bounds_mm[0] if ("-x" in p_sides_ms or not p_sides_ms) else float(bbox_min_mm[0])
+            bx1_c = board_x_bounds_mm[1] if ("+x" in p_sides_ms or not p_sides_ms) else float(bbox_max_mm[0])
+            bbox_min_mm = (bx0_c, bbox_min_mm[1], bbox_min_mm[2])
+            bbox_max_mm = (bx1_c, bbox_max_mm[1], bbox_max_mm[2])
+        if isinstance(meta.get("domain_boxes_mm"), list) and len(meta["domain_boxes_mm"]) >= 2:
+            air_domain_boxes_mm = [list(bb) for bb in meta["domain_boxes_mm"]]
+
+        if filter_kind in ("coaxial_cavity", "dielectric_resonator", "diplexer_manifold") or (
+        filter_kind == "bandstop_notch" and str(meta.get("style", "coax_notch")) == "coax_notch"
+    ):
+            raw_ports = extract_coaxial_port_planes(built_model)
+            pfx = meta.get("port_faces_x_mm") if isinstance(meta.get("port_faces_x_mm"), dict) else {}
+            port_specs = []
+            for p_i, ps in enumerate(raw_ports, start=1):
+                ps_adj = dict(ps)
+                ax_i = {"X": 0, "Y": 1, "Z": 2}.get(str(ps.get("axis", "X")).upper(), 0)
+                sgn = float(ps.get("sign", 1.0))
+                if filter_kind == "diplexer_manifold" and f"port{p_i}" in pfx and isinstance(ps.get("center_mm"), list):
+                    c_adj = list(ps["center_mm"])
+                    c_adj[0] = round(float(pfx[f"port{p_i}"]), 4)
+                    ps_adj["center_mm"] = c_adj
+                elif housing_min is not None and housing_max is not None and isinstance(ps.get("center_mm"), list):
+                    c_adj = list(ps["center_mm"])
+                    c_adj[ax_i] = round(float(housing_max[ax_i] if sgn > 0 else housing_min[ax_i]), 4)
+                    ps_adj["center_mm"] = c_adj
+                elif (
+                    float(ps.get("coax_ext_len_mm", 0.0)) > 0.05
+                    and isinstance(ps.get("coax_ext_start_mm"), list)
+                    and len(ps["coax_ext_start_mm"]) == 3
+                ):
+                    ps_adj["center_mm"] = list(ps["coax_ext_start_mm"])
+                port_specs.append(ps_adj)
+        elif isinstance(meta.get("port_specs"), list) and len(meta["port_specs"]) >= 2:
+            port_specs = list(meta["port_specs"])
+
+    diel_group_meta = [
+        {
+            "key": g["key"],
+            "er": g["er"],
+            "tan_d": g["tan_d"],
+            "stl_file": g["stl_file"],
+            "step_file": g["step_file"],
+            "priority": g["priority"],
+            "part_bboxes": g["part_bboxes"],
+        }
+        for g in diel_groups
+    ]
+
+    eff_z0 = 50.0
+    if built_model is not None and isinstance(built_model.metadata, dict):
+        if built_model.metadata.get("z0_ohm") is not None:
+            eff_z0 = float(built_model.metadata["z0_ohm"])
+    if isinstance(geometry_payload, dict) and geometry_payload.get("z0_ohm") is not None:
+        eff_z0 = float(geometry_payload["z0_ohm"])
+    eff_z0 = max(1.0, eff_z0)
+
+    bundle = build_openems_palace_bundle(
+        filter_kind=filter_kind,
+        center_freq_mhz=float(center_freq_mhz),
+        bandwidth_mhz=float(bandwidth_mhz),
+        step_filename="filter_model.step",
+        metal_step_filename="metal_parts.step" if metal_parts else "filter_model.step",
+        bbox_min_mm=bbox_min_mm,
+        bbox_max_mm=bbox_max_mm,
+        port_specs=port_specs,
+        has_metal_stl=len(metal_parts) > 0,
+        has_dielectric_stl=len(diel_groups) > 0,
+        dielectric_groups=diel_group_meta,
+        substrate_height_mm=sub_h_mm,
+        copper_thickness_mm=cu_t_mm,
+        z0_ohm=eff_z0,
+        shield_enabled=shield_enabled,
+        shield_air_height_mm=shield_air_h_mm,
+        board_x_bounds_mm=board_x_bounds_mm,
+        air_domain_boxes_mm=air_domain_boxes_mm,
+    )
+    return bundle, built_model, resolved_step, metal_parts, diel_groups, eff_z0
+
+
+def launch_opensource_em_job(
+    *,
+    solver: Literal["openems", "palace"],
+    filter_kind: str,
+    center_freq_mhz: float,
+    bandwidth_mhz: float,
+    geometry_payload: dict[str, Any] | None = None,
+    step_content: str | None = None,
+    timeout_s: int = 600,
+    dry_run_export_only: bool = False,
+) -> dict[str, Any]:
+    """Prepare solver bundle (`STEP`, `gmsh`, `palace.json`, `run_openems.py`) and launch locally."""
+    if solver not in ("openems", "palace"):
+        raise ValueError(f"Unsupported solver: {solver!r}. Expected 'openems' or 'palace'.")
+    if filter_kind not in _VALID_FILTER_KINDS:
+        raise ValueError(f"Unsupported filter_kind: {filter_kind!r}.")
+
+    caps = probe_opensource_capabilities()
+    if not dry_run_export_only and not caps[solver]["available"]:
+        hint = (
+            "Install Python CSXCAD + openEMS bindings in the backend Python environment"
+            if solver == "openems"
+            else "Install both `gmsh` and `palace` binaries on PATH"
+        )
+        raise RuntimeError(
+            f"Local {solver} solver is not installed in this environment. {hint}, "
+            f"or pass dry_run_export_only=True to generate the ready-to-run simulation bundle."
+        )
+
+    # Validate & build CAD STEP + 3D model BEFORE creating the job directory so invalid payloads never leak folders!
+    bundle, built_model, resolved_step, metal_parts, diel_groups, eff_z0 = prepare_openems_palace_bundle(
+        filter_kind=filter_kind,
+        center_freq_mhz=float(center_freq_mhz),
+        bandwidth_mhz=float(bandwidth_mhz),
+        geometry_payload=geometry_payload,
+        step_content=step_content,
+    )
+
+    job_id = f"{solver}_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    job_dir = _resolve_job_dir(job_id)
+    job_dir.mkdir(parents=True, exist_ok=False)
+
+    try:
+        if resolved_step:
+            (job_dir / "filter_model.step").write_text(resolved_step, encoding="utf-8")
+        if built_model is not None:
+            if metal_parts:
+                _write_ascii_stl(metal_parts, job_dir / "metal_parts.stl", "FilterMetal")
+                metal_sub = Filter3DModel(
+                    filter_kind=built_model.filter_kind,
+                    order=built_model.order,
+                    parts=tuple(metal_parts),
+                    bounding_box_mm=built_model.bounding_box_mm,
+                    metadata=built_model.metadata,
+                )
+                (job_dir / "metal_parts.step").write_text(
+                    export_step_string(metal_sub, use_cadquery=False),
+                    encoding="utf-8",
+                )
+            for grp in diel_groups:
+                _write_ascii_stl(grp["parts"], job_dir / grp["stl_file"], f"Diel_{grp['key']}")
+                diel_sub = Filter3DModel(
+                    filter_kind=built_model.filter_kind,
+                    order=built_model.order,
+                    parts=tuple(grp["parts"]),
+                    bounding_box_mm=built_model.bounding_box_mm,
+                    metadata=built_model.metadata,
+                )
+                (job_dir / grp["step_file"]).write_text(
+                    export_step_string(diel_sub, use_cadquery=False),
+                    encoding="utf-8",
+                )
+        (job_dir / "gmsh_mesh.geo").write_text(bundle["gmsh_geo"], encoding="utf-8")
+        (job_dir / "palace_config.json").write_text(bundle["palace_json"], encoding="utf-8")
+        (job_dir / "run_openems.py").write_text(bundle["openems_py"], encoding="utf-8")
+        if bundle.get("openems_xml"):
+            (job_dir / "openems_sim.xml").write_text(str(bundle["openems_xml"]), encoding="utf-8")
+        xml_ports = bundle.get("openems_xml_ports")
+        if isinstance(xml_ports, dict):
+            for xml_name, xml_body in xml_ports.items():
+                (job_dir / str(xml_name)).write_text(str(xml_body), encoding="utf-8")
+
+        # When exporting a Palace bundle and local Gmsh is installed, pre-generate filter_mesh.msh too
+        if dry_run_export_only and solver == "palace" and caps["palace"].get("gmsh_available"):
+            try:
+                gmsh_bin = caps["palace"].get("gmsh_binary")
+                if gmsh_bin:
+                    _run_subprocess_cmd(
+                        [gmsh_bin, "-3", "-format", "msh2", "-o", "filter_mesh.msh", "gmsh_mesh.geo"],
+                        cwd=job_dir,
+                        timeout_s=120,
+                    )
+                elif caps["palace"].get("gmsh_python"):
+                    _run_gmsh_python(job_dir / "gmsh_mesh.geo", job_dir / "filter_mesh.msh")
+            except Exception:  # noqa: BLE001
+                # Non-fatal during dry-run export: .geo + palace_config.json remain intact
+                pass
+
+        created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        status: dict[str, Any] = {
+            "job_id": job_id,
+            "solver": solver,
+            "filter_kind": filter_kind,
+            "status": "completed" if dry_run_export_only else "queued",
+            "created_at": created_at,
+            "finished_at": created_at if dry_run_export_only else None,
+            "workdir": str(job_dir),
+            "files": sorted(p.name for p in job_dir.iterdir() if p.is_file()),
+            "s2p_filename": None,
+            "s2p_text": None,
+            "stdout_tail": "",
+            "stderr_tail": "",
+            "error": None,
+            "dry_run_export_only": dry_run_export_only,
+        }
+        _write_status_atomic(job_dir, status)
+    except Exception:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+
+    # Return an immutable snapshot copy BEFORE starting background thread (prevents dict-mutation race)
+    initial_snapshot = dict(status)
+    if dry_run_export_only:
+        prune_opensource_jobs()
+        return initial_snapshot
+
+    lock = threading.Lock()
+    stop_event = threading.Event()
+    with _ACTIVE_JOBS_LOCK:
+        _ACTIVE_JOBS[job_id] = {
+            "stop_event": stop_event,
+            "proc": None,
+            "lock": lock,
+            "status": status,
+        }
+
+    def _worker() -> None:
+        t0 = time.perf_counter()
+        _JOB_TLS.job_id = job_id
+
+        def _flush_live_logs(o_tail: str, e_tail: str) -> None:
+            with lock:
+                if status["status"] == "running":
+                    status["stdout_tail"] = o_tail
+                    status["stderr_tail"] = e_tail
+                    status["elapsed_s"] = round(time.perf_counter() - t0, 3)
+                    _write_status_atomic(job_dir, dict(status))
+
+        _JOB_TLS.live_log_hook = _flush_live_logs
+        with lock:
+            if stop_event.is_set():
+                status["status"] = "stopped"
+                status["error"] = "任务在启动前已被用户取消。"
+                status["elapsed_s"] = 0.0
+                status["finished_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                _write_status_atomic(job_dir, dict(status))
+                with _ACTIVE_JOBS_LOCK:
+                    _ACTIVE_JOBS.pop(job_id, None)
+                return
+            status["status"] = "running"
+            _write_status_atomic(job_dir, dict(status))
+        try:
+            out_chunks: list[str] = []
+            err_chunks: list[str] = []
+            use_native_openems_cli = False
+            if solver == "openems":
+                has_py = bool(caps["openems"].get("python_bindings")) and (not getattr(sys, "frozen", False))
+                openems_bin = caps["openems"].get("binary")
+                if has_py:
+                    cmds: list[list[str]] = [[sys.executable, "run_openems.py"]]
+                elif openems_bin:
+                    use_native_openems_cli = True
+                    xml_ports_map = bundle.get("openems_xml_ports")
+                    if isinstance(xml_ports_map, dict) and xml_ports_map:
+                        cmds = [[str(openems_bin), str(xname)] for xname in sorted(xml_ports_map.keys())]
+                    else:
+                        cmds = [[str(openems_bin), "openems_sim.xml"]]
+                else:
+                    raise RuntimeError("未找到可用的 openEMS 可执行程序或 Python 绑定。")
+            else:
+                gmsh_bin = caps["palace"].get("gmsh_binary")
+                palace_bin = caps["palace"].get("palace_binary")
+                via_wsl = bool(caps["palace"].get("palace_via_wsl")) or palace_bin == "wsl:palace"
+                cmds = []
+                if gmsh_bin:
+                    cmds.append([str(gmsh_bin), "-3", "-format", "msh2", "-o", "filter_mesh.msh", "gmsh_mesh.geo"])
+                elif caps["palace"].get("gmsh_python"):
+                    out_chunks.append(_run_gmsh_python(job_dir / "gmsh_mesh.geo", job_dir / "filter_mesh.msh"))
+                else:
+                    raise RuntimeError("未找到可用的 Gmsh 网格剖分器。")
+                if via_wsl:
+                    wsl_dir = _win_to_wsl_path(job_dir)
+                    cmds.append(["wsl", "-e", "sh", "-lc", f"cd {shlex.quote(wsl_dir)} && palace palace_config.json"])
+                else:
+                    cmds.append([str(palace_bin or "palace"), "palace_config.json"])
+
+            for cmd in cmds:
+                if stop_event.is_set():
+                    raise _JobCancelledError("任务已被用户中止。")
+                proc = _run_subprocess_cmd(cmd, cwd=job_dir, timeout_s=int(timeout_s))
+                out_chunks.append(proc.stdout or "")
+                err_chunks.append(proc.stderr or "")
+                if stop_event.is_set():
+                    raise _JobCancelledError("任务已被用户中止。")
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"Command {' '.join(cmd)} exited with code {proc.returncode}: {(proc.stderr or '')[-400:]}"
+                    )
+
+            # For native openEMS.exe CLI runs, compute Touchstone .s2p from port_ut*/port_it* probes
+            if solver == "openems" and use_native_openems_cli:
+                meta_oems = bundle.get("openems_meta") or {}
+                convert_openems_probes_to_s2p(
+                    job_dir,
+                    f_start_hz=float(meta_oems.get("f_start_hz", max(1e6, (center_freq_mhz - 1.5 * bandwidth_mhz) * 1e6))),
+                    f_stop_hz=float(meta_oems.get("f_stop_hz", (center_freq_mhz + 1.5 * bandwidth_mhz) * 1e6)),
+                    num_points=int(meta_oems.get("num_points", 201)),
+                    z0_ohm=float(meta_oems.get("z0_ohm", 50.0)),
+                )
+
+            # For AWS Palace, automatically convert postpro/port-S.csv into standard Touchstone .s2p
+            if solver == "palace":
+                palace_csv = job_dir / "postpro" / "port-S.csv"
+                if palace_csv.is_file() and not palace_csv.is_symlink():
+                    convert_palace_csv_to_s2p(palace_csv, job_dir / "palace_result.s2p", z0_ohm=eff_z0)
+
+            s2p_name, s2p_txt = _discover_s2p_text(job_dir)
+            if not s2p_name or not s2p_txt:
+                raise RuntimeError(
+                    f"Solver {solver} exited 0 without producing a Touchstone .s2p output file in {job_dir.name}."
+                )
+            with lock:
+                if status["status"] in ("queued", "running"):
+                    status["status"] = "completed"
+                    status["s2p_filename"] = s2p_name
+                    status["s2p_text"] = s2p_txt
+                    status["stdout_tail"] = "\n".join(out_chunks)[-2000:]
+                    status["stderr_tail"] = "\n".join(err_chunks)[-2000:]
+        except _JobCancelledError as exc:
+            with lock:
+                if status["status"] in ("queued", "running", "stopped"):
+                    status["status"] = "stopped"
+                    status["error"] = str(exc)
+                    if out_chunks:
+                        status["stdout_tail"] = "\n".join(out_chunks)[-2000:]
+                    if err_chunks:
+                        status["stderr_tail"] = "\n".join(err_chunks)[-2000:]
+        except Exception as exc:  # noqa: BLE001
+            with lock:
+                if status["status"] in ("queued", "running"):
+                    status["status"] = "failed"
+                    status["error"] = str(exc)
+                    if out_chunks:
+                        status["stdout_tail"] = "\n".join(out_chunks)[-2000:]
+                    if err_chunks:
+                        status["stderr_tail"] = "\n".join(err_chunks)[-2000:]
+        finally:
+            _JOB_TLS.job_id = None
+            _JOB_TLS.live_log_hook = None
+            with lock:
+                status["elapsed_s"] = round(time.perf_counter() - t0, 3)
+                if status.get("finished_at") is None:
+                    status["finished_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                status["files"] = sorted(p.name for p in job_dir.iterdir() if p.is_file())
+                _write_status_atomic(job_dir, dict(status))
+            with _ACTIVE_JOBS_LOCK:
+                _ACTIVE_JOBS.pop(job_id, None)
+
+    threading.Thread(target=_worker, name=f"opensource-em-{job_id}", daemon=True).start()
+    prune_opensource_jobs()
+    return initial_snapshot
+
+
+def prune_opensource_jobs(
+    *,
+    max_terminal: int = 50,
+    ttl_s: float = 86400.0,
+    now: float | None = None,
+) -> list[str]:
+    """Prune expired (TTL) and oldest excess (LRU) terminal openEMS/Palace job directories."""
+    root = get_opensource_jobs_root()
+    if not root.is_dir():
+        return []
+    t_now = time.time() if now is None else float(now)
+    max_keep = max(0, int(max_terminal))
+    ttl = max(0.0, float(ttl_s))
+
+    with _ACTIVE_JOBS_LOCK:
+        active_names = set(_ACTIVE_JOBS.keys())
+
+    terminal: list[tuple[Path, float]] = []
+    for child in root.iterdir():
+        if not child.is_dir() or child.is_symlink():
+            continue
+        if child.name in active_names:
+            continue
+        try:
+            mtime = float(child.stat().st_mtime)
+        except OSError:
+            continue
+        sf = child / "status.json"
+        if not sf.is_file():
+            # Grace window for newly created job directories before first status.json flush
+            if (t_now - mtime) < 60.0:
+                continue
+        else:
+            try:
+                st = json.loads(sf.read_text(encoding="utf-8"))
+                if not isinstance(st, dict) or st.get("status") in ("queued", "running"):
+                    continue
+            except Exception:  # noqa: BLE001
+                # Fail closed on transient read/JSON errors so active jobs are never deleted mid-flush
+                continue
+        terminal.append((child, mtime))
+
+    to_remove: list[Path] = []
+    survivors: list[tuple[Path, float]] = []
+    for path, mtime in terminal:
+        if ttl > 0.0 and (t_now - mtime) > ttl:
+            to_remove.append(path)
+        else:
+            survivors.append((path, mtime))
+
+    if len(survivors) > max_keep:
+        survivors.sort(key=lambda pair: pair[1])
+        to_remove.extend(p for p, _ in survivors[: len(survivors) - max_keep])
+
+    removed: list[str] = []
+    for path in to_remove:
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+            removed.append(path.name)
+        except OSError:
+            pass
+    return removed
+
+
+def get_opensource_em_job(job_id: str) -> dict[str, Any]:
+    """Read persistent status & discovered `.s2p` output for an openEMS/Palace job."""
+    job_dir = _resolve_job_dir(job_id)
+    status_path = job_dir / "status.json"
+    if not status_path.is_file():
+        raise FileNotFoundError(f"Open-source EM job '{job_id}' not found.")
+    last_err: Exception | None = None
+    for attempt in range(5):
+        try:
+            return json.loads(status_path.read_text(encoding="utf-8"))
+        except (PermissionError, json.JSONDecodeError) as exc:
+            last_err = exc
+            time.sleep(0.015 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
+
+
+def stop_opensource_em_job(job_id: str) -> dict[str, Any]:
+    """Request immediate cancellation of a running openEMS/Palace job without overwriting terminal results."""
+    job_dir = _resolve_job_dir(job_id)
+    proc_to_kill: subprocess.Popen[str] | None = None
+    job_lock: threading.Lock | None = None
+    job_status: dict[str, Any] | None = None
+    with _ACTIVE_JOBS_LOCK:
+        rec = _ACTIVE_JOBS.get(job_id)
+        if rec is not None:
+            ev = rec.get("stop_event")
+            if isinstance(ev, threading.Event):
+                ev.set()
+            proc_to_kill = rec.get("proc")
+            job_lock = rec.get("lock")
+            job_status = rec.get("status")
+    if proc_to_kill is not None:
+        _terminate_proc_tree(proc_to_kill)
+    if job_lock is not None and job_status is not None:
+        with job_lock:
+            if job_status.get("status") in ("queued", "running"):
+                job_status["status"] = "stopped"
+                job_status["error"] = "任务已被用户中止。"
+                job_status["finished_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                _write_status_atomic(job_dir, dict(job_status))
+            return dict(job_status)
+    # Job is not active in memory (already finished and persisted before popping _ACTIVE_JOBS,
+    # or orphaned from a previous process): preserve any terminal status & .s2p/.s3p output.
+    cur = get_opensource_em_job(job_id)
+    if cur.get("status") in ("queued", "running"):
+        cur["status"] = "stopped"
+        cur["error"] = "任务已被用户中止。"
+        cur["finished_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _write_status_atomic(job_dir, cur)
+    return cur
+
+
+def shutdown_all_opensource_em_jobs() -> int:
+    """Gracefully terminate all active openEMS/Gmsh/Palace subprocess trees on app shutdown."""
+    with _ACTIVE_JOBS_LOCK:
+        active_ids = list(_ACTIVE_JOBS.keys())
+    stopped = 0
+    for jid in active_ids:
+        try:
+            stop_opensource_em_job(jid)
+            stopped += 1
+        except Exception:
+            continue
+    return stopped
+
+
+def build_opensource_bundle_zip(job_id: str) -> tuple[str, bytes]:
+    """Package all non-symlink files inside an openEMS/Palace job directory into a downloadable ZIP."""
+    job_dir = _resolve_job_dir(job_id)
+    if not job_dir.is_dir():
+        raise FileNotFoundError(f"Open-source EM job '{job_id}' not found.")
+    root_res = job_dir.resolve()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in sorted(root_res.rglob("*")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            p_res = p.resolve()
+            if not p_res.is_relative_to(root_res):
+                continue
+            arcname = p_res.relative_to(root_res).as_posix()
+            zf.write(p_res, arcname=arcname)
+    return f"{job_dir.name}_bundle.zip", buf.getvalue()

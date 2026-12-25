@@ -1,0 +1,579 @@
+/* ======================================================================
+   V8.6 Performance-Tuned Apple Liquid Glass Surface (`html[data-surface="liquid-glass"]`)
+   Static GPU-cached refracted light field, prismatic Fresnel double-bevel rims,
+   and lightweight frosted surfaces (zero pointermove reflows, zero 60fps blur orbs)
+   so Three.js 3D CAD, ECharts S-parameters, and slider dragging stay 60fps smooth.
+   Zero !important declarations; full Light + Dark + reduced-transparency support.
+   ====================================================================== */
+@layer components {
+.rf-shell {
+  background-color: var(--s0);
+  color: var(--t0);
+}
+
+.rf-glass-ambient {
+  display: none;
+}
+
+html[data-surface="liquid-glass"][data-theme="dark"] {
+  --s0: #040914;
+  --s1: rgba(9, 17, 34, 0.54);
+  --s2: rgba(12, 22, 42, 0.48);
+  --s3: rgba(16, 28, 52, 0.72);
+  --s4: rgba(34, 56, 94, 0.62);
+  --s-hover: rgba(186, 224, 255, 0.09);
+  --s-backdrop: rgba(2, 6, 18, 0.52);
+  --shadow-lg:
+    0 28px 72px rgba(0, 0, 0, 0.66),
+    0 4px 16px rgba(14, 165, 233, 0.12),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(56, 189, 248, 0.12);
+
+  --ln: rgba(160, 208, 255, 0.18);
+  --ln2: rgba(160, 208, 255, 0.28);
+  --ln3: rgba(160, 208, 255, 0.44);
+
+  --ac: #38bdf8;
+  --ac2: #22d3ee;
+  --ac-s: rgba(56, 189, 248, 0.17);
+  --ac-m: rgba(56, 189, 248, 0.28);
+  --ac-l: rgba(125, 211, 252, 0.56);
+
+  --vp3d-bg-top: #091326;
+  --vp3d-bg-bot: #040914;
+  --vp3d-hud-bg: rgba(10, 20, 40, 0.52);
+  --vp3d-hud-bd: rgba(186, 224, 255, 0.32);
+
+  --glass-input: rgba(5, 11, 24, 0.48);
+  --glass-well: rgba(4, 10, 22, 0.52);
+  --glass-pill-on:
+    radial-gradient(120% 90% at 50% 0%, rgba(255, 255, 255, 0.28) 0%, rgba(255, 255, 255, 0) 56%),
+    linear-gradient(180deg, rgba(56, 189, 248, 0.34) 0%, rgba(14, 116, 144, 0.30) 100%);
+  --glass-btn-bg:
+    radial-gradient(120% 80% at 50% 0%, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0) 62%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.10) 0%, rgba(148, 197, 255, 0.04) 100%);
+  --glass-btn-hover:
+    radial-gradient(120% 80% at 50% 0%, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0) 65%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.17) 0%, rgba(56, 189, 248, 0.10) 100%);
+  --glass-pri-bg:
+    radial-gradient(120% 85% at 50% 0%, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0) 58%),
+    linear-gradient(180deg, #34c3fb 0%, #0284c7 100%);
+  --glass-pri-hover:
+    radial-gradient(120% 85% at 50% 0%, rgba(255, 255, 255, 0.54) 0%, rgba(255, 255, 255, 0) 60%),
+    linear-gradient(180deg, #56d4ff 0%, #0ea5e9 100%);
+  --glass-pri-shadow:
+    0 8px 24px rgba(14, 165, 233, 0.42),
+    0 2px 6px rgba(34, 211, 238, 0.25),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.62),
+    inset 0 -1px 0 rgba(8, 47, 73, 0.35);
+  --glass-rim:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(56, 189, 248, 0.08);
+  --glass-fresnel-border: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.46) 0%,
+    rgba(125, 211, 252, 0.28) 28%,
+    rgba(167, 139, 250, 0.18) 58%,
+    rgba(56, 189, 248, 0.12) 82%,
+    rgba(255, 255, 255, 0.24) 100%
+  );
+  --glass-panel-shadow:
+    0 16px 42px rgba(0, 0, 0, 0.44),
+    0 1px 0 rgba(255, 255, 255, 0.05),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.22),
+    inset 0 0 24px rgba(56, 189, 248, 0.045);
+  --glass-hud-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.44),
+    0 2px 8px rgba(14, 165, 233, 0.16),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.36);
+  --glass-th-bg: rgba(11, 20, 38, 0.90);
+}
+
+html[data-surface="liquid-glass"][data-theme="light"] {
+  --s0: #e5eefb;
+  --s1: rgba(255, 255, 255, 0.54);
+  --s2: rgba(255, 255, 255, 0.52);
+  --s3: rgba(255, 255, 255, 0.76);
+  --s4: rgba(219, 234, 254, 0.66);
+  --s-hover: rgba(15, 23, 42, 0.055);
+  --s-backdrop: rgba(15, 23, 42, 0.24);
+  --shadow-lg:
+    0 26px 64px rgba(15, 35, 72, 0.18),
+    0 4px 16px rgba(14, 165, 233, 0.10),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.98),
+    inset 0 -1px 0 rgba(56, 189, 248, 0.18);
+
+  --ln: rgba(128, 162, 208, 0.36);
+  --ln2: rgba(110, 148, 198, 0.46);
+  --ln3: rgba(82, 124, 180, 0.60);
+
+  --ac: #0284c7;
+  --ac2: #0369a1;
+  --ac-s: rgba(2, 132, 199, 0.13);
+  --ac-m: rgba(2, 132, 199, 0.22);
+  --ac-l: rgba(2, 132, 199, 0.48);
+
+  --vp3d-bg-top: #f0f6fe;
+  --vp3d-bg-bot: #d8e5f7;
+  --vp3d-hud-bg: rgba(255, 255, 255, 0.58);
+  --vp3d-hud-bd: rgba(255, 255, 255, 0.92);
+
+  --glass-input: rgba(255, 255, 255, 0.62);
+  --glass-well: rgba(212, 228, 248, 0.54);
+  --glass-pill-on:
+    radial-gradient(120% 90% at 50% 0%, rgba(255, 255, 255, 1) 0%, rgba(255, 255, 255, 0.4) 60%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(224, 242, 254, 0.86) 100%);
+  --glass-btn-bg:
+    radial-gradient(120% 80% at 50% 0%, rgba(255, 255, 255, 0.96) 0%, rgba(255, 255, 255, 0) 64%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.84) 0%, rgba(235, 245, 255, 0.62) 100%);
+  --glass-btn-hover:
+    radial-gradient(120% 80% at 50% 0%, rgba(255, 255, 255, 1) 0%, rgba(255, 255, 255, 0) 68%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.98) 0%, rgba(224, 242, 254, 0.88) 100%);
+  --glass-pri-bg:
+    radial-gradient(120% 85% at 50% 0%, rgba(255, 255, 255, 0.52) 0%, rgba(255, 255, 255, 0) 58%),
+    linear-gradient(180deg, #2cb6fb 0%, #0284c7 100%);
+  --glass-pri-hover:
+    radial-gradient(120% 85% at 50% 0%, rgba(255, 255, 255, 0.64) 0%, rgba(255, 255, 255, 0) 62%),
+    linear-gradient(180deg, #4cc7ff 0%, #0369a1 100%);
+  --glass-pri-shadow:
+    0 8px 22px rgba(2, 132, 199, 0.34),
+    0 2px 6px rgba(56, 189, 248, 0.22),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.78),
+    inset 0 -1px 0 rgba(7, 89, 133, 0.24);
+  --glass-rim:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.96),
+    inset 0 -1px 0 rgba(125, 211, 252, 0.24);
+  --glass-fresnel-border: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.98) 0%,
+    rgba(125, 211, 252, 0.65) 30%,
+    rgba(165, 180, 252, 0.45) 60%,
+    rgba(186, 230, 253, 0.42) 82%,
+    rgba(255, 255, 255, 0.88) 100%
+  );
+  --glass-panel-shadow:
+    0 14px 38px rgba(24, 58, 114, 0.10),
+    0 2px 6px rgba(15, 23, 42, 0.04),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.98),
+    inset 0 0 22px rgba(255, 255, 255, 0.36);
+  --glass-hud-shadow:
+    0 10px 28px rgba(24, 58, 114, 0.14),
+    0 2px 6px rgba(14, 165, 233, 0.10),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.98);
+  --glass-th-bg: rgba(244, 249, 255, 0.94);
+}
+
+html[data-surface="liquid-glass"] .rf-shell {
+  background-color: transparent;
+  isolation: isolate;
+}
+
+/* Static GPU-Cached Multi-Lobe Refracted Light Field (0% idle GPU & full backdrop-filter caching) */
+html[data-surface="liquid-glass"] .rf-glass-ambient {
+  display: block;
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  overflow: hidden;
+  background-color: var(--s0);
+  contain: strict;
+}
+
+html[data-surface="liquid-glass"][data-theme="light"] .rf-glass-ambient {
+  background-image:
+    radial-gradient(60vw 52vh at 14% 12%, rgba(56, 189, 248, 0.30) 0%, rgba(125, 211, 252, 0.12) 45%, transparent 72%),
+    radial-gradient(54vw 50vh at 86% 14%, rgba(129, 140, 248, 0.26) 0%, rgba(216, 180, 254, 0.14) 45%, transparent 72%),
+    radial-gradient(58vw 48vh at 48% 92%, rgba(45, 212, 191, 0.22) 0%, rgba(56, 189, 248, 0.10) 48%, transparent 72%),
+    linear-gradient(140deg, #eef5ff 0%, #dceafc 48%, #e9f1fe 100%);
+}
+
+html[data-surface="liquid-glass"][data-theme="dark"] .rf-glass-ambient {
+  background-image:
+    radial-gradient(60vw 52vh at 14% 12%, rgba(14, 165, 233, 0.24) 0%, rgba(34, 211, 238, 0.09) 44%, transparent 72%),
+    radial-gradient(54vw 50vh at 86% 14%, rgba(99, 102, 241, 0.22) 0%, rgba(168, 85, 247, 0.09) 45%, transparent 72%),
+    radial-gradient(58vw 48vh at 48% 92%, rgba(16, 185, 129, 0.16) 0%, rgba(14, 165, 233, 0.08) 48%, transparent 72%),
+    linear-gradient(140deg, #040914 0%, #09152c 48%, #050b18 100%);
+}
+
+/* Frosted TopBar, ContextBar, StatusBar & DFM Bar with Prismatic Specular Hairline */
+html[data-surface="liquid-glass"] .rf-tb {
+  position: relative;
+  z-index: 45;
+  backdrop-filter: blur(14px) saturate(165%);
+  -webkit-backdrop-filter: blur(14px) saturate(165%);
+  box-shadow:
+    var(--glass-rim),
+    0 6px 20px rgba(15, 23, 42, 0.10);
+}
+
+html[data-surface="liquid-glass"] .rf-tb::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(56, 189, 248, 0.45) 22%,
+    rgba(255, 255, 255, 0.52) 50%,
+    rgba(165, 180, 252, 0.42) 78%,
+    transparent 100%
+  );
+  opacity: 0.65;
+}
+
+html[data-surface="liquid-glass"] .rf-ctx {
+  position: relative;
+  z-index: 20;
+  backdrop-filter: blur(12px) saturate(155%);
+  -webkit-backdrop-filter: blur(12px) saturate(155%);
+  box-shadow: var(--glass-rim);
+}
+
+html[data-surface="liquid-glass"] .rf-sb,
+html[data-surface="liquid-glass"] .rf-dfm {
+  box-shadow: var(--glass-rim);
+}
+
+/* Recessed Glass Wells & 3D Convex Liquid-Drop Active Lenses */
+html[data-surface="liquid-glass"] .rf-wsnav,
+html[data-surface="liquid-glass"] .rf-rseg {
+  border-radius: 999px;
+  background: var(--glass-well);
+  border-color: var(--ln);
+  box-shadow:
+    inset 0 1.5px 3px rgba(15, 23, 42, 0.16),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.12),
+    0 1px 0 rgba(255, 255, 255, 0.22);
+  padding: 2.5px;
+}
+
+html[data-surface="liquid-glass"] .rf-lnb,
+html[data-surface="liquid-glass"] .rf-rseg button {
+  border-radius: 999px;
+  transition:
+    background 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 160ms ease,
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms ease,
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html[data-surface="liquid-glass"] .rf-lnb.on,
+html[data-surface="liquid-glass"] .rf-rseg button.on {
+  background: var(--glass-pill-on);
+  color: var(--ac-tx);
+  border-color: var(--ac-l);
+  box-shadow:
+    0 4px 14px rgba(2, 132, 199, 0.22),
+    0 1px 3px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.92),
+    inset 0 -1px 1px rgba(56, 189, 248, 0.24);
+}
+
+html[data-surface="liquid-glass"][data-theme="dark"] .rf-lnb.on,
+html[data-surface="liquid-glass"][data-theme="dark"] .rf-rseg button.on {
+  box-shadow:
+    0 4px 16px rgba(14, 165, 233, 0.34),
+    0 0 10px rgba(34, 211, 238, 0.16),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.42),
+    inset 0 -1px 1px rgba(56, 189, 248, 0.26);
+}
+
+/* Layered parity with workbench.css @layer components (.rf-seg) */
+  html[data-surface="liquid-glass"] .rf-seg {
+    border-radius: 999px;
+    background: var(--glass-well);
+    border-color: var(--ln);
+    box-shadow:
+      inset 0 1.5px 3px rgba(15, 23, 42, 0.16),
+      inset 0 -1px 0 rgba(255, 255, 255, 0.12),
+      0 1px 0 rgba(255, 255, 255, 0.22);
+    padding: 2.5px;
+  }
+
+  html[data-surface="liquid-glass"] .rf-seg button {
+    border-radius: 999px;
+    transition:
+      background 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 160ms ease,
+      box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 180ms ease,
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  html[data-surface="liquid-glass"] .rf-seg button.on {
+    background: var(--glass-pill-on);
+    color: var(--ac-tx);
+    border-color: var(--ac-l);
+    box-shadow:
+      0 4px 14px rgba(2, 132, 199, 0.22),
+      0 1px 3px rgba(15, 23, 42, 0.08),
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.92),
+      inset 0 -1px 1px rgba(56, 189, 248, 0.24);
+  }
+
+  html[data-surface="liquid-glass"][data-theme="dark"] .rf-seg button.on {
+    box-shadow:
+      0 4px 16px rgba(14, 165, 233, 0.34),
+      0 0 10px rgba(34, 211, 238, 0.16),
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.42),
+      inset 0 -1px 1px rgba(56, 189, 248, 0.26);
+  }
+
+/* Floating Sculpted Glass Panels, KPI Cards & Modals with Prismatic Fresnel Rim */
+  html[data-surface="liquid-glass"] .rf-panel {
+    position: relative;
+    border-radius: 14px;
+    backdrop-filter: blur(14px) saturate(165%);
+    -webkit-backdrop-filter: blur(14px) saturate(165%);
+    box-shadow: var(--glass-panel-shadow);
+    transition: box-shadow 200ms ease, border-color 200ms ease;
+  }
+
+  html[data-surface="liquid-glass"] .rf-panel::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--glass-fresnel-border);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  html[data-surface="liquid-glass"] .rf-ph,
+  html[data-surface="liquid-glass"] .rf-pnh,
+  html[data-surface="liquid-glass"] .rf-pnf {
+    background: transparent;
+  }
+
+html[data-surface="liquid-glass"] .rf-kc {
+  position: relative;
+  border-radius: 12px;
+  backdrop-filter: blur(14px) saturate(165%);
+  -webkit-backdrop-filter: blur(14px) saturate(165%);
+  box-shadow: var(--glass-panel-shadow);
+  transition: box-shadow 200ms ease, border-color 200ms ease;
+}
+
+html[data-surface="liquid-glass"] .rf-kc::before,
+html[data-surface="liquid-glass"] .rf-glass-pop::before,
+html[data-surface="liquid-glass"] .rf-3d-hud::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--glass-fresnel-border);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 2;
+}
+
+html[data-surface="liquid-glass"] .rf-insp {
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  box-shadow: var(--glass-rim);
+}
+
+html[data-surface="liquid-glass"] .rf-banner {
+  border-radius: 11px;
+  box-shadow: var(--glass-rim);
+}
+
+html[data-surface="liquid-glass"] .rf-xd,
+html[data-surface="liquid-glass"] .rf-glass-pop {
+  backdrop-filter: blur(18px) saturate(175%);
+  -webkit-backdrop-filter: blur(18px) saturate(175%);
+  box-shadow: var(--shadow-lg);
+}
+
+html[data-surface="liquid-glass"] .rf-glass-pop {
+  border-radius: 16px;
+}
+
+/* Tactile Pill Buttons & Luminous Liquid-Crystal Primary Action (@layer components parity with workbench.css) */
+  html[data-surface="liquid-glass"] .rf-btn {
+    border-radius: 999px;
+    background: var(--glass-btn-bg);
+    box-shadow: var(--glass-rim), 0 2px 6px rgba(15, 23, 42, 0.10);
+    transition:
+      background 160ms ease,
+      border-color 160ms ease,
+      color 150ms ease,
+      box-shadow 180ms ease,
+      transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  html[data-surface="liquid-glass"] .rf-btn:hover:not(:disabled) {
+    background: var(--glass-btn-hover);
+    box-shadow: var(--glass-rim), 0 4px 12px rgba(14, 165, 233, 0.14);
+    transform: translateY(-0.5px);
+  }
+
+  html[data-surface="liquid-glass"] .rf-btn:active:not(:disabled) {
+    transform: scale(0.985);
+  }
+
+  html[data-surface="liquid-glass"] .rf-btn.ghost {
+    background: transparent;
+    box-shadow: none;
+  }
+
+  html[data-surface="liquid-glass"] .rf-btn.ghost:hover:not(:disabled) {
+    background: var(--glass-btn-bg);
+    box-shadow: var(--glass-rim);
+  }
+
+  html[data-surface="liquid-glass"] .rf-btn.pri {
+    position: relative;
+    overflow: hidden;
+    background: var(--glass-pri-bg);
+    border-color: rgba(255, 255, 255, 0.40);
+    box-shadow: var(--glass-pri-shadow);
+  }
+
+  html[data-surface="liquid-glass"] .rf-btn.pri:hover:not(:disabled) {
+    background: var(--glass-pri-hover);
+    border-color: rgba(255, 255, 255, 0.62);
+    box-shadow:
+      0 10px 28px rgba(14, 165, 233, 0.50),
+      0 2px 8px rgba(34, 211, 238, 0.30),
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.78);
+  }
+
+  html[data-surface="liquid-glass"] .rf-btn.acc,
+  html[data-surface="liquid-glass"] .rf-btn.on {
+    background: var(--glass-pill-on);
+    border-color: var(--ac-l);
+    box-shadow: var(--glass-rim), 0 3px 12px rgba(2, 132, 199, 0.20);
+  }
+
+html[data-surface="liquid-glass"] .rf-pill,
+html[data-surface="liquid-glass"] .rf-kpill {
+  border-radius: 999px;
+  background: var(--glass-input);
+  box-shadow: var(--glass-rim), 0 2px 8px rgba(15, 23, 42, 0.08);
+}
+
+/* Frosted Inputs, Crystal Sliders & Cards (@layer components parity for .rf-inp) */
+  html[data-surface="liquid-glass"] .rf-inp {
+    border-radius: 9px;
+    background: var(--glass-input);
+    box-shadow: inset 0 1.5px 3px rgba(15, 23, 42, 0.09), 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
+
+  html[data-surface="liquid-glass"] .rf-inp:focus {
+    box-shadow:
+      0 0 0 2.5px var(--ac-s),
+      0 0 14px rgba(56, 189, 248, 0.18),
+      inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  }
+
+html[data-surface="liquid-glass"] .rf-snf-box {
+  border-radius: 9px;
+  background: var(--glass-input);
+  box-shadow: inset 0 1.5px 3px rgba(15, 23, 42, 0.09), 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+html[data-surface="liquid-glass"] .rf-snf-box:focus-within {
+  box-shadow:
+    0 0 0 2.5px var(--ac-s),
+    0 0 14px rgba(56, 189, 248, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+html[data-surface="liquid-glass"] input[type="range"]::-webkit-slider-thumb {
+  width: 13px;
+  height: 13px;
+  background: radial-gradient(circle at 35% 30%, #ffffff 0%, #bae6fd 52%, #0ea5e9 100%);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow:
+    0 2px 8px rgba(14, 165, 233, 0.45),
+    0 0 0 3px var(--ac-s);
+}
+
+html[data-surface="liquid-glass"] .rf-cardsel button,
+html[data-surface="liquid-glass"] .rf-card-btn,
+html[data-surface="liquid-glass"] .rf-msw {
+  border-radius: 10px;
+  background: var(--glass-input);
+  box-shadow: var(--glass-rim);
+  transition: background 160ms ease, box-shadow 160ms ease, border-color 160ms ease, transform 140ms ease;
+}
+
+html[data-surface="liquid-glass"] .rf-cardsel button:hover,
+html[data-surface="liquid-glass"] .rf-card-btn:hover,
+html[data-surface="liquid-glass"] .rf-msw:hover {
+  background: var(--glass-btn-hover);
+}
+
+html[data-surface="liquid-glass"] .rf-cardsel button.on,
+html[data-surface="liquid-glass"] .rf-msw.on {
+  background: var(--glass-pill-on);
+  box-shadow: 0 4px 14px rgba(2, 132, 199, 0.22), var(--glass-rim);
+}
+
+  html[data-surface="liquid-glass"] .rf-tag {
+    border-radius: 999px;
+  }
+
+html[data-surface="liquid-glass"] .rf-mpill {
+  border-radius: 999px;
+}
+
+/* 3D Viewport Floating visionOS-style Liquid Glass HUD Capsules (WebGL Canvas stays crisp!) */
+html[data-surface="liquid-glass"] .rf-3d-hud {
+  position: relative;
+  border-radius: 999px;
+  backdrop-filter: blur(12px) saturate(160%);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  box-shadow: var(--glass-hud-shadow);
+}
+
+html[data-surface="liquid-glass"] .rf-3d-hud-btn {
+  border-radius: 999px;
+}
+
+/* Keep sticky table headers readable over scrolling rows without per-cell backdrop blur */
+html[data-surface="liquid-glass"] .rf-tbl th {
+  background: var(--glass-th-bg);
+}
+
+html[data-surface="liquid-glass"] .rf-collapsed-rail {
+  backdrop-filter: blur(12px) saturate(155%);
+  -webkit-backdrop-filter: blur(12px) saturate(155%);
+  box-shadow: var(--glass-rim);
+}
+
+/* Accessibility fallback when OS requests Reduced Transparency */
+@media (prefers-reduced-transparency: reduce) {
+  html[data-surface="liquid-glass"][data-theme="dark"] {
+    --s1: #0b1324;
+    --s2: #0f182b;
+    --s3: #142038;
+  }
+  html[data-surface="liquid-glass"][data-theme="light"] {
+    --s1: #eef4fc;
+    --s2: #ffffff;
+    --s3: #f8fbff;
+  }
+  html[data-surface="liquid-glass"] .rf-glass-ambient {
+    background-image: none;
+  }
+}
+}
+
+

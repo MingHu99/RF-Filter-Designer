@@ -1,0 +1,27 @@
+name: 功能建议 / Feature Request
+description: 建议新增滤波器工艺族、拓扑结构、导出格式、求解器桥接或工作流优化
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 使用场景与痛点
+      description: 请描述你正在设计的射频/微波滤波器场景，以及当前软件未能满足的需求。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的功能或交互方案
+      description: 如有参考教材公式、论文（如 Cameron / Hong & Lancaster / IEEE MTT）、VNA 厂商 SCPI 手册或工程规范，欢迎一并列出。
+    validations:
+      required: true
+  - type: dropdown
+    id: priority
+    attributes:
+      label: 你认为该需求的重要程度
+      options:
+        - "核心阻断（没有这个功能无法完成设计）"
+        - "高频提效（能显著节省日常仿真/制图时间）"
+        - "锦上添花（体验优化）"

@@ -1,0 +1,261 @@
+/* ======================================================================
+   RF Filter Designer — V4 Flagship Design System
+   4-tier surface elevation (#060911 -> #0b101b -> #101726 -> #162033)
+   90 / 8 / 2 Color Budget:
+     90% neutral dark slate · 8% cool-cyan interaction · 2% status only
+   ====================================================================== */
+@layer base {
+:root,
+html[data-theme="dark"] {
+  --s0: #05080f; /* L0 canvas: plots, 3D viewport, inputs */
+  --s1: #0a0f1a; /* L1 chrome: 38px topbar, 30px ctxbar, 20px statusbar, 44px rail */
+  --s2: #0f1625; /* L2 panel: inspectors, cards, panels, drawers */
+  --s3: #162034; /* L3 elevated: popovers, palette, menus, toasts */
+  --s4: #1e2c46; /* hover / active overlay on L2-L3 */
+  --s-hover: rgba(255, 255, 255, 0.055);
+  --s-backdrop: rgba(2, 6, 23, 0.72);
+  --shadow-lg: 0 20px 52px rgba(0, 0, 0, 0.65);
+
+  --ln: #1b263b;
+  --ln2: #263652;
+  --ln3: #395075;
+  --t0: #ebf1f8;
+  --t1: #c5d1e2;
+  --t2: #94a6be;
+  --t3: #6c809c;
+  --t4: #4b5e78;
+
+  /* 8% interaction accent — cool cyan only */
+  --ac: #38bdf8;
+  --ac2: #22d3ee;
+  --ac-tx: #e0f2fe;
+  --ac-s: rgba(56, 189, 248, 0.12);
+  --ac-m: rgba(56, 189, 248, 0.22);
+  --ac-l: rgba(56, 189, 248, 0.46);
+  --ac-g: rgba(56, 189, 248, 0.18);
+
+  --pri-bg: #0e7490;
+  --pri-bg-hover: #0891b2;
+  --pri-bd: #0ea5c6;
+  --pri-tx: #ffffff;
+
+  /* 2% semantic status ONLY (PASS / FAIL / warning) */
+  --ok: #34d399;
+  --ok-tx: #a7f3d0;
+  --ok-s: rgba(52, 211, 153, 0.12);
+  --ok-l: rgba(52, 211, 153, 0.42);
+  --wa: #fbbf24;
+  --wa-tx: #fde68a;
+  --wa-s: rgba(251, 191, 36, 0.12);
+  --wa-l: rgba(251, 191, 36, 0.44);
+  --er: #fb7185;
+  --er-tx: #fecdd3;
+  --er-s: rgba(251, 113, 133, 0.13);
+  --er-l: rgba(251, 113, 133, 0.46);
+
+  /* 3D WebGL Studio & Frosted HUD tokens */
+  --vp3d-bg-top: #09101d;
+  --vp3d-bg-bot: #05080f;
+  --vp3d-hud-bg: rgba(9, 15, 28, 0.86);
+  --vp3d-hud-bd: rgba(57, 80, 117, 0.78);
+  --vp3d-hud-tx: #ebf1f8;
+  --vp3d-hud-muted: #94a6be;
+
+  --sans: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", "JetBrains Mono", Consolas, monospace;
+  --h-ctl: 24px;
+  --r: 5px;
+
+  /* Backwards-compat aliases */
+  --rf-canvas: var(--s0);
+  --rf-chrome: var(--s1);
+  --rf-card: var(--s2);
+  --rf-elevated: var(--s3);
+  --rf-border: var(--ln);
+  color-scheme: dark;
+}
+
+html[data-theme="light"] {
+  --s0: #f1f5fa;
+  --s1: #e4ebf4;
+  --s2: #ffffff;
+  --s3: #f8fafd;
+  --s4: #dbe6f4;
+  --s-hover: rgba(15, 23, 42, 0.055);
+  --s-backdrop: rgba(15, 23, 42, 0.42);
+  --shadow-lg: 0 18px 46px rgba(15, 23, 42, 0.18);
+
+  --ln: #cfd9e6;
+  --ln2: #b2c2d6;
+  --ln3: #7f95b2;
+  --t0: #0f172a;
+  --t1: #1e293b;
+  --t2: #334155;
+  --t3: #475569;
+  --t4: #64748b;
+
+  --ac: #0284c7;
+  --ac2: #0369a1;
+  --ac-tx: #075985;
+  --ac-s: rgba(2, 132, 199, 0.11);
+  --ac-m: rgba(2, 132, 199, 0.19);
+  --ac-l: rgba(2, 132, 199, 0.45);
+  --ac-g: rgba(2, 132, 199, 0.16);
+
+  --pri-bg: #0284c7;
+  --pri-bg-hover: #0369a1;
+  --pri-bd: #0369a1;
+  --pri-tx: #ffffff;
+
+  --ok: #059669;
+  --ok-tx: #065f46;
+  --ok-s: rgba(5, 150, 105, 0.10);
+  --ok-l: rgba(5, 150, 105, 0.38);
+  --wa: #b45309;
+  --wa-tx: #92400e;
+  --wa-s: rgba(180, 83, 9, 0.10);
+  --wa-l: rgba(180, 83, 9, 0.38);
+  --er: #e11d48;
+  --er-tx: #9f1239;
+  --er-s: rgba(225, 29, 72, 0.09);
+  --er-l: rgba(225, 29, 72, 0.38);
+
+  /* Cleanroom Light 3D Studio & High-Contrast Frosted HUD (deepened studio slate so silver resonators read crisply) */
+  --vp3d-bg-top: #dce6f4;
+  --vp3d-bg-bot: #c3d2e6;
+  --vp3d-hud-bg: rgba(255, 255, 255, 0.90);
+  --vp3d-hud-bd: rgba(127, 149, 178, 0.58);
+  --vp3d-hud-tx: #0f172a;
+  --vp3d-hud-muted: #475569;
+  color-scheme: light;
+}
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--s0);
+    color: var(--t0);
+    accent-color: var(--ac);
+  }
+
+  /* Desktop workbench shell (>= 64rem / Tailwind lg:): lock root viewport so
+     subpixel 100vh rounding, offscreen tooltips, or portals can never spawn a
+     phantom outer document scrollbar while internal panes scroll cleanly. */
+  @media (min-width: 64rem) {
+    html,
+    body,
+    #root {
+      overflow: hidden;
+      overscroll-behavior: none;
+    }
+  }
+
+  body {
+    font-family: var(--sans);
+    font-size: 12px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  kbd {
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 0 4px;
+    border-radius: 3px;
+    background: var(--s3);
+    border: 1px solid var(--ln2);
+    color: var(--t2);
+    line-height: 15px;
+    display: inline-block;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ac);
+    outline-offset: 1px;
+  }
+}
+
+@layer components {
+  .tabular-nums,
+  .rf-mono {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Hide native number spinners to prevent compact input value clipping (V7 WP5) */
+@layer base {
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+/* Crisp theme-aware scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ln2) transparent;
+}
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--ln2);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ln3);
+}
+
+/* V7 Instrument Range Sliders (theme-aware track + crisp thumb) */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--ln2);
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--s2);
+  border: 2px solid var(--ac);
+  margin-top: -4px;
+  box-shadow: 0 0 0 3px var(--ac-g);
+}
+input[type="range"]::-moz-range-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--ln2);
+}
+input[type="range"]::-moz-range-progress {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--ac);
+}
+input[type="range"]::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--s2);
+  border: 2px solid var(--ac);
+}
+}
+

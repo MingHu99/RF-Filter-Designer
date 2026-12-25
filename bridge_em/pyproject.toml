@@ -1,0 +1,21 @@
+[project]
+name = "rf-filter-bridge-em"
+version = "0.5.0"
+description = "Independent 3D EM & Parametric CAD Bridge Process for RF Filter Designer"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "numpy>=2.1.0",
+]
+
+[project.optional-dependencies]
+hfss = ["pyaedt>=0.11.0"]
+opensource = ["cadquery>=2.4.0", "gmsh>=4.13.0"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E9", "F"]

@@ -1,0 +1,185 @@
+name: RF Filter Designer CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-build-and-gates:
+    name: Frontend Build & V7 UI Gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Run frontend unit tests (vitest)
+        working-directory: frontend
+        run: pnpm test
+
+      - name: Typecheck & production build (tsc -b && vite build)
+        working-directory: frontend
+        run: pnpm run build
+
+      - name: Enforce V7 UI semantic token & CSS static gates
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+
+            function walk(dir, out = []) {
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) walk(full, out);
+                else if (/\.(ts|tsx)$/.test(ent.name)) out.push(full);
+              }
+              return out;
+            }
+
+            const bareRe = /(bg-slate-|text-slate-|border-slate-|bg-[a-z]+-950|text-(cyan|amber|emerald|sky|rose|violet|indigo|slate)-(100|200|300)\b)/g;
+            const violations = [];
+            for (const file of walk("frontend/src")) {
+              const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+              lines.forEach((line, idx) => {
+                if (bareRe.test(line)) violations.push(`${file}:${idx + 1}: ${line.trim()}`);
+                bareRe.lastIndex = 0;
+              });
+            }
+
+            function walkExt(dir, extRe, out = []) {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walkExt(full, extRe, out);
+                else if (extRe.test(entry.name)) out.push(full);
+              }
+              return out;
+            }
+            const cssFiles = walkExt("frontend/src", /\.css$/);
+            const importantViolations = [];
+            for (const cssFile of cssFiles) {
+              const cssRaw = fs.readFileSync(cssFile, "utf8");
+              const cssNoComments = cssRaw.replace(/\/\*[\s\S]*?\*\//g, "");
+              const hits = cssNoComments.match(/!important/g) || [];
+              if (hits.length > 0) importantViolations.push(`${cssFile} (${hits.length})`);
+            }
+            const legacyResizeHandle = fs.existsSync("frontend/src/components/ui/ResizeHandle.tsx");
+
+            console.log(`BARE_DARK_CLASSES=${violations.length}`);
+            console.log(`CSS_FILES_CHECKED=${cssFiles.length}`);
+            console.log(`CSS_IMPORTANT_DECLARATIONS=${importantViolations.length}`);
+            console.log(`LEGACY_RESIZE_HANDLE=${legacyResizeHandle}`);
+
+            if (violations.length > 0) {
+              console.error("Bare dark-palette Tailwind classes found:\n" + violations.slice(0, 20).join("\n"));
+              process.exit(1);
+            }
+            if (importantViolations.length > 0) {
+              console.error("Unexpected !important declarations found in CSS:\n" + importantViolations.join("\n"));
+              process.exit(1);
+            }
+            if (legacyResizeHandle) {
+              console.error("Deprecated ResizeHandle.tsx must not be reintroduced (use SplitResizer.tsx)");
+              process.exit(1);
+            }
+          '
+
+      - name: Upload built frontend/dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  backend-lint-and-test:
+    name: Backend Ruff Lint & Pytest Suite
+    runs-on: ubuntu-latest
+    needs: frontend-build-and-gates
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built frontend/dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Verify frontend/dist artifact present
+        run: test -f frontend/dist/index.html
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Install Python 3.12 & backend dependencies
+        working-directory: backend
+        run: |
+          uv python install 3.12
+          uv sync --frozen
+
+      - name: Run Ruff lint checks
+        working-directory: backend
+        run: uv run ruff check app tests run_server.py ../bridge_em ../packaging
+
+      - name: Run full pytest suite (including offline SPA & Tauri readiness)
+        working-directory: backend
+        run: uv run pytest -q
+
+  tauri-rust-check:
+    name: Tauri v2 Rust Compile Check (Windows)
+    runs-on: windows-latest
+    needs: frontend-build-and-gates
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built frontend/dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Verify frontend/dist artifact present
+        shell: pwsh
+        run: if (-not (Test-Path frontend/dist/index.html)) { throw "Missing frontend/dist/index.html" }
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: frontend/src-tauri -> target
+
+      - name: Cargo check Tauri desktop host
+        run: cargo check --manifest-path frontend/src-tauri/Cargo.toml
