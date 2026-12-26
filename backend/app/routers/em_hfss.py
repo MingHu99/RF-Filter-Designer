@@ -828,6 +828,8 @@ class ExternalAsmStepRequest(StrictBaseModel):
     s2p_text: str | None = None
     opensource_job_id: str | None = None
     damping_factor: FiniteFloat = Field(default=1.0, gt=0.1, le=1.5)
+    expected_iteration: int | None = Field(default=None, ge=0, le=1000)
+    expected_geometry_hash: str | None = Field(default=None, max_length=64)
 
 
 class ExternalAsmRollbackRequest(StrictBaseModel):
@@ -874,6 +876,8 @@ def api_em_external_asm_step(session_id: str, req: ExternalAsmStepRequest) -> Ap
             s2p_text=req.s2p_text,
             opensource_job_id=req.opensource_job_id,
             damping_factor=req.damping_factor,
+            expected_iteration=req.expected_iteration,
+            expected_geometry_hash=req.expected_geometry_hash,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -900,6 +904,23 @@ def api_em_external_asm_rollback(session_id: str, req: ExternalAsmRollbackReques
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ApiEnvelope(
+        ok=True,
+        data=data,
+        diagnostics=Diagnostics(elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3)),
+    )
+
+
+@router.get("/api/v1/em/asm/sessions", response_model=ApiEnvelope[list[dict]])
+def api_em_external_asm_list(
+    filter_kind: str | None = None,
+    limit: int = 20,
+) -> ApiEnvelope[list[dict]]:
+    """List recent persisted and active interactive External-ASM sessions for restart recovery."""
+    from app.services.external_asm_session import external_asm_session_manager
+
+    t0 = time.perf_counter()
+    data = external_asm_session_manager.list_sessions(filter_kind=filter_kind, limit=limit)
     return ApiEnvelope(
         ok=True,
         data=data,

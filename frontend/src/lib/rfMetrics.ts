@@ -10,11 +10,11 @@ import type {
   SpecMaskRule,
 } from '../types/filter'
 
-export type OverallMaskStatus = 'fail' | 'uncovered' | 'pass'
+export type OverallMaskStatus = 'fail' | 'uncovered' | 'partial' | 'pass'
 
 export interface MaskItemEval {
   id: string
-  status: 'pass' | 'fail' | 'uncovered'
+  status: 'pass' | 'fail' | 'partial' | 'uncovered'
   /** Positive means headroom above requirement; negative means violation depth (dB). */
   marginDb: number | null
   coveredPoints: number
@@ -25,8 +25,10 @@ export interface MaskEvalSummary {
   overall: OverallMaskStatus
   allPassed: boolean
   anyUncovered: boolean
+  anyPartial?: boolean
   passCount: number
   failCount: number
+  partialCount?: number
   totalCount: number
   worstMarginDb: number | null
   perMask: Record<string, MaskItemEval>
@@ -140,10 +142,27 @@ export function evaluateMasks(
   if (!response || masks.length === 0) return null
 
   let anyUncovered = false
+  let anyPartial = false
   let passCount = 0
   let failCount = 0
+  let partialCount = 0
   let worstMarginDb: number | null = null
   const perMask: Record<string, MaskItemEval> = {}
+
+  const freqs = response.freq_mhz
+  let fMinData = Infinity
+  let fMaxData = -Infinity
+  let minStep = Infinity
+  for (let i = 0; i < freqs.length; i++) {
+    const f = freqs[i]
+    if (f < fMinData) fMinData = f
+    if (f > fMaxData) fMaxData = f
+    if (i > 0) {
+      const df = Math.abs(f - freqs[i - 1])
+      if (df > 0 && df < minStep) minStep = df
+    }
+  }
+  const edgeTol = Number.isFinite(minStep) ? Math.max(1e-3, 1.5 * minStep) : 1e-3
 
   for (const m of masks) {
     let covered = 0
@@ -176,9 +195,14 @@ export function evaluateMasks(
       }
       anyUncovered = true
     } else {
-      const status = ok ? 'pass' : 'fail'
-      if (ok) passCount++
-      else failCount++
+      const fullyCovered = fMinData <= m.f_start_mhz + edgeTol && fMaxData >= m.f_stop_mhz - edgeTol
+      const status: MaskItemEval['status'] = !ok ? 'fail' : !fullyCovered ? 'partial' : 'pass'
+      if (status === 'pass') passCount++
+      else if (status === 'fail') failCount++
+      else {
+        partialCount++
+        anyPartial = true
+      }
       perMask[m.id] = {
         id: m.id,
         status,
@@ -192,16 +216,18 @@ export function evaluateMasks(
     }
   }
 
-  // FAIL always takes priority over UNCOVERED (#M3)
+  // FAIL always takes priority over UNCOVERED / PARTIAL
   const overall: OverallMaskStatus =
-    failCount > 0 ? 'fail' : anyUncovered ? 'uncovered' : 'pass'
+    failCount > 0 ? 'fail' : anyUncovered ? 'uncovered' : anyPartial ? 'partial' : 'pass'
 
   return {
     overall,
     allPassed: overall === 'pass',
     anyUncovered,
+    anyPartial,
     passCount,
     failCount,
+    partialCount,
     totalCount: masks.length,
     worstMarginDb,
     perMask,
@@ -255,13 +281,14 @@ export function computeLiveKpis(
     }
   }
 
-  // Geometric passband edges (omega = ±0.96) for exact wideband RL evaluation (#L2)
+  // Canonical geometric passband edges (omega = ±1.0) matching backend core/band_metrics.py
   const fStart =
-    spec.filter_type === 'bandpass' ? mapNormalizedOmegaToMhz(spec, -0.96) : 0
+    spec.filter_type === 'bandpass' ? mapNormalizedOmegaToMhz(spec, -1.0) : 0
   const fStop =
     spec.filter_type === 'bandpass'
-      ? mapNormalizedOmegaToMhz(spec, 0.96)
-      : 0.96 * spec.bandwidth_mhz
+      ? mapNormalizedOmegaToMhz(spec, 1.0)
+      : spec.bandwidth_mhz
+  const edgeTol = Math.max(1e-6, 1e-9 * Math.max(Math.abs(fStop), 1.0))
   const targetF0 = spec.filter_type === 'bandpass' ? spec.center_freq_mhz : 0
 
   let worstS11 = -Infinity
@@ -276,7 +303,7 @@ export function computeLiveKpis(
       nearestDist = dist
       nearestIdx = i
     }
-    if (f >= fStart && f <= fStop) {
+    if (f >= fStart - edgeTol && f <= fStop + edgeTol) {
       hasPbPoint = true
       if (response.s11_db[i] > worstS11) worstS11 = response.s11_db[i]
     }

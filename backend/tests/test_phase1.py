@@ -558,7 +558,9 @@ def test_nan_frequency_asymmetry_and_filter_type_validation() -> None:
     with pytest.raises(ValueError):
         simulate_coupling_matrix(out.matrix, num_points=1)
     with pytest.raises(ValueError):
-        simulate_coupling_matrix(out.matrix, center_freq_mhz=100.0, bandwidth_mhz=100.0, span_factor=2.0)
+        simulate_coupling_matrix(out.matrix, center_freq_mhz=100.0, bandwidth_mhz=100.0, span_factor=-2.0)
+    wb_sim = simulate_coupling_matrix(out.matrix, center_freq_mhz=100.0, bandwidth_mhz=100.0, span_factor=2.0)
+    assert float(np.min(wb_sim.freq_mhz)) > 0.0
     with pytest.raises(ValueError):
         simulate_coupling_matrix(out.matrix, omega_norm=np.array([-1.0, 0.0, 1.0]), filter_type="lowpass")
 

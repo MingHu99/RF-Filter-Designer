@@ -202,9 +202,9 @@ def _passband_rl_from_s11(
     center_freq_mhz: float,
     bandwidth_mhz: float,
 ) -> float:
-    pb = (freq_mhz >= center_freq_mhz - 0.48 * bandwidth_mhz) & (
-        freq_mhz <= center_freq_mhz + 0.48 * bandwidth_mhz
-    )
+    from app.core.band_metrics import passband_mask
+
+    pb = passband_mask(freq_mhz, center_freq_mhz, bandwidth_mhz, edge_omega=1.0)
     if not np.any(pb):
         pb = np.ones(len(freq_mhz), dtype=bool)
     s11_db = 20.0 * np.log10(np.maximum(np.abs(s11[pb]), 1e-12))

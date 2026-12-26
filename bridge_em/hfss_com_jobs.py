@@ -642,13 +642,21 @@ def pull_local_hfss_s2p(
     if proc.returncode != 0 or meta.get("stage") == "failed" or not (s2p_file.is_file() and s2p_file.stat().st_size > 0):
         err_msg = meta.get("message") or proc.stderr.strip() or "从 HFSS 拉取 S2P 失败，请确认仿真已完成。"
         raise ValueError(str(err_msg))
+    from bridge_em.em_quality import audit_touchstone_text
+
     s2p_text = s2p_file.read_text(encoding="utf-8", errors="ignore")
+    em_quality = audit_touchstone_text(
+        s2p_text,
+        expected_ports=3 if s2p_file.suffix.lower() == ".s3p" else 2,
+        solver="hfss_com",
+    )
     return {
         "source": "active_com",
         "job_id": job_id,
         "filename": s2p_file.name,
         "s2p_path": str(s2p_file),
         "s2p_text": s2p_text,
+        "em_quality": em_quality,
         "design_name": meta.get("design_name") or design_name or "HFSSDesign",
         "odd_design_name": meta.get("odd_design_name"),
         "half_symmetry": bool(meta.get("half_symmetry", False)),
@@ -658,7 +666,8 @@ def pull_local_hfss_s2p(
 
 
 def get_latest_hfss_s2p(exports_root: Path | None = None) -> dict[str, Any]:
-    """Return the most recently generated .s2p Touchstone file under exports/hfss_jobs."""
+    """Return the most recently generated .s2p or .s3p Touchstone file under exports/hfss_jobs."""
+    from bridge_em.em_quality import audit_touchstone_text
     from bridge_em.hfss_storage import get_hfss_jobs_root
 
     base_dir = exports_root or get_hfss_jobs_root()
@@ -666,19 +675,23 @@ def get_latest_hfss_s2p(exports_root: Path | None = None) -> dict[str, Any]:
         raise ValueError("尚未找到本地 HFSS 作业目录（exports/hfss_jobs）。")
     candidates = [
         p
-        for p in base_dir.rglob("*.s2p")
-        if p.is_file() and p.stat().st_size > 32
+        for pat in ("*.s2p", "*.s3p")
+        for p in base_dir.rglob(pat)
+        if p.is_file() and not p.is_symlink() and p.stat().st_size > 32
     ]
     if not candidates:
-        raise ValueError("本地 HFSS 作业目录中暂无已导出的 .s2p 结果，请先运行 HFSS 求解或点击「拉取当前 HFSS 结果」。")
+        raise ValueError("本地 HFSS 作业目录中暂无已导出的 .s2p / .s3p 结果，请先运行 HFSS 求解或点击「拉取当前 HFSS 结果」。")
     newest = max(candidates, key=lambda p: p.stat().st_mtime)
     s2p_text = newest.read_text(encoding="utf-8", errors="ignore")
+    exp_ports = 3 if newest.suffix.lower() == ".s3p" else 2
+    em_quality = audit_touchstone_text(s2p_text, expected_ports=exp_ports, solver="hfss_job")
     return {
         "source": "latest_job",
         "job_id": newest.parent.name,
         "filename": newest.name,
         "s2p_path": str(newest),
         "s2p_text": s2p_text,
+        "em_quality": em_quality,
         "modified_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(newest.stat().st_mtime)),
     }
 

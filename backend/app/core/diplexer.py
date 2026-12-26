@@ -22,6 +22,7 @@ def least_squares(*args, **kwargs):  # type: ignore[no-untyped-def]
 
     return _least_squares(*args, **kwargs)
 
+from app.core.band_metrics import bandpass_edges_mhz, passband_mask
 from app.core.matrix import CouplingMatrix
 from app.core.response import bandpass_to_lowpass_omega
 from app.core.synth import synthesize_coupling_matrix
@@ -55,10 +56,14 @@ class DiplexerSimulationResult:
     s21_db: np.ndarray
     s31_db: np.ndarray
     s32_db: np.ndarray
+    s22_db: np.ndarray
+    s33_db: np.ndarray
     max_unitarity_error: float  # Full 3x3 max |S^H S - I| across all frequencies
     max_passivity_violation: float  # Max positive excess of spectral norm(S^H S) - 1
-    ch1_passband_rl_db: float
-    ch2_passband_rl_db: float
+    ch1_passband_rl_db: float  # Common port P1 (S11) worst RL in Ch1 passband
+    ch2_passband_rl_db: float  # Common port P1 (S11) worst RL in Ch2 passband
+    p2_port_rl_db: float  # Branch port P2 (S22) worst RL in Ch1 passband
+    p3_port_rl_db: float  # Branch port P3 (S33) worst RL in Ch2 passband
     min_isolation_db: float
 
 
@@ -227,6 +232,8 @@ def simulate_diplexer(
     s21_db = 20.0 * np.log10(np.maximum(np.abs(s21), floor))
     s31_db = 20.0 * np.log10(np.maximum(np.abs(s31), floor))
     s32_db = 20.0 * np.log10(np.maximum(np.abs(s32), floor))
+    s22_db = 20.0 * np.log10(np.maximum(np.abs(s22), floor))
+    s33_db = 20.0 * np.log10(np.maximum(np.abs(s33), floor))
 
     # Full 3x3 Hermitian Gram matrix S^H S across all 3 columns and all frequencies
     gram = np.einsum("kji,kjl->kil", np.conj(s3), s3)
@@ -234,10 +241,12 @@ def simulate_diplexer(
     sigma_max = float(np.max(np.linalg.svd(s3, compute_uv=False)))
     max_passivity_viol = max(0.0, sigma_max - 1.0)
 
-    pb1 = (f_arr >= ch1_f0_mhz - 0.45 * ch1_bw_mhz) & (f_arr <= ch1_f0_mhz + 0.45 * ch1_bw_mhz)
-    pb2 = (f_arr >= ch2_f0_mhz - 0.45 * ch2_bw_mhz) & (f_arr <= ch2_f0_mhz + 0.45 * ch2_bw_mhz)
+    pb1 = passband_mask(f_arr, ch1_f0_mhz, ch1_bw_mhz, edge_omega=1.0)
+    pb2 = passband_mask(f_arr, ch2_f0_mhz, ch2_bw_mhz, edge_omega=1.0)
     ch1_rl = float(-np.max(s11_db[pb1])) if np.any(pb1) else 0.0
     ch2_rl = float(-np.max(s11_db[pb2])) if np.any(pb2) else 0.0
+    p2_rl = float(-np.max(s22_db[pb1])) if np.any(pb1) else 0.0
+    p3_rl = float(-np.max(s33_db[pb2])) if np.any(pb2) else 0.0
     pb_both = pb1 | pb2
     min_iso = float(-np.max(s32_db[pb_both])) if np.any(pb_both) else float(-np.max(s32_db))
 
@@ -253,10 +262,14 @@ def simulate_diplexer(
         s21_db=s21_db,
         s31_db=s31_db,
         s32_db=s32_db,
+        s22_db=s22_db,
+        s33_db=s33_db,
         max_unitarity_error=max_u_err,
         max_passivity_violation=max_passivity_viol,
         ch1_passband_rl_db=ch1_rl,
         ch2_passband_rl_db=ch2_rl,
+        p2_port_rl_db=p2_rl,
+        p3_port_rl_db=p3_rl,
         min_isolation_db=min_iso,
     )
 
@@ -295,17 +308,11 @@ def synthesize_diplexer(
 
     if optimize_junction:
         # Optimize front-end resonators & couplings of both channels + junction susceptance
-        # to cancel mutual reactive loading across both passbands.
-        f_pb1 = np.linspace(
-            ch1.center_freq_mhz - 0.48 * ch1.bandwidth_mhz,
-            ch1.center_freq_mhz + 0.48 * ch1.bandwidth_mhz,
-            31,
-        )
-        f_pb2 = np.linspace(
-            ch2.center_freq_mhz - 0.48 * ch2.bandwidth_mhz,
-            ch2.center_freq_mhz + 0.48 * ch2.bandwidth_mhz,
-            31,
-        )
+        # across exact canonical geometric passband edges to cancel mutual reactive loading.
+        f1_lo, f1_hi = bandpass_edges_mhz(ch1.center_freq_mhz, ch1.bandwidth_mhz, edge_omega=1.0)
+        f2_lo, f2_hi = bandpass_edges_mhz(ch2.center_freq_mhz, ch2.bandwidth_mhz, edge_omega=1.0)
+        f_pb1 = np.linspace(f1_lo, f1_hi, 31)
+        f_pb2 = np.linspace(f2_lo, f2_hi, 31)
         f_opt = np.concatenate([f_pb1, f_pb2])
         target_s11_1 = 10.0 ** (-ch1.return_loss_db / 20.0)
         target_s11_2 = 10.0 ** (-ch2.return_loss_db / 20.0)

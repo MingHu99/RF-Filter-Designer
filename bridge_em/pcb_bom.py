@@ -5,23 +5,24 @@ from __future__ import annotations
 from typing import Any
 
 from bridge_em.geometry_3d import Filter3DModel
+from bridge_em.pcb_fabrication_data import (
+    build_pcb_drill_tools,
+    extract_pcb_fabrication_data,
+)
 
 
 def build_pcb_fabrication_bom(
     model: Filter3DModel,
     dfm: dict[str, Any] | None = None,
     extra_drills: list[tuple[float, float, float]] | tuple[tuple[float, float, float], ...] | None = None,
+    dfm_error: str | None = None,
 ) -> dict[str, Any]:
     """Generate structured Chinese PCB fabrication process sheet & drill table for planar/SIW filters."""
-    meta = model.metadata
-    board = meta.get("board_bounds_xy_mm")
-    if board is not None:
-        (bx0, by0), (bx1, by1) = board
-        span_x, span_y = float(bx1 - bx0), float(by1 - by0)
-    else:
-        bmin, bmax = model.bounding_box_mm
-        span_x, span_y = float(bmax[0] - bmin[0]), float(bmax[1] - bmin[1])
+    fab = extract_pcb_fabrication_data(model)
+    (bx0, by0), (bx1, by1) = fab.board_bounds_xy_mm
+    span_x, span_y = float(bx1 - bx0), float(by1 - by0)
 
+    meta = model.metadata
     sub_name = str(meta.get("substrate_preset", "custom"))
     er = float(meta.get("substrate_er", 3.55))
     tand = float(meta.get("substrate_tan_d", 0.0027))
@@ -29,9 +30,22 @@ def build_pcb_fabrication_bom(
     cu_t = float(meta.get("copper_thickness_mm", 0.0175))
     rq = float(meta.get("roughness_rq_um", 0.60))
     z0 = float(meta.get("z0_ohm", 50.0))
-    vias = list(meta.get("via_hits_xy_d_mm") or ())
-    cpwg_drills = list(extra_drills or ())
-    probe_specs = list(meta.get("probe_specs") or ())
+
+    vias = list(fab.pth_vias_xy_d_mm)
+    probe_bores = list(fab.probe_bores_xy_rpin_rap_mm)
+    if extra_drills is None:
+        cpwg_drills = list(fab.cpwg_vias_xy_d_mm)
+        drill_tools = list(fab.drill_tools)
+    else:
+        cpwg_drills = [(float(x), float(y), float(d)) for x, y, d in extra_drills]
+        drill_tools = list(
+            build_pcb_drill_tools(
+                filter_kind=model.filter_kind,
+                pth_vias_xy_d_mm=fab.pth_vias_xy_d_mm,
+                cpwg_vias_xy_d_mm=cpwg_drills,
+                probe_bores_xy_rpin_rap_mm=fab.probe_bores_xy_rpin_rap_mm,
+            )
+        )
 
     lines: list[str] = [
         f"# 平面高频滤波器 PCB 制板工艺单 ({model.filter_kind.upper()}, N={model.order})",
@@ -52,6 +66,8 @@ def build_pcb_fabrication_bom(
         lines.append(f"- **微带拓扑**: `{meta.get('style')}` · 金属屏蔽盒: `{'启用' if meta.get('shield_enabled') else '开放式'}`")
         if vias:
             lines.append(f"- **接地通孔**: 共 `{len(vias)}` 孔 (PTH 全金属化通孔)")
+    if cpwg_drills:
+        lines.append(f"- **端口 CPWG 缝合过孔**: 共 `{len(cpwg_drills)}` 孔 (PTH 全金属化通孔)")
 
     lines.extend(
         [
@@ -63,24 +79,10 @@ def build_pcb_fabrication_bom(
             "|:---:|---:|---:|:---:|",
         ]
     )
-    by_d: dict[float, tuple[int, str]] = {}
-    for _x, _y, d in vias:
-        dk = round(float(d), 4)
-        cnt, kind_lbl = by_d.get(dk, (0, "PTH 金属化过孔"))
-        by_d[dk] = (cnt + 1, kind_lbl)
-    for _x, _y, d in cpwg_drills:
-        dk = round(float(d), 4)
-        cnt, kind_lbl = by_d.get(dk, (0, "PTH 端口 CPWG 缝合地孔"))
-        merged_lbl = "PTH 金属化过孔 + CPWG 缝合孔" if (cnt > 0 and "缝合" not in kind_lbl) else kind_lbl
-        by_d[dk] = (cnt + 1, merged_lbl)
-    for pr in probe_specs:
-        dk = round(2.0 * float(pr["r_pin"]), 4)
-        cnt, kind_lbl = by_d.get(dk, (0, "PTH 同轴探针馈电孔"))
-        merged_lbl = "PTH 过孔 + 同轴探针孔" if (cnt > 0 and "过孔" in kind_lbl) else "PTH 同轴探针馈电孔"
-        by_d[dk] = (cnt + 1, merged_lbl)
-    if by_d:
-        for idx_t, (dv, (cnt, kind_lbl)) in enumerate(sorted(by_d.items()), start=1):
-            lines.append(f"| T{idx_t:02d} | {dv:.3f} | {cnt} | {kind_lbl} |")
+    if drill_tools:
+        for t in drill_tools:
+            kind_lbl = f"{t['plating']} {t['usage']}"
+            lines.append(f"| {t['tool']} | {float(t['diameter_mm']):.3f} | {int(t['count'])} | {kind_lbl} |")
     else:
         lines.append("| — | — | 0 | 无钻孔（纯单面微带蚀刻） |")
 
@@ -165,22 +167,89 @@ def build_pcb_fabrication_bom(
             lines.append(f"| R{i_r} | {float(lv):.4f} | {gv} |")
             csv_lines.append(f'resonator,{i_r},"microstrip_resonator","", "{float(lv):.4f}","gap={gv}"')
 
-    for idx_t, (dv, (cnt, kind_lbl)) in enumerate(sorted(by_d.items()), start=1):
-        csv_lines.append(f'drill,T{idx_t:02d},"{kind_lbl}","{dv:.3f}","qty={cnt}","tol=±0.03mm"')
+    for t in drill_tools:
+        kind_lbl = f"{t['plating']} {t['usage']}"
+        csv_lines.append(
+            f'drill,{t["tool"]},"{kind_lbl}","{float(t["diameter_mm"]):.3f}","qty={int(t["count"])}","tol={t["tol"]}mm"'
+        )
 
-    if dfm:
+    clean_dfm_error: str | None = (
+        str(dfm_error).strip() if dfm_error is not None and str(dfm_error).strip() else None
+    )
+    if clean_dfm_error is None and isinstance(dfm, dict):
+        dict_err = str(dfm.get("error") or dfm.get("message") or "").strip()
+        if str(dfm.get("status", "")).strip().lower() in ("error", "failed") and dict_err:
+            clean_dfm_error = dict_err
+
+    raw_dfm_status = (
+        str(dfm.get("status", "")).strip().lower() if isinstance(dfm, dict) else ""
+    )
+
+    if clean_dfm_error or raw_dfm_status in ("error", "prohibited", "failed"):
+        dfm_all_ok = False
+        if not clean_dfm_error and raw_dfm_status == "prohibited":
+            dfm_status = "prohibited"
+            proc_lbl = dfm.get("process_label", "") if isinstance(dfm, dict) else ""
+            proh_cnt = dfm.get("prohibited_count", 0) if isinstance(dfm, dict) else 0
+            warn_cnt = dfm.get("warning_count", 0) if isinstance(dfm, dict) else 0
+            pass_cnt = dfm.get("pass_count", 0) if isinstance(dfm, dict) else 0
+            lines.extend(
+                [
+                    "",
+                    f"## 3. PCB DFM 工艺审查 ({proc_lbl})",
+                    (
+                        f"- **总评**: `PROHIBITED` "
+                        f"(禁用 `{proh_cnt}` / 警告 `{warn_cnt}` / 通过 `{pass_cnt}`)"
+                    ),
+                    "- **投板阻断告警**: 检测到超出当前 PCB 制程极限的禁用特征 (`PROHIBITED`)，禁止直接投板，请升级工艺等级或放宽线宽/间距/孔径规格。",
+                ]
+            )
+        else:
+            dfm_status = "error"
+            proc_lbl = (
+                dfm.get("process_label")
+                if isinstance(dfm, dict) and dfm.get("process_label")
+                else "DFM 评估异常 / ERROR"
+            )
+            err_detail = clean_dfm_error or (
+                f"DFM status reported '{raw_dfm_status or 'error'}'"
+            )
+            lines.extend(
+                [
+                    "",
+                    f"## 3. PCB DFM 工艺审查 ({proc_lbl})",
+                    "- **总评**: `ERROR` (DFM 工艺审查执行失败，禁止在未完成工艺校验的情况下直接投板)",
+                    f"- **异常与错误详情**: `{err_detail}`",
+                ]
+            )
+    elif isinstance(dfm, dict) and dfm:
+        dfm_status = raw_dfm_status or "pass"
+        dfm_all_ok = True
         lines.extend(
             [
                 "",
                 f"## 3. PCB DFM 工艺审查 ({dfm.get('process_label', '')})",
                 (
-                    f"- **总评**: `{str(dfm.get('status', 'pass')).upper()}` "
+                    f"- **总评**: `{dfm_status.upper()}` "
                     f"(禁用 `{dfm.get('prohibited_count', 0)}` / 警告 `{dfm.get('warning_count', 0)}` / 通过 `{dfm.get('pass_count', 0)}`)"
                 ),
             ]
         )
+    else:
+        dfm_status = "not_evaluated"
+        dfm_all_ok = True
 
-    dfm_all_ok = True if not dfm else (str(dfm.get("status", "pass")) != "prohibited")
+    drill_summary = [
+        {
+            "tool": str(t["tool"]),
+            "diameter_mm": float(t["diameter_mm"]),
+            "count": int(t["count"]),
+            "plating": str(t["plating"]),
+            "usage": str(t["usage"]),
+            "type": f"{t['plating']} {t['usage']}",
+        }
+        for t in drill_tools
+    ]
     return {
         "markdown": "\n".join(lines) + "\n",
         "csv": "\n".join(csv_lines) + "\n",
@@ -188,11 +257,11 @@ def build_pcb_fabrication_bom(
         "board_y_mm": round(span_y, 3),
         "via_count": len(vias) + len(cpwg_drills),
         "cpwg_via_count": len(cpwg_drills),
-        "probe_count": len(probe_specs),
+        "probe_count": len(probe_bores),
         "dfm": dfm,
+        "dfm_status": dfm_status,
+        "dfm_error": clean_dfm_error,
         "dfm_all_ok": dfm_all_ok,
-        "drill_summary": [
-            {"diameter_mm": d, "count": cnt, "type": kind_lbl}
-            for d, (cnt, kind_lbl) in sorted(by_d.items())
-        ],
+        "drill_tools": [dict(t) for t in drill_tools],
+        "drill_summary": drill_summary,
     }

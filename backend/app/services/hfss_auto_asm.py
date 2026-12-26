@@ -587,13 +587,14 @@ def _evaluate_s2p_metrics(
     center_freq_mhz: float,
     bandwidth_mhz: float,
 ) -> dict[str, Any]:
+    from app.core.band_metrics import bandpass_edges_mhz, passband_mask
+
     parsed = parse_touchstone_s2p_string(s2p_text)
     f = parsed.freq_mhz
     s11_db = 20.0 * np.log10(np.maximum(np.abs(parsed.s11), 1e-12))
     s21_db = 20.0 * np.log10(np.maximum(np.abs(parsed.s21), 1e-12))
-    f_lo = center_freq_mhz - 0.5 * bandwidth_mhz
-    f_hi = center_freq_mhz + 0.5 * bandwidth_mhz
-    pb = (f >= f_lo) & (f <= f_hi)
+    f_lo, f_hi = bandpass_edges_mhz(center_freq_mhz, bandwidth_mhz, edge_omega=1.0)
+    pb = passband_mask(f, center_freq_mhz, bandwidth_mhz, edge_omega=1.0)
     if not np.any(pb):
         pb = np.ones_like(f, dtype=bool)
     pb_rl_db = float(-np.max(s11_db[pb]))

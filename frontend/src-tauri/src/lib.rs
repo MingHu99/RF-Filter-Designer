@@ -821,8 +821,16 @@ fn spawn_local_backend(
         (c, format!("{:?}", backend_dir))
     };
 
+    let install_flavor = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("uninstall.exe").is_file()))
+        .map(|is_nsis| if is_nsis { "desktop_nsis" } else { "desktop_msi" })
+        .unwrap_or("desktop_nsis");
+
     cmd.env("PYTHONUNBUFFERED", "1");
     cmd.env("RF_OFFLINE_DESKTOP", "1");
+    cmd.env("RF_APP_VERSION", env!("CARGO_PKG_VERSION"));
+    cmd.env("RF_INSTALL_FLAVOR", install_flavor);
     cmd.env("RF_DATA_DIR", &data_dir);
     cmd.env("RF_PROJECTS_DIR", &projects_dir);
     cmd.env("RF_API_TOKEN", api_token);

@@ -6,6 +6,7 @@ on:
       - main
       - master
       - "feat/**"
+      - "dev/**"
   pull_request:
     branches:
       - main

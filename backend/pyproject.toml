@@ -1,6 +1,6 @@
 [project]
 name = "rf-filter-designer-backend"
-version = "1.0.0"
+version = "0.3.0"
 description = "Core RF/Microwave filter synthesis, simulation, CME, and EM orchestration backend"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.12,<3.13"

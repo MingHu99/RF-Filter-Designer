@@ -53,6 +53,16 @@ interface OpenSourceJobStatus {
   files: string[]
   s2p_filename: string | null
   s2p_text: string | null
+  em_quality?: {
+    status: 'complete' | 'warning' | 'incomplete' | 'anomalous'
+    usable_for_optimization: boolean
+    port_count: number
+    num_points: number
+    max_singular_value: number
+    max_reciprocity_error: number
+    warnings: string[]
+    errors: string[]
+  } | null
   stdout_tail: string
   stderr_tail: string
   error: string | null
@@ -81,6 +91,10 @@ interface ExternalAsmSessionState {
   target_rl_db: number
   iteration_count: number
   converged: boolean
+  convergence_reason?: string
+  current_geometry_hash?: string
+  last_rho?: number | null
+  idempotent_replay?: boolean
   best_iter: number | null
   best_rl_db: number | null
   best_err_norm: number | null
@@ -97,6 +111,7 @@ interface ExternalAsmSessionState {
     passband_il_db: number
     err_norm: number
     cme_rmse: number
+    trust_region_rho?: number | null
     converged: boolean
     delta_vars_mm: Record<string, number>
     next_vars_mm: Record<string, number>
@@ -108,7 +123,9 @@ interface ExternalAsmSessionState {
     passband_il_db: number
     err_norm: number
     cme_rmse: number
+    trust_region_rho?: number | null
     converged: boolean
+    convergence_reason?: string
     delta_vars_mm: Record<string, number>
     next_vars_mm: Record<string, number>
     freq_mhz?: number[]
@@ -677,6 +694,61 @@ export function OpenSourceEmCard({
     }
   }
 
+  const handleResumeLastExtAsm = async () => {
+    if (extAsmBusy) return
+    extAsmAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    extAsmAbortRef.current = ctrl
+    const myEpoch = ++extAsmEpochRef.current
+    const launchSig = currentDesignSigRef.current
+    setExtAsmBusy(true)
+    setExtAsmErr(null)
+    try {
+      const qs = new URLSearchParams({ filter_kind: filterKind, limit: '10' })
+      const { data: listData } = await getJsonEnvelope<
+        Array<{ session_id: string; order: number; center_freq_mhz: number; bandwidth_mhz: number; iteration_count: number }>
+      >(`/api/v1/em/asm/sessions?${qs.toString()}`, {
+        signal: ctrl.signal,
+        fallbackError: '查询历史外部 ASM 会话失败',
+        timeoutMs: 12_000,
+      })
+      if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== extAsmEpochRef.current) return
+      const match =
+        (listData || []).find(
+          (item) =>
+            item.order === specOrder &&
+            Math.abs(item.center_freq_mhz - centerFreqMhz) <= Math.max(2, 0.01 * centerFreqMhz),
+        ) ?? (listData || [])[0]
+      if (!match) {
+        notify('info', '暂无可恢复的外部 ASM 持久化会话', `当前工艺族 (${filterKind}) 尚未保存过历史检查点`)
+        return
+      }
+      const { data: restored } = await getJsonEnvelope<ExternalAsmSessionState>(
+        `/api/v1/em/asm/session/${encodeURIComponent(match.session_id)}`,
+        { signal: ctrl.signal, fallbackError: '恢复外部 ASM 会话失败', timeoutMs: 15_000 },
+      )
+      if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== extAsmEpochRef.current) return
+      if (restored) {
+        setExtAsmSession({ ...restored, originSig: launchSig })
+        setExtAsmOpen(true)
+        notify(
+          'success',
+          `已从磁盘检查点恢复外部 ASM 会话 ${restored.session_id}`,
+          `已恢复 ${restored.iteration_count} 轮历史 · 几何签名 ${restored.current_geometry_hash ?? '--'}`,
+        )
+      }
+    } catch (e) {
+      if (!mountedRef.current || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+      setExtAsmErr(e instanceof Error ? e.message : String(e))
+      setExtAsmOpen(true)
+    } finally {
+      if (mountedRef.current && extAsmAbortRef.current === ctrl) {
+        extAsmAbortRef.current = null
+        setExtAsmBusy(false)
+      }
+    }
+  }
+
   const handleStepExtAsm = async (opts: { opensourceJobId?: string; s2pText?: string; label?: string }) => {
     if (!extAsmSession || extAsmBusy || isExtAsmStale) return
     extAsmAbortRef.current?.abort()
@@ -693,6 +765,8 @@ export function OpenSourceEmCard({
           opensource_job_id: opts.opensourceJobId ?? null,
           s2p_text: opts.s2pText ?? null,
           damping_factor: extAsmDamping,
+          expected_iteration: extAsmSession.iteration_count,
+          expected_geometry_hash: extAsmSession.current_geometry_hash ?? null,
         },
         { signal: ctrl.signal, fallbackError: '外部 ASM 步进失败', timeoutMs: 90_000 },
       )
@@ -703,13 +777,19 @@ export function OpenSourceEmCard({
           clearStageStale('hfss')
         }
         const step = data.latest_step
+        if (data.idempotent_replay) {
+          notify('info', '检测到完全相同的 S2P 重复提交，已保持当前轮次状态不重复推进')
+          return
+        }
+        const rhoTxt =
+          typeof step?.trust_region_rho === 'number' ? ` · ρ=${step.trust_region_rho.toFixed(2)}` : ''
         notify(
           data.converged ? 'success' : 'info',
           data.converged
             ? `外部 ASM 已达标收敛 (RL ${step?.passband_rl_db.toFixed(1) ?? '--'} dB)`
             : `外部 ASM 步进 #${step?.iteration ?? data.iteration_count} 完成`,
           step
-            ? `RL ${step.passband_rl_db.toFixed(1)} dB · ||ΔM|| ${step.err_norm.toFixed(4)} · 已生成下一轮建议尺寸`
+            ? `RL ${step.passband_rl_db.toFixed(1)} dB · ||ΔM|| ${step.err_norm.toFixed(4)}${rhoTxt} · 已保存检查点`
             : opts.label,
         )
       }
@@ -1254,6 +1334,24 @@ export function OpenSourceEmCard({
               {isThreePortResult ? '，含 S32 支路隔离度' : '，或送入 Stage ④ CME 诊断'}）
             </div>
           )}
+          {job.em_quality && job.em_quality.status !== 'complete' && (
+            <div
+              className={`rf-banner ${job.em_quality.status === 'anomalous' ? 'bad' : 'warn'} text-[11px]`}
+            >
+              <div className="font-semibold">
+                EM 质检状态：{job.em_quality.status.toUpperCase()}
+                {job.em_quality.max_singular_value > 1.0
+                  ? ` · σ_max=${job.em_quality.max_singular_value.toFixed(4)}`
+                  : ''}
+                {!job.em_quality.usable_for_optimization ? '（不建议直接送入自动优化）' : ''}
+              </div>
+              {[...(job.em_quality.errors || []), ...(job.em_quality.warnings || [])].map((msg, i) => (
+                <div key={i} className="mt-0.5">
+                  • {msg}
+                </div>
+              ))}
+            </div>
+          )}
 
           {s2pPreview && (
             <div className="pt-1">
@@ -1310,11 +1408,25 @@ export function OpenSourceEmCard({
                 </select>
               )}
               {extAsmSession && (
-                <span className={`rf-tag rf-mono text-[9.5px] ${isExtAsmStale ? 'am' : extAsmSession.converged ? 'ok' : 'cy'}`}>
+                <span
+                  className={`rf-tag rf-mono text-[9.5px] ${isExtAsmStale ? 'am' : extAsmSession.converged ? 'ok' : 'cy'}`}
+                  title={extAsmSession.convergence_reason || `几何签名 ${extAsmSession.current_geometry_hash ?? '--'}`}
+                >
                   {isExtAsmStale ? '已过期' : `Iter #${extAsmSession.iteration_count}`}
                   {extAsmSession.best_rl_db != null ? ` · Best ${extAsmSession.best_rl_db.toFixed(1)}dB` : ''}
+                  {typeof extAsmSession.last_rho === 'number' ? ` · ρ=${extAsmSession.last_rho.toFixed(2)}` : ''}
                 </span>
               )}
+              <button
+                type="button"
+                disabled={extAsmBusy}
+                onClick={() => void handleResumeLastExtAsm()}
+                className="rf-btn sm ghost"
+                title="从磁盘检查点恢复最近一次保存的外部 ASM 优化会话（跨重启续跑）"
+              >
+                <RotateCcw className="h-2.5 w-2.5" />
+                恢复会话
+              </button>
               <button
                 type="button"
                 disabled={extAsmBusy || !targetRefMatrix}

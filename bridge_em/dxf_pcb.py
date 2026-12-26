@@ -1,7 +1,7 @@
 """Fabrication-Grade 2D PCB / SIW Engineering Drawing DXF Exporter (P0-3).
 
 Produces complete, zero-overlap AutoCAD R12 (AC1009, Metric mm, GB/T 14691 + IPC-2221)
-2D fabrication drawings for ALL 6 planar microstrip & SIW filter kinds:
+2D fabrication drawings for ALL planar microstrip & SIW filter kinds:
   1. 1:1 Plan View (Board outline, Top Copper resonators/feeds/tapers, SIW cross-coupling slots,
      PTH via drills + coax probe antipads, datum crosshairs).
   2. GB/T Linear Dimensions (Overall L x W ±0.10 mm, feed width, key resonator/iris/gap callouts).
@@ -9,13 +9,14 @@ Produces complete, zero-overlap AutoCAD R12 (AC1009, Metric mm, GB/T 14691 + IPC
   4. Ruled Excellon Drill & Feature Summary Table (Tool T01..Tk, Ø mm, PTH/NPTH, Qty, Tol).
   5. IPC / GB/T PCB Fabrication Notes & Title Block.
 
-Strictly decoupled from coaxial CNC drawing logic in ``bridge_em/dxf_export.py`` while reusing its
-shared ``_DxfCanvas`` & ``serialize_r12_dxf`` serializer.
+Consumes canonical fabrication primitives directly from ``bridge_em.pcb_fabrication_data``
+and is strictly decoupled from coaxial CNC drawing logic in ``bridge_em/dxf_export.py`` while
+reusing its shared ``_DxfCanvas`` & ``serialize_r12_dxf`` serializer.
 """
 
 from __future__ import annotations
 
-from collections import Counter
+from collections.abc import Sequence
 from typing import Any
 
 from bridge_em.dxf_canvas import (
@@ -25,10 +26,15 @@ from bridge_em.dxf_canvas import (
 )
 from bridge_em.geometry_3d import (
     BoxPrimitive3D,
-    CylinderPrimitive3D,
     Filter3DModel,
     PolygonPrismPrimitive3D,
     _ensure_ccw_polygon_2d,
+)
+from bridge_em.pcb_fabrication_data import (
+    PcbFabricationData,
+    build_pcb_drill_tools,
+    extract_pcb_fabrication_data,
+    resolve_probe_radii,
 )
 
 _KIND_CN_NAMES: dict[str, str] = {
@@ -46,77 +52,34 @@ _KIND_CN_NAMES: dict[str, str] = {
 
 def _resolve_probe_radii(prb: dict[str, Any]) -> tuple[float, float]:
     """Resolve exact ``(r_pin, r_antipad)`` in mm from ``siw_3d.py`` probe_specs metadata."""
-    if prb.get("r_pin") is not None:
-        r_pin = float(prb["r_pin"])
-    else:
-        r_pin = 0.5 * float(prb.get("probe_diameter_mm", 0.30))
-    if prb.get("r_antipad") is not None:
-        r_ap = float(prb["r_antipad"])
-    else:
-        r_ap = 0.5 * float(prb.get("antipad_diameter_mm", 1.00))
-    return max(0.05, r_pin), max(r_pin + 0.1, r_ap)
+    return resolve_probe_radii(prb)
 
 
-def _resolve_cpwg_launch_summary(model: Filter3DModel) -> tuple[list[tuple[float, float, float, float]], list[tuple[float, float, float]]]:
-    """Reuse Gerber exporter's CPWG launch ground pads & stitching vias so DXF/SVG/Gerber/BOM match 1:1."""
-    try:
-        from bridge_em.gerber_export import export_pcb_gerber_bundle
-
-        summary = export_pcb_gerber_bundle(model).get("summary") or {}
-        pads = [
-            (float(p[0]), float(p[1]), float(p[2]), float(p[3]))
-            for p in (summary.get("cpwg_ground_pads_xy") or ())
-            if len(p) == 4
-        ]
-        vias = [
-            (float(v[0]), float(v[1]), float(v[2]))
-            for v in (summary.get("cpwg_vias_xy_d_mm") or ())
-            if len(v) == 3
-        ]
-        return pads, vias
-    except Exception:  # noqa: BLE001
-        return [], []
+def _resolve_cpwg_launch_summary(
+    model: Filter3DModel,
+) -> tuple[list[tuple[float, float, float, float]], list[tuple[float, float, float]]]:
+    """Extract canonical CPWG launch ground pads & stitching vias directly from ``extract_pcb_fabrication_data``."""
+    fab = extract_pcb_fabrication_data(model)
+    return list(fab.cpwg_ground_pads_xy), list(fab.cpwg_vias_xy_d_mm)
 
 
 def _collect_pcb_drill_table(
     model: Filter3DModel,
     *,
-    cpwg_vias_xy_d_mm: list[tuple[float, float, float]] | None = None,
+    cpwg_vias_xy_d_mm: Sequence[tuple[float, float, float]] | None = None,
+    fab: PcbFabricationData | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate all drilled vias, CPWG edge-launch stitching vias, and coax probe bores."""
-    meta = model.metadata
-    counts: Counter[tuple[float, str, str]] = Counter()
-    for part in model.parts:
-        if str(part.id).startswith("cpwg_stitch_via_"):
-            continue
-        if part.category == "via":
-            usage = "SIW 金属化通孔墙" if model.filter_kind == "siw_cavity" else "射频接地通孔"
-            for prim in part.primitives:
-                if isinstance(prim, CylinderPrimitive3D):
-                    d_mm = round(2.0 * float(prim.radius), 3)
-                    counts[(d_mm, "PTH", usage)] += 1
-
-    for _vx, _vy, vd in cpwg_vias_xy_d_mm or ():
-        counts[(round(float(vd), 3), "PTH", "CPWG 端口接地缝合过孔")] += 1
-
-    for prb in meta.get("probe_specs") or ():
-        if isinstance(prb, dict):
-            r_pin, _ = _resolve_probe_radii(prb)
-            counts[(round(2.0 * r_pin, 3), "PTH", "同轴馈电探针孔")] += 1
-
-    rows: list[dict[str, Any]] = []
-    for idx, ((d_mm, plating, usage), cnt) in enumerate(sorted(counts.items()), start=1):
-        rows.append(
-            {
-                "tool": f"T{idx:02d}",
-                "diameter_mm": d_mm,
-                "plating": plating,
-                "count": int(cnt),
-                "tol": "±0.03",
-                "usage": usage,
-            }
-        )
-    return rows
+    resolved_fab = fab if fab is not None else extract_pcb_fabrication_data(model)
+    if cpwg_vias_xy_d_mm is None:
+        return [dict(row) for row in resolved_fab.drill_tools]
+    tools = build_pcb_drill_tools(
+        filter_kind=model.filter_kind,
+        pth_vias_xy_d_mm=resolved_fab.pth_vias_xy_d_mm,
+        cpwg_vias_xy_d_mm=cpwg_vias_xy_d_mm,
+        probe_bores_xy_rpin_rap_mm=resolved_fab.probe_bores_xy_rpin_rap_mm,
+    )
+    return [dict(row) for row in tools]
 
 
 def _emit_pcb_plan_view(
@@ -128,10 +91,15 @@ def _emit_pcb_plan_view(
     by1: float,
     *,
     datum_size: float,
-    cpwg_pads_xy: list[tuple[float, float, float, float]] | None = None,
-    cpwg_vias_xy_d_mm: list[tuple[float, float, float]] | None = None,
+    cpwg_pads_xy: Sequence[tuple[float, float, float, float]] | None = None,
+    cpwg_vias_xy_d_mm: Sequence[tuple[float, float, float]] | None = None,
+    fab: PcbFabricationData | None = None,
 ) -> list[tuple[float, float, float]]:
     """Emit 1:1 board outline, top copper traces, CPWG launch pads/vias, slots, and drill holes."""
+    resolved_fab = fab if fab is not None else extract_pcb_fabrication_data(model)
+    pads_xy = resolved_fab.cpwg_ground_pads_xy if cpwg_pads_xy is None else cpwg_pads_xy
+    stitch_vias = resolved_fab.cpwg_vias_xy_d_mm if cpwg_vias_xy_d_mm is None else cpwg_vias_xy_d_mm
+
     canvas.rect("OUTLINE", bx0, by0, bx1, by1)
     canvas.line("CENTERLINES", bx0 - datum_size, by0, bx0 + datum_size, by0)
     canvas.line("CENTERLINES", bx0, by0 - datum_size, bx0, by0 + datum_size)
@@ -152,27 +120,24 @@ def _emit_pcb_plan_view(
             for prim in part.primitives:
                 if isinstance(prim, PolygonPrismPrimitive3D):
                     canvas.closed_polyline("HIDDEN", _ensure_ccw_polygon_2d(prim.points_xy))
-        elif part.category == "via":
-            for prim in part.primitives:
-                if isinstance(prim, CylinderPrimitive3D):
-                    cx, cy, r = float(prim.center_start[0]), float(prim.center_start[1]), float(prim.radius)
-                    canvas.circle("TUNING_SCREWS", cx, cy, r)
-                    vias.append((cx, cy, r))
 
-    for px0, py0, px1, py1 in cpwg_pads_xy or ():
+    for t_poly in resolved_fab.cpwg_taper_polys:
+        canvas.closed_polyline("COPPER_TOP", _ensure_ccw_polygon_2d(t_poly))
+    for px0, py0, px1, py1 in pads_xy:
         canvas.rect("COPPER_TOP", px0, py0, px1, py1)
-    for vx, vy, vd in cpwg_vias_xy_d_mm or ():
+
+    for vx, vy, vd in resolved_fab.pth_vias_xy_d_mm:
+        vr = 0.5 * float(vd)
+        canvas.circle("TUNING_SCREWS", vx, vy, vr)
+        vias.append((vx, vy, vr))
+    for vx, vy, vd in stitch_vias:
         vr = 0.5 * float(vd)
         canvas.circle("TUNING_SCREWS", vx, vy, vr)
         vias.append((vx, vy, vr))
 
-    for prb in model.metadata.get("probe_specs") or ():
-        if isinstance(prb, dict):
-            px = float(prb.get("cx", 0.0))
-            py = float(prb.get("cy", 0.0))
-            r_pin, r_ap = _resolve_probe_radii(prb)
-            canvas.circle("PORTS", px, py, r_pin)
-            canvas.circle("HIDDEN", px, py, r_ap)
+    for px, py, r_pin, r_ap in resolved_fab.probe_bores_xy_rpin_rap_mm:
+        canvas.circle("PORTS", px, py, r_pin)
+        canvas.circle("HIDDEN", px, py, r_ap)
     return vias
 
 
@@ -471,14 +436,9 @@ def export_planar_siw_dxf_string(
     if not isinstance(model, Filter3DModel) or not model.parts:
         raise ValueError("model must be a non-empty Filter3DModel.")
 
+    fab = extract_pcb_fabrication_data(model)
+    (bx0, by0), (bx1, by1) = fab.board_bounds_xy_mm
     meta = model.metadata
-    board = meta.get("board_bounds_xy_mm")
-    if board is not None:
-        (bx0, by0), (bx1, by1) = board
-        bx0, by0, bx1, by1 = float(bx0), float(by0), float(bx1), float(by1)
-    else:
-        bmin, bmax = model.bounding_box_mm
-        bx0, by0, bx1, by1 = float(bmin[0]), float(bmin[1]), float(bmax[0]), float(bmax[1])
 
     span_x = max(4.0, bx1 - bx0)
     span_y = max(3.0, by1 - by0)
@@ -489,8 +449,7 @@ def export_planar_siw_dxf_string(
 
     canvas = _DxfCanvas((bx0, by0, 0.0), (bx1, by1, 0.0))
 
-    # 1. Plan view (1:1 mm) + P1 / P2 port markers + Gerber-matched CPWG pads/stitching vias
-    cpwg_pads_xy, cpwg_vias_xy_d = _resolve_cpwg_launch_summary(model)
+    # 1. Plan view (1:1 mm) + P1 / P2 port markers + canonical CPWG pads/stitching vias
     vias = _emit_pcb_plan_view(
         canvas,
         model,
@@ -499,8 +458,9 @@ def export_planar_siw_dxf_string(
         bx1,
         by1,
         datum_size=datum_sz,
-        cpwg_pads_xy=cpwg_pads_xy,
-        cpwg_vias_xy_d_mm=cpwg_vias_xy_d,
+        cpwg_pads_xy=fab.cpwg_ground_pads_xy,
+        cpwg_vias_xy_d_mm=fab.cpwg_vias_xy_d_mm,
+        fab=fab,
     )
     mid_x = 0.5 * (bx0 + bx1)
     placed_ports: list[tuple[str, float]] = []
@@ -530,7 +490,7 @@ def export_planar_siw_dxf_string(
     canvas.dim_horizontal(bx0, bx1, by1, dim_y_top, f"L={_fmt_mm(span_x)} ±0.10", txt_h=dim_h, layer="DIMENSIONS")
     canvas.dim_vertical(by0, by1, bx0, dim_x_left, f"W={_fmt_mm(span_y)} ±0.10", txt_h=dim_h, layer="DIMENSIONS")
 
-    # Key feature callout below board (supports both SIW and all 5 microstrip topologies)
+    # Key feature callout below board (supports both SIW and all microstrip topologies)
     feat_parts: list[str] = []
     if meta.get("feed_width_mm") is not None:
         feat_parts.append(f"馈线宽 W_50={_fmt_mm(float(meta['feed_width_mm']))}mm")
@@ -565,9 +525,9 @@ def export_planar_siw_dxf_string(
         st_y0 = by0 + max(0.0, 0.5 * (span_y - st_h))
         _emit_stackup_diagram(canvas, model, x0=st_x0, y0=st_y0, width=st_w, height=st_h, txt_h=txt_h)
 
-    # 4. Ruled Drill Table strictly below plan view (synced with Gerber/Excellon CPWG stitching vias)
+    # 4. Ruled Drill Table strictly below plan view (1:1 from PcbFabricationData.drill_tools)
     if include_drill_table:
-        drill_rows = _collect_pcb_drill_table(model, cpwg_vias_xy_d_mm=cpwg_vias_xy_d)
+        drill_rows = [dict(row) for row in fab.drill_tools]
         y_cursor = _emit_drill_table(canvas, drill_rows, x0=bx0, y_top=y_cursor, txt_h=txt_h) - 2.2 * txt_h
 
     # 4b. Ruled Element Dimension Schedule Table (for stub-LC / radial-stub / loop-LC / resonators)

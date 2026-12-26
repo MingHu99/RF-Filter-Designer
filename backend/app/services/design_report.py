@@ -110,9 +110,10 @@ def _compute_rf_kpis(
         # Bandstop passband lies OUTSIDE the stopband (+/- 1.5 * BW from f0)
         pb_mask = np.abs(f - center_freq_mhz) >= 1.5 * bandwidth_mhz
     else:
-        pb_lo = max(0.0, center_freq_mhz - 0.5 * bandwidth_mhz)
-        pb_hi = center_freq_mhz + 0.5 * bandwidth_mhz
-        pb_mask = (f >= pb_lo) & (f <= pb_hi)
+        from app.core.band_metrics import bandpass_edges_mhz, passband_mask
+
+        pb_lo, pb_hi = bandpass_edges_mhz(center_freq_mhz, bandwidth_mhz, edge_omega=1.0)
+        pb_mask = passband_mask(f, center_freq_mhz, bandwidth_mhz, edge_omega=1.0)
     if not np.any(pb_mask):
         pb_mask = np.ones_like(f, dtype=bool)
 

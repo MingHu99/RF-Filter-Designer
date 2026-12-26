@@ -827,10 +827,13 @@ def _compute_passband_rl_il(
     if is_lpf:
         lo, hi = 0.0, float(bw)
     else:
-        if not isinstance(f0, (int, float)):
+        if not isinstance(f0, (int, float)) or float(f0) <= 0:
             return None, None
-        lo, hi = float(f0) - 0.5 * float(bw), float(f0) + 0.5 * float(bw)
-    pb_idx = [i for i, f in enumerate(freq_mhz) if lo <= f <= hi]
+        from app.core.band_metrics import bandpass_edges_mhz
+
+        lo, hi = bandpass_edges_mhz(float(f0), float(bw), edge_omega=1.0)
+    tol = max(1e-6, 1e-9 * max(abs(hi), 1.0))
+    pb_idx = [i for i, f in enumerate(freq_mhz) if (lo - tol) <= f <= (hi + tol)]
     if not pb_idx:
         return None, None
     rl_db = round(float(-max(s11_db[i] for i in pb_idx)), 3)

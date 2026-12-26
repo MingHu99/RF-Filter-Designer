@@ -21,6 +21,8 @@ router = APIRouter()
 class AppUpdateDownloadRequest(StrictBaseModel):
     asset_url: str = Field(min_length=12, max_length=2048)
     asset_name: str = Field(min_length=3, max_length=256)
+    expected_sha256: str | None = Field(default=None, max_length=128)
+    expected_size_bytes: int | None = Field(default=None, ge=0, le=512 * 1024 * 1024)
 
 
 class AppUpdateInstallRequest(StrictBaseModel):
@@ -31,7 +33,7 @@ class AppUpdateInstallRequest(StrictBaseModel):
 @router.get("/api/v1/app/update/check", response_model=ApiEnvelope[dict])
 def api_app_update_check(
     force: bool = Query(default=False),
-    include_prerelease: bool = Query(default=True),
+    include_prerelease: bool = Query(default=False),
 ) -> ApiEnvelope[dict]:
     """Check GitHub Releases for a newer version of RF Filter Designer."""
     t0 = time.perf_counter()
@@ -57,6 +59,8 @@ def api_app_update_download(req: AppUpdateDownloadRequest) -> ApiEnvelope[dict]:
         data = start_release_asset_download(
             asset_url=req.asset_url,
             asset_name=req.asset_name,
+            expected_sha256=req.expected_sha256,
+            expected_size_bytes=req.expected_size_bytes,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

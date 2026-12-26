@@ -4,6 +4,7 @@ export type AutoAsmAdviceKind =
   | 'idle'
   | 'running'
   | 'converged'
+  | 'target_rl_unverified'
   | 'screw_locked_stuck'
   | 'improving_continue'
   | 'design_off_band'
@@ -159,17 +160,32 @@ export function evaluateAutoAsmAdvice(input: AutoAsmAdvisorInput): AutoAsmAdvice
     }
   }
 
-  // Converged!
-  if (job.converged || bestRl >= targetRlDb - 0.05) {
+  // Converged — strictly trust backend final convergence verdict (fine mesh + residual + RL)!
+  if (Boolean(job.converged)) {
     return {
       kind: 'converged',
       tone: 'ok',
-      title: `已达标收敛（最优 RL = ${bestRl.toFixed(2)} dB ≥ 目标 ${targetRlDb.toFixed(1)} dB）`,
+      title: `已通过终检收敛（最优 RL = ${bestRl.toFixed(2)} dB ≥ 目标 ${targetRlDb.toFixed(1)} dB）`,
       detail:
         '下一步：① 点击「应用最优尺寸至 3D」写回当前设计；② 可点击「拉取 → ④ CME」核验耦合矩阵，或在下方导出 STEP / 加工 BOM / 验收报告。',
       activeStep: 4,
       primaryAction: 'apply_best',
       secondaryAction: 'pull_cme',
+    }
+  }
+
+  // Passband RL met target (e.g. on coarse mesh or before matrix residual / fine-mesh verification passed)
+  if (bestRl >= targetRlDb - 0.05) {
+    return {
+      kind: 'target_rl_unverified',
+      tone: 'warn',
+      title: `通带 RL 已达标（${bestRl.toFixed(2)} dB），但尚未通过终检收敛`,
+      detail:
+        '该最优 RL 可能来自粗网格阶段，或耦合矩阵残差 / 细网格终检尚未满足收敛判据。建议先「断点续跑」完成细网格终检验证；若确需提前采用，也可先应用最优尺寸后手动拉取全波复核。',
+      activeStep: 3,
+      primaryAction: 'resume_more_iters',
+      secondaryAction: 'apply_best',
+      recommendedExtraIters: 2,
     }
   }
 

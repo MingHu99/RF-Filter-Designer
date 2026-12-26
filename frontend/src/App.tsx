@@ -360,12 +360,12 @@ export default function App() {
     return () => window.removeEventListener('rf:open-update-checker', onOpenUpdateChecker)
   }, [])
 
-  // Silent, non-blocking startup check for remote GitHub Releases (never nags when offline)
+  // Silent, non-blocking startup check for remote GitHub Releases (stable channel by default; never nags when offline)
   useEffect(() => {
     const ctrl = new AbortController()
     const timer = window.setTimeout(() => {
       void getJsonEnvelope<AppUpdateCheckResult>(
-        '/api/v1/app/update/check?force=false&include_prerelease=true',
+        '/api/v1/app/update/check?force=false&include_prerelease=false',
         { signal: ctrl.signal, timeoutMs: 8_000 },
       )
         .then(({ data }) => {

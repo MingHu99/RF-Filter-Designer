@@ -43,8 +43,12 @@ export function DiplexerPanel() {
     s21_db: number[]
     s31_db: number[]
     s32_db: number[]
+    s22_db?: number[]
+    s33_db?: number[]
     ch1_passband_rl_db: number
     ch2_passband_rl_db: number
+    p2_port_rl_db?: number | null
+    p3_port_rl_db?: number | null
     min_isolation_db: number
     max_unitarity_error: number
   } | null>(null)
@@ -162,8 +166,14 @@ export function DiplexerPanel() {
       yAxis: { type: 'value', name: 'dB', min: -80, max: 2, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } } },
       series: [
         { name: 'S11 Common (P1)', type: 'line', showSymbol: false, data: zip(data.s11_db), lineStyle: { color: '#22d3ee', width: 2 } },
-        { name: 'S21 Low (P2)', type: 'line', showSymbol: false, data: zip(data.s21_db), lineStyle: { color: '#fb923c', width: 2.2 } },
-        { name: 'S31 High (P3)', type: 'line', showSymbol: false, data: zip(data.s31_db), lineStyle: { color: '#34d399', width: 2.2 } },
+        { name: 'S21 Low (P1→P2)', type: 'line', showSymbol: false, data: zip(data.s21_db), lineStyle: { color: '#fb923c', width: 2.2 } },
+        { name: 'S31 High (P1→P3)', type: 'line', showSymbol: false, data: zip(data.s31_db), lineStyle: { color: '#34d399', width: 2.2 } },
+        ...(data.s22_db && data.s22_db.length === data.freq_mhz.length
+          ? [{ name: 'S22 Low Port (P2)', type: 'line' as const, showSymbol: false, data: zip(data.s22_db), lineStyle: { color: '#f59e0b', width: 1.4, type: 'dotted' as const } }]
+          : []),
+        ...(data.s33_db && data.s33_db.length === data.freq_mhz.length
+          ? [{ name: 'S33 High Port (P3)', type: 'line' as const, showSymbol: false, data: zip(data.s33_db), lineStyle: { color: '#10b981', width: 1.4, type: 'dotted' as const } }]
+          : []),
         { name: 'S32 Isolation', type: 'line', showSymbol: false, data: zip(data.s32_db), lineStyle: { color: '#a78bfa', width: 1.5, type: 'dashed' } },
       ],
     }
@@ -558,8 +568,34 @@ export function DiplexerPanel() {
               参数已变更 · 待重算
             </span>
           )}
-          <span style={{ color: 'var(--wa-tx)' }}>P2 RL: {data.ch1_passband_rl_db.toFixed(2)} dB</span>
-          <span style={{ color: 'var(--ok-tx)' }}>P3 RL: {data.ch2_passband_rl_db.toFixed(2)} dB</span>
+          <span
+            style={{ color: 'var(--wa-tx)' }}
+            title="公共端口 P1 (S11) 在低频通道通带内的最差回波损耗"
+          >
+            P1(S11) 低频 RL: {data.ch1_passband_rl_db.toFixed(2)} dB
+          </span>
+          <span
+            style={{ color: 'var(--ok-tx)' }}
+            title="公共端口 P1 (S11) 在高频通道通带内的最差回波损耗"
+          >
+            P1(S11) 高频 RL: {data.ch2_passband_rl_db.toFixed(2)} dB
+          </span>
+          {typeof data.p2_port_rl_db === 'number' && (
+            <span
+              style={{ color: 'var(--t1)' }}
+              title="低频分支端口 P2 (S22) 在低频通带内的自身端口回波损耗"
+            >
+              P2(S22) RL: {data.p2_port_rl_db.toFixed(2)} dB
+            </span>
+          )}
+          {typeof data.p3_port_rl_db === 'number' && (
+            <span
+              style={{ color: 'var(--t1)' }}
+              title="高频分支端口 P3 (S33) 在高频通带内的自身端口回波损耗"
+            >
+              P3(S33) RL: {data.p3_port_rl_db.toFixed(2)} dB
+            </span>
+          )}
           <span style={{ color: 'var(--ac-tx)' }}>S32 Isolation: {data.min_isolation_db.toFixed(1)} dB</span>
           <span style={{ color: 'var(--t2)' }}>Unitarity Err: {data.max_unitarity_error.toExponential(1)}</span>
         </div>

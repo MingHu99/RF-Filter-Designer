@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Play,
   RefreshCw,
+  ShieldCheck,
   Tag,
   WifiOff,
   X,
@@ -20,6 +21,7 @@ export interface ReleaseAssetInfo {
   download_url: string
   kind: 'nsis_exe' | 'msi' | 'portable_zip' | 'other'
   downloadable: boolean
+  sha256?: string | null
 }
 
 export interface GitHubReleaseInfo {
@@ -35,14 +37,17 @@ export interface GitHubReleaseInfo {
 
 export interface AppUpdateCheckResult {
   current_version: string
+  install_flavor?: 'desktop_nsis' | 'desktop_msi' | 'portable' | 'dev'
   repo: string
   releases_url: string
   status: 'update_available' | 'up_to_date' | 'no_releases' | 'offline'
+  source?: 'github_api' | 'github_web_fallback' | 'disk_cache' | 'offline'
   has_update: boolean
   include_prerelease: boolean
   latest_release: GitHubReleaseInfo | null
   checked_at: string
   cached: boolean
+  stale_cache?: boolean
   error: string | null
 }
 
@@ -55,6 +60,9 @@ interface DownloadJobState {
   total_bytes: number
   percent: number
   saved_path: string
+  sha256?: string | null
+  expected_sha256?: string | null
+  sha256_verified?: boolean
   error: string | null
 }
 
@@ -85,6 +93,29 @@ function formatAssetKindLabel(kind: ReleaseAssetInfo['kind']): string {
   }
 }
 
+function formatInstallFlavor(flavor?: AppUpdateCheckResult['install_flavor']): string {
+  switch (flavor) {
+    case 'desktop_nsis':
+      return '桌面安装版 (NSIS)'
+    case 'desktop_msi':
+      return '桌面安装版 (MSI)'
+    case 'portable':
+      return '绿色便携版'
+    case 'dev':
+      return '开发模式'
+    default:
+      return ''
+  }
+}
+
+function formatSourceBadge(res: AppUpdateCheckResult | null): string | null {
+  if (!res) return null
+  if (res.stale_cache) return '离线缓存'
+  if (res.source === 'github_web_fallback') return '网页降级通道'
+  if (res.cached) return '本地缓存'
+  return null
+}
+
 function formatReleaseDate(iso: string): string {
   if (!iso) return ''
   const d = new Date(iso)
@@ -105,7 +136,7 @@ export function UpdateCheckerModal({
   const pollAbortRef = useRef<AbortController | null>(null)
   const pollTimerRef = useRef<number | null>(null)
 
-  const [includePrerelease, setIncludePrerelease] = useState(true)
+  const [includePrerelease, setIncludePrerelease] = useState(false)
   const [checking, setChecking] = useState(false)
   const [result, setResult] = useState<AppUpdateCheckResult | null>(initialResult)
   const [dlJob, setDlJob] = useState<DownloadJobState | null>(null)
@@ -215,7 +246,12 @@ export function UpdateCheckerModal({
     try {
       const { data } = await postJsonEnvelope<DownloadJobState>(
         '/api/v1/app/update/download',
-        { asset_url: asset.download_url, asset_name: asset.name },
+        {
+          asset_url: asset.download_url,
+          asset_name: asset.name,
+          expected_sha256: asset.sha256 ?? null,
+          expected_size_bytes: asset.size_bytes > 0 ? asset.size_bytes : null,
+        },
         { fallbackError: '启动更新包下载失败', timeoutMs: 15_000 },
       )
       if (!mountedRef.current || !data) return
@@ -251,6 +287,9 @@ export function UpdateCheckerModal({
 
   const rel = result?.latest_release ?? null
   const downloadableAssets = rel?.assets.filter((a) => a.downloadable) ?? []
+  const buildAppVersion = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '0.3.0'
+  const flavorLabel = formatInstallFlavor(result?.install_flavor)
+  const sourceBadge = formatSourceBadge(result)
 
   return (
     <div
@@ -284,7 +323,8 @@ export function UpdateCheckerModal({
                 软件在线更新 · GitHub Releases
               </h2>
               <p className="text-[10.5px] rf-mono truncate" style={{ color: 'var(--t3)' }}>
-                当前版本 v{result?.current_version ?? '0.2.0'} · {result?.repo ?? 'MingHu99/RF-Filter-Designer'}
+                当前版本 v{result?.current_version ?? buildAppVersion}
+                {flavorLabel ? ` · ${flavorLabel}` : ''} · {result?.repo ?? 'MingHu99/RF-Filter-Designer'}
               </p>
             </div>
           </div>
@@ -350,11 +390,19 @@ export function UpdateCheckerModal({
             <div className="rf-banner warn flex items-start gap-2">
               <WifiOff className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--wa)' }} />
               <div className="min-w-0">
-                <div className="font-semibold">暂时无法连接 GitHub 远程仓库</div>
+                <div className="font-semibold">
+                  暂时无法连接 GitHub 远程仓库{result.stale_cache ? '（下方展示上次缓存版本）' : ''}
+                </div>
                 <div className="text-[11px] mt-0.5 break-words" style={{ color: 'var(--t2)' }}>
                   {result.error || '当前处于离线环境或网络代理受限，本软件离线设计功能不受任何影响。'}
                 </div>
               </div>
+            </div>
+          )}
+
+          {result?.status !== 'offline' && result?.error && (
+            <div className="rf-banner text-[11px]" style={{ color: 'var(--t2)' }}>
+              {result.error}
             </div>
           )}
 
@@ -409,6 +457,7 @@ export function UpdateCheckerModal({
                   <span className={`rf-tag ${rel.prerelease ? 'wa' : 'ok'}`}>
                     {rel.prerelease ? 'Pre-release' : 'Stable'}
                   </span>
+                  {sourceBadge && <span className="rf-tag">{sourceBadge}</span>}
                 </div>
                 <a
                   href={rel.html_url}
@@ -463,6 +512,7 @@ export function UpdateCheckerModal({
                             </div>
                             <div className="text-[10px]" style={{ color: 'var(--t3)' }}>
                               {formatAssetKindLabel(asset.kind)} · {formatBytes(asset.size_bytes)}
+                              {asset.sha256 ? ` · SHA-256 ${asset.sha256.slice(0, 10)}…` : ''}
                             </div>
                           </div>
                           <button
@@ -520,33 +570,48 @@ export function UpdateCheckerModal({
                 />
               </div>
               {dlJob.status === 'downloaded' && (
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <span
-                    className="rf-mono text-[10px] truncate max-w-[300px]"
-                    style={{ color: 'var(--t3)' }}
-                    title={dlJob.saved_path}
-                  >
-                    {dlJob.saved_path}
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={installing}
-                      onClick={() => void handleInstall(true)}
-                      className="rf-btn sm ghost"
-                    >
-                      <FolderOpen className="w-3 h-3" /> 打开目录
-                    </button>
-                    {!dlJob.asset_name.toLowerCase().endsWith('.zip') && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {dlJob.sha256_verified && (
+                        <span
+                          className="rf-tag ok inline-flex items-center gap-1 shrink-0"
+                          title={`SHA-256: ${dlJob.sha256 ?? ''}`}
+                        >
+                          <ShieldCheck className="w-3 h-3" /> SHA-256 已校验
+                        </span>
+                      )}
+                      <span
+                        className="rf-mono text-[10px] truncate max-w-[260px]"
+                        style={{ color: 'var(--t3)' }}
+                        title={dlJob.saved_path}
+                      >
+                        {dlJob.saved_path}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         disabled={installing}
-                        onClick={() => void handleInstall(false)}
-                        className="rf-btn sm pri"
+                        onClick={() => void handleInstall(true)}
+                        className="rf-btn sm ghost"
                       >
-                        <Play className="w-3 h-3" /> 启动安装向导
+                        <FolderOpen className="w-3 h-3" /> 打开目录
                       </button>
-                    )}
+                      {!dlJob.asset_name.toLowerCase().endsWith('.zip') && (
+                        <button
+                          type="button"
+                          disabled={installing}
+                          onClick={() => void handleInstall(false)}
+                          className="rf-btn sm pri"
+                        >
+                          <Play className="w-3 h-3" /> 启动安装向导
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="text-[10px]" style={{ color: 'var(--t3)' }}>
+                    提示：覆盖安装前请先保存当前滤波器工程并停止运行中的 HFSS / 开源 EM 任务，用户工程目录不会受升级影响。
                   </div>
                 </div>
               )}

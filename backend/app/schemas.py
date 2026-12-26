@@ -309,6 +309,7 @@ class HealthResponse(StrictBaseModel):
     """Backend runtime health and scientific stack versions."""
 
     status: Literal["ok"]
+    app_version: str = "0.3.0"
     phase: str
     python_version: str
     packages: dict[str, str]
@@ -532,10 +533,14 @@ class DiplexerResponseData(StrictBaseModel):
     s21_db: list[FiniteFloat]
     s31_db: list[FiniteFloat]
     s32_db: list[FiniteFloat]
+    s22_db: list[FiniteFloat] = Field(default_factory=list)
+    s33_db: list[FiniteFloat] = Field(default_factory=list)
     max_unitarity_error: FiniteFloat
     max_passivity_violation: FiniteFloat = 0.0
     ch1_passband_rl_db: FiniteFloat
     ch2_passband_rl_db: FiniteFloat
+    p2_port_rl_db: FiniteFloat | None = None
+    p3_port_rl_db: FiniteFloat | None = None
     min_isolation_db: FiniteFloat
 
 

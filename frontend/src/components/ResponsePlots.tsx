@@ -298,10 +298,11 @@ export function ResponsePlots() {
     const buildMaskArea = (m: (typeof masks)[number]) => {
       const status = maskEval?.perMask[m.id]?.status ?? 'pass'
       const isFail = status === 'fail'
-      const isUncovered = status === 'uncovered'
+      const isUncovered = status === 'uncovered' || status === 'partial'
+      const statusSuffix = isFail ? ' ✗' : status === 'partial' ? ' (部分覆盖)' : status === 'uncovered' ? ' (未覆盖)' : ''
       return [
         {
-          name: `[${m.parameter.toUpperCase()}] ${m.comparator === 'le' ? '≤' : '≥'} ${m.limit_db}dB${isFail ? ' ✗' : ''}`,
+          name: `[${m.parameter.toUpperCase()}] ${m.comparator === 'le' ? '≤' : '≥'} ${m.limit_db}dB${statusSuffix}`,
           xAxis: m.f_start_mhz,
           yAxis: m.comparator === 'le' ? m.limit_db : -80,
           itemStyle: isFail

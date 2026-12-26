@@ -72,6 +72,13 @@ describe('rfMetrics — frequency mapping, masks & KPIs', () => {
       { id: 'outside', parameter: 's21', f_start_mhz: 5000, f_stop_mhz: 5200, limit_db: -30, comparator: 'le' },
     ])
     expect(uncovEval?.overall).toBe('uncovered')
+
+    const partialEval = evaluateMasks(resp, [
+      { id: 'half-outside', parameter: 's21', f_start_mhz: 2550, f_stop_mhz: 3200, limit_db: -40, comparator: 'le' },
+    ])
+    expect(partialEval?.overall).toBe('partial')
+    expect(partialEval?.allPassed).toBe(false)
+    expect(partialEval?.partialCount).toBe(1)
   })
 
   it('computes live passband RL, IL at f0, and default masks', () => {

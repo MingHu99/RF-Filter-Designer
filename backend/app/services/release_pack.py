@@ -345,8 +345,12 @@ def _evaluate_post_resolved_pcb_dfm(
     model: Any,
     pl: dict[str, Any],
     spec: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Evaluate PCB/SIW DFM rules on the actual resolved 3D CAD payload (never trusting stale/None DFM)."""
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Evaluate PCB/SIW DFM rules on the actual resolved 3D CAD payload.
+
+    Returns ``(dfm_result, error_message)`` so DFM exceptions are explicitly surfaced
+    and NEVER silently converted into a false ``PASS``.
+    """
     from app.core.dfm_pcb import evaluate_microstrip_dfm_rules, evaluate_siw_dfm_rules
 
     meta = dict(getattr(model, "metadata", {}) or {})
@@ -363,18 +367,21 @@ def _evaluate_post_resolved_pcb_dfm(
             cavs = list(pl.get("siw_cavities") or ())
             cav_span = float(cavs[0][2]) if cavs and len(cavs[0]) >= 3 else float(meta.get("cavity_width_mm") or 8.0)
             iris_aps = [float(a[2]) for a in (pl.get("siw_iris_apertures") or ()) if len(a) >= 3 and float(a[2]) > 0.0]
-            return evaluate_siw_dfm_rules(
-                cavity_span_mm=cav_span,
-                via_diameter_mm=float(meta.get("via_diameter_mm") or pl.get("via_diameter_mm") or 0.30),
-                via_pitch_mm=float(meta.get("via_pitch_mm") or pl.get("via_pitch_mm") or 0.55),
-                substrate_height_mm=sub_h,
-                er=er,
-                center_freq_mhz=f0,
-                bandwidth_mhz=bw,
-                min_iris_window_mm=min(iris_aps) if iris_aps else None,
-                min_trace_or_slot_mm=float(pl.get("cpw_gap_mm") or pl.get("feed_width_mm") or 0.30),
-                process_tier=tier,  # type: ignore[arg-type]
-                min_gap_mm_override=pl.get("min_gap_mm"),
+            return (
+                evaluate_siw_dfm_rules(
+                    cavity_span_mm=cav_span,
+                    via_diameter_mm=float(meta.get("via_diameter_mm") or pl.get("via_diameter_mm") or 0.30),
+                    via_pitch_mm=float(meta.get("via_pitch_mm") or pl.get("via_pitch_mm") or 0.55),
+                    substrate_height_mm=sub_h,
+                    er=er,
+                    center_freq_mhz=f0,
+                    bandwidth_mhz=bw,
+                    min_iris_window_mm=min(iris_aps) if iris_aps else None,
+                    min_trace_or_slot_mm=float(pl.get("cpw_gap_mm") or pl.get("feed_width_mm") or 0.30),
+                    process_tier=tier,  # type: ignore[arg-type]
+                    min_gap_mm_override=pl.get("min_gap_mm"),
+                ),
+                None,
             )
         widths = [float(w) for w in (pl.get("strip_widths_mm") or meta.get("strip_widths_mm") or ()) if float(w) > 0.0]
         if not widths and meta.get("feed_width_mm"):
@@ -382,21 +389,24 @@ def _evaluate_post_resolved_pcb_dfm(
         gaps = [float(g) for g in (pl.get("gaps_mm") or meta.get("gaps_mm") or ()) if float(g) > 0.0]
         vias = list(meta.get("via_hits_xy_d_mm") or ())
         gvia_d = min((float(v[2]) for v in vias if float(v[2]) > 0.0), default=None)
-        return evaluate_microstrip_dfm_rules(
-            strip_widths_mm=widths or [0.5],
-            gaps_mm=gaps,
-            substrate_height_mm=sub_h,
-            er=er,
-            center_freq_mhz=f0,
-            bandwidth_mhz=bw,
-            ground_via_diameter_mm=gvia_d,
-            enclosure_width_mm=float(meta["shield_width_mm"]) if meta.get("shield_enabled") and meta.get("shield_width_mm") else None,
-            enclosure_height_mm=float(meta["shield_height_mm"]) if meta.get("shield_enabled") and meta.get("shield_height_mm") else None,
-            process_tier=tier,  # type: ignore[arg-type]
-            min_gap_mm_override=pl.get("min_gap_mm"),
+        return (
+            evaluate_microstrip_dfm_rules(
+                strip_widths_mm=widths or [0.5],
+                gaps_mm=gaps,
+                substrate_height_mm=sub_h,
+                er=er,
+                center_freq_mhz=f0,
+                bandwidth_mhz=bw,
+                ground_via_diameter_mm=gvia_d,
+                enclosure_width_mm=float(meta["shield_width_mm"]) if meta.get("shield_enabled") and meta.get("shield_width_mm") else None,
+                enclosure_height_mm=float(meta["shield_height_mm"]) if meta.get("shield_enabled") and meta.get("shield_height_mm") else None,
+                process_tier=tier,  # type: ignore[arg-type]
+                min_gap_mm_override=pl.get("min_gap_mm"),
+            ),
+            None,
         )
-    except Exception:  # noqa: BLE001
-        return None
+    except Exception as exc:  # noqa: BLE001
+        return None, f"{type(exc).__name__}: {exc}"
 
 
 def build_design_signoff_report_html(
@@ -639,13 +649,18 @@ def build_release_pack_zip(
             # Plot composite TX/RX transmission envelope max(S21, S31) on 2D sign-off plot
             s21_list = [round(float(max(a, b)), 3) for a, b in zip(dpx_resp.s21_db, dpx_resp.s31_db, strict=True)]
         min_rl_dpx = min(float(dpx_resp.ch1_passband_rl_db), float(dpx_resp.ch2_passband_rl_db))
+        min_branch_rl_dpx = min(float(dpx_resp.p2_port_rl_db), float(dpx_resp.p3_port_rl_db))
+        dpx_target_rl = min(float(ch1.return_loss_db), float(ch2.return_loss_db))
+        # Allow 2.0 dB junction-loading sign-off tolerance relative to the actual channel RL target
+        dpx_pass_floor = max(10.0, dpx_target_rl - 2.0)
         checklist.append(
             {
                 "label": "三端口双工器星形结综合与 .s3p 导出",
-                "ok": bool(min_rl_dpx >= 14.0),
+                "ok": bool(min_rl_dpx >= dpx_pass_floor and min_branch_rl_dpx >= dpx_pass_floor),
                 "detail": (
                     f"Ch1={ch1.center_freq_mhz:.0f} MHz / Ch2={ch2.center_freq_mhz:.0f} MHz · "
-                    f"公共口最差 RL={min_rl_dpx:.1f} dB · 通道隔离度={dpx_resp.min_isolation_db:.1f} dB"
+                    f"P1(S11) 最差 RL={min_rl_dpx:.1f} dB · P2/P3(S22/S33) 最差 RL={min_branch_rl_dpx:.1f} dB "
+                    f"(目标 {dpx_target_rl:.1f} dB, 签核线 ≥{dpx_pass_floor:.1f} dB) · 隔离度={dpx_resp.min_isolation_db:.1f} dB"
                 ),
             }
         )
@@ -734,12 +749,16 @@ def build_release_pack_zip(
             f0 = float(spec.get("center_freq_mhz") or 2400.0)
             bw = float(spec.get("bandwidth_mhz") or 100.0)
             q_raw = spec.get("unloaded_q")
-            qu_arg: float | None = None
+            qu_arg: float | list[float] | None = None
             if isinstance(q_raw, (int, float)) and float(q_raw) > 10.0:
                 qu_arg = float(q_raw)
             elif isinstance(q_raw, list) and q_raw:
                 vals = [float(x) for x in q_raw if isinstance(x, (int, float)) and float(x) > 10.0]
-                qu_arg = float(np.mean(vals)) if vals else None
+                if len(vals) == cm.order:
+                    # Preserve per-resonator non-uniform Q_u vector identically
+                    qu_arg = vals
+                elif vals:
+                    qu_arg = float(np.mean(vals))
             filter_mode: Literal["bandpass", "lowpass"] = (
                 "lowpass" if str(spec.get("filter_type") or "").lower() == "lowpass" else "bandpass"
             )
@@ -762,6 +781,10 @@ def build_release_pack_zip(
     elif s2p_content:
         files_to_zip[f"05_Touchstone/{safe_base}.s2p"] = s2p_content.encode("utf-8")
 
+    dfm_manifest_status: str = "not_applicable"
+    dfm_manifest_error: str | None = None
+    cad_watertight: bool | None = None
+
     # 2. 3D CAD (STEP + DXF) + Family-specific BOM / Gerber / CNC CSV
     if geometry_payload and isinstance(geometry_payload, dict):
         from bridge_em.bom_export import build_coaxial_machining_bom
@@ -780,6 +803,7 @@ def build_release_pack_zip(
             geometry_payload=geometry_payload,
         )
         model = build_model_from_payload(pl)
+        cad_watertight = bool(model.is_watertight)
         checklist.append(
             {
                 "label": "3D 几何实体水密性",
@@ -802,6 +826,7 @@ def build_release_pack_zip(
             )
             files_to_zip["04_BOM_CNC_CSV/coaxial_bom.md"] = str(bom.get("markdown", "")).encode("utf-8")
             files_to_zip["04_BOM_CNC_CSV/cnc_holes.csv"] = str(bom.get("csv", "")).encode("utf-8")
+            dfm_manifest_status = "pass" if bool(bom.get("dfm_all_ok", True)) else "prohibited"
             checklist.append(
                 {
                     "label": "同轴 CNC 加工与紧固件 DFM",
@@ -824,6 +849,7 @@ def build_release_pack_zip(
             ) or (n_cav_phys + 1)
             wg_dfm = bom.get("dfm") if isinstance(bom.get("dfm"), dict) else None
             wg_dfm_status = str(wg_dfm.get("status", "pass")).upper() if wg_dfm else "PASS"
+            dfm_manifest_status = wg_dfm_status.lower()
             checklist.append(
                 {
                     "label": "波导加工清单与 CNC DFM 校验",
@@ -839,21 +865,35 @@ def build_release_pack_zip(
                 files_to_zip[f"03_PCB_Gerber_Excellon/{gname}"] = str(gcontent).encode("utf-8")
             svg_bp = export_planar_siw_svg_string(model, dark_mode=False)
             files_to_zip[f"02_CAD_STEP_DXF/{safe_base}_blueprint_2d.svg"] = svg_bp.encode("utf-8")
-            pcb_dfm = _evaluate_post_resolved_pcb_dfm(model, pl, spec)
+            pcb_dfm, pcb_dfm_err = _evaluate_post_resolved_pcb_dfm(model, pl, spec)
             extra_cpwg_drills = list((gerber_pkg.get("summary") or {}).get("cpwg_vias_xy_d_mm") or ())
-            pcb_bom = build_pcb_fabrication_bom(model, dfm=pcb_dfm, extra_drills=extra_cpwg_drills)
+            pcb_bom = build_pcb_fabrication_bom(
+                model,
+                dfm=pcb_dfm,
+                extra_drills=extra_cpwg_drills,
+                dfm_error=pcb_dfm_err,
+            )
             files_to_zip["04_BOM_CNC_CSV/pcb_siw_bom.md"] = str(pcb_bom.get("markdown", "")).encode("utf-8")
             if pcb_bom.get("csv"):
                 files_to_zip["04_BOM_CNC_CSV/pcb_drill_dimensions.csv"] = str(pcb_bom["csv"]).encode("utf-8")
-            pcb_dfm_ok = bool(pcb_bom.get("dfm_all_ok", True))
-            pcb_dfm_lbl = str(pcb_dfm.get("status", "pass")).upper() if isinstance(pcb_dfm, dict) else "PASS"
+            if pcb_dfm is None or pcb_dfm_err:
+                pcb_dfm_ok = False
+                pcb_dfm_lbl = "ERROR"
+                dfm_manifest_status = "error"
+                dfm_manifest_error = pcb_dfm_err or "PCB DFM 评估返回空结果"
+                dfm_detail_suffix = f" · DFM=ERROR ({dfm_manifest_error})"
+            else:
+                pcb_dfm_ok = bool(pcb_bom.get("dfm_all_ok", False))
+                pcb_dfm_lbl = str(pcb_dfm.get("status", "error")).upper()
+                dfm_manifest_status = pcb_dfm_lbl.lower()
+                dfm_detail_suffix = f" · DFM={pcb_dfm_lbl}"
             checklist.append(
                 {
                     "label": "PCB/SIW Gerber + Excellon + 2D 工程蓝图 + DFM 校验",
                     "ok": pcb_dfm_ok,
                     "detail": (
                         f"输出 {len(gerber_pkg.get('files') or {})} 个 Gerber/钻孔 + 2D DXF/SVG 蓝图 · "
-                        f"钻孔 {pcb_bom.get('via_count', 0)} 个 · DFM={pcb_dfm_lbl}"
+                        f"钻孔 {pcb_bom.get('via_count', 0)} 个{dfm_detail_suffix}"
                     ),
                 }
             )
@@ -893,15 +933,48 @@ def build_release_pack_zip(
     )
     files_to_zip["01_Design_Report.html"] = report_html.encode("utf-8")
 
-    # 4. Manifest with SHA-256 checksums
+    # 4. Manifest with SHA-256 checksums, design signature & engineering traceability
+    from app.version import APP_VERSION
+    from bridge_em.em_quality import audit_touchstone_text
+
+    touchstone_audit: dict[str, Any] | None = None
+    if s3p_content:
+        touchstone_audit = audit_touchstone_text(s3p_content, expected_ports=3, solver="release_pack")
+    elif s2p_content:
+        touchstone_audit = audit_touchstone_text(s2p_content, expected_ports=2, solver="release_pack")
+
+    sig_payload = json.dumps(
+        {
+            "filter_kind": filter_kind,
+            "spec": spec,
+            "matrix": matrix,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    ).encode("utf-8")
+    design_signature = hashlib.sha256(sig_payload).hexdigest()[:16]
+
     checksums = {
         fname: {"size_bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}
         for fname, blob in sorted(files_to_zip.items())
     }
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "app_version": APP_VERSION,
         "project_name": project_name,
         "filter_kind": filter_kind,
+        "design_signature": design_signature,
+        "unloaded_q_spec": spec.get("unloaded_q"),
+        "dfm_status": dfm_manifest_status,
+        "dfm_error": dfm_manifest_error,
+        "em_quality": touchstone_audit,
+        "consistency_checks": {
+            "touchstone_present": bool(s2p_content or s3p_content),
+            "cad_watertight": cad_watertight,
+            "dfm_evaluated": dfm_manifest_status not in ("not_applicable", "error"),
+            "all_checklist_ok": all(bool(item.get("ok")) for item in checklist),
+        },
         "generated_at": now_iso,
         "file_count": len(checksums) + 1,
         "checklist": checklist,

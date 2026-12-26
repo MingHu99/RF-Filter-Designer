@@ -85,6 +85,17 @@ if (-not (Test-Path $VenvPython)) {
     throw "Backend Python venv not found at $VenvPython. Run 'cd backend; uv sync' first."
 }
 
+$VersionFile = Join-Path $Root "VERSION"
+if (-not (Test-Path $VersionFile)) {
+    throw "Root VERSION file missing at $VersionFile."
+}
+$AppVersion = (Get-Content $VersionFile -Raw).Trim()
+Write-Step "Verifying unified version alignment across all manifests (v$AppVersion)"
+& $VenvPython (Join-Path $Root "scripts\sync_version.py") --check
+if ($LASTEXITCODE -ne 0) {
+    throw "Version alignment check failed. Run 'python scripts\sync_version.py --write' to align manifests."
+}
+
 # 1. Build frontend/dist
 if (-not $SkipFrontend) {
     Write-Step "Building static frontend bundle (frontend/dist)"
@@ -238,6 +249,9 @@ function Test-FrozenExecutable {
                 if ($r.StatusCode -eq 200) {
                     $body = $r.Content | ConvertFrom-Json
                     if ($body.status -eq "ok" -and $body.benchmarks_loaded -gt 0) {
+                        if ($body.app_version -and ($body.app_version -ne $AppVersion)) {
+                            throw "Frozen executable reported app_version=$($body.app_version), expected $AppVersion."
+                        }
                         $healthy = $true
                         break
                     }
@@ -351,8 +365,8 @@ RF Filter Designer - 离线便携版 (Windows x64)
     }
 
     if (-not $SkipZip) {
-        Write-Step "Compressing Portable Offline ZIP archive"
-        $zipPath = Join-Path $DistPkgRoot "RF_Filter_Designer_Portable_win64.zip"
+        Write-Step "Compressing Portable Offline ZIP archive (v$AppVersion)"
+        $zipPath = Join-Path $DistPkgRoot "RF_Filter_Designer_v${AppVersion}_Portable_win64.zip"
         if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
         Compress-Archive -Path $portableDir -DestinationPath $zipPath -CompressionLevel Optimal
         $zipMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
@@ -418,5 +432,12 @@ if ($Target -eq "tauri" -or $Target -eq "all") {
         Pop-Location
     }
     $bundleDir = Join-Path $FrontendDir "src-tauri\target\release\bundle"
-    Write-Host "[OK] Tauri v2 installers ready under: $bundleDir" -ForegroundColor Green
+    $versionedInstallers = @(
+        Get-ChildItem -Path (Join-Path $bundleDir "nsis") -Filter "*${AppVersion}*.exe" -ErrorAction SilentlyContinue
+        Get-ChildItem -Path (Join-Path $bundleDir "msi") -Filter "*${AppVersion}*.msi" -ErrorAction SilentlyContinue
+    )
+    if ($versionedInstallers.Count -eq 0) {
+        throw "Expected versioned Tauri v2 installers (*${AppVersion}*.exe/.msi) under $bundleDir."
+    }
+    Write-Host "[OK] Tauri v2 installers ready under: $bundleDir ($($versionedInstallers.Name -join ', '))" -ForegroundColor Green
 }

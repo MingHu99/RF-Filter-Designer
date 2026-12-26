@@ -276,10 +276,17 @@ def convert_openems_probes_to_s2p(
     f_stop_hz: float,
     num_points: int = 201,
     z0_ohm: float = 50.0,
+    quality_out: dict[str, Any] | None = None,
 ) -> Path | None:
     """Compute full multi-port Touchstone .s2p/.s3p from native openEMS.exe port probes via DFT."""
+    from bridge_em.em_quality import audit_touchstone_text
+
     z0_val = max(1.0, float(z0_ohm))
     f_sweep = np.linspace(float(f_start_hz), float(f_stop_hz), max(11, int(num_points)))
+    missing_probes: list[str] = []
+    inferred_entries: list[str] = []
+    clipped_count = 0
+    raw_max_abs = 0.0
 
     # 1. Preferred full multi-port excitation path: port_p{exc}_ut{r} / port_p{exc}_it{r}
     exc_ports: list[int] = []
@@ -309,6 +316,7 @@ def convert_openems_probes_to_s2p(
                     f_sweep,
                 )
                 if resp_pair is None:
+                    missing_probes.append(f"port_p{c_idx}_ut{r_idx}")
                     s_rc = np.zeros(f_sweep.size, dtype=np.complex128)
                 else:
                     uf_r, if_r = resp_pair
@@ -317,7 +325,12 @@ def convert_openems_probes_to_s2p(
                     else:
                         s_rc = uf_r / denom_c
                 s_abs = np.abs(s_rc)
-                s_rc = np.where(s_abs > 1.0, s_rc / np.maximum(s_abs, 1e-18), s_rc)
+                cur_max = float(np.max(s_abs)) if s_abs.size else 0.0
+                if cur_max > raw_max_abs:
+                    raw_max_abs = cur_max
+                over_mask = s_abs > 1.0
+                clipped_count += int(np.sum(over_mask))
+                s_rc = np.where(over_mask, s_rc / np.maximum(s_abs, 1e-18), s_rc)
                 s_mat[:, r_idx - 1, c_idx - 1] = s_rc
 
         if n_ports == 3:
@@ -341,8 +354,22 @@ def convert_openems_probes_to_s2p(
                     f"           {s31.real:.6e} {s31.imag:.6e} "
                     f"{s32.real:.6e} {s32.imag:.6e} {s33.real:.6e} {s33.imag:.6e}"
                 )
+            s3p_txt = "\n".join(lines) + "\n"
             s3p_out = job_dir / "openems_result.s3p"
-            s3p_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            s3p_out.write_text(s3p_txt, encoding="utf-8")
+            if quality_out is not None:
+                quality_out.clear()
+                quality_out.update(
+                    audit_touchstone_text(
+                        s3p_txt,
+                        expected_ports=3,
+                        solver="openems",
+                        missing_probes=missing_probes,
+                        inferred_entries=inferred_entries,
+                        clipped_count=clipped_count,
+                        raw_max_abs_s=raw_max_abs,
+                    )
+                )
             return s3p_out
 
         lines = [
@@ -356,8 +383,22 @@ def convert_openems_probes_to_s2p(
                 f"{f_hz / 1e6:.6f} {s11.real:.6e} {s11.imag:.6e} {s21.real:.6e} {s21.imag:.6e} "
                 f"{s12.real:.6e} {s12.imag:.6e} {s22.real:.6e} {s22.imag:.6e}"
             )
+        s2p_txt = "\n".join(lines) + "\n"
         s2p_out = job_dir / "openems_result.s2p"
-        s2p_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        s2p_out.write_text(s2p_txt, encoding="utf-8")
+        if quality_out is not None:
+            quality_out.clear()
+            quality_out.update(
+                audit_touchstone_text(
+                    s2p_txt,
+                    expected_ports=2,
+                    solver="openems",
+                    missing_probes=missing_probes,
+                    inferred_entries=inferred_entries,
+                    clipped_count=clipped_count,
+                    raw_max_abs_s=raw_max_abs,
+                )
+            )
         return s2p_out
 
     # 2. Legacy single-port excitation fallback (port_ut1/it1 .. port_ut3/it3)
@@ -377,16 +418,19 @@ def convert_openems_probes_to_s2p(
 
     pair2 = _dft_openems_port_pair(ut2_p, it2_p, f_sweep)
     if pair2 is None:
+        missing_probes.append("port_ut2")
         s21 = np.zeros_like(s11)
     elif pair2[1] is not None:
         s21 = (0.5 * (pair2[0] - z0_val * pair2[1])) / denom
     else:
         s21 = pair2[0] / denom
 
-    # Clamp numerical edge spikes above unity for clean passive Touchstone output
+    # Record pre-clamp peaks so quality audit surfaces any passivity excursion transparently
     s11_abs = np.abs(s11)
-    s11 = np.where(s11_abs > 1.0, s11 / np.maximum(s11_abs, 1e-18), s11)
     s21_abs = np.abs(s21)
+    raw_max_abs = float(max(np.max(s11_abs), np.max(s21_abs)))
+    clipped_count += int(np.sum(s11_abs > 1.0)) + int(np.sum(s21_abs > 1.0))
+    s11 = np.where(s11_abs > 1.0, s11 / np.maximum(s11_abs, 1e-18), s11)
     s21 = np.where(s21_abs > 1.0, s21 / np.maximum(s21_abs, 1e-18), s21)
 
     ut3_p = job_dir / "port_ut3"
@@ -394,13 +438,17 @@ def convert_openems_probes_to_s2p(
     if ut3_p.is_file():
         pair3 = _dft_openems_port_pair(ut3_p, it3_p, f_sweep)
         if pair3 is None:
+            missing_probes.append("port_ut3")
             s31 = np.zeros_like(s11)
         elif pair3[1] is not None:
             s31 = (0.5 * (pair3[0] - z0_val * pair3[1])) / denom
         else:
             s31 = pair3[0] / denom
         s31_abs = np.abs(s31)
+        raw_max_abs = max(raw_max_abs, float(np.max(s31_abs)))
+        clipped_count += int(np.sum(s31_abs > 1.0))
         s31 = np.where(s31_abs > 1.0, s31 / np.maximum(s31_abs, 1e-18), s31)
+        inferred_entries.append("仅单端口激励：S22/S23/S32/S33 未实际求解（已置零，需全三端口激励）")
         lines = [
             "! openEMS native 3-port FDTD output (legacy Port-1-only excitation fallback)",
             f"# MHz S RI R {z0_val:g}",
@@ -411,10 +459,25 @@ def convert_openems_probes_to_s2p(
             )
             lines.append(f"           {b.real:.6e} {b.imag:.6e} 0.000000e+00 0.000000e+00 0.000000e+00 0.000000e+00")
             lines.append(f"           {c.real:.6e} {c.imag:.6e} 0.000000e+00 0.000000e+00 0.000000e+00 0.000000e+00")
+        s3p_txt = "\n".join(lines) + "\n"
         s3p_out = job_dir / "openems_result.s3p"
-        s3p_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        s3p_out.write_text(s3p_txt, encoding="utf-8")
+        if quality_out is not None:
+            quality_out.clear()
+            quality_out.update(
+                audit_touchstone_text(
+                    s3p_txt,
+                    expected_ports=3,
+                    solver="openems",
+                    missing_probes=missing_probes,
+                    inferred_entries=inferred_entries,
+                    clipped_count=clipped_count,
+                    raw_max_abs_s=raw_max_abs,
+                )
+            )
         return s3p_out
 
+    inferred_entries.append("仅单端口激励：假设 S12=S21 且 S22=S11（非对称结构输出端口匹配可能失真）")
     lines = [
         "! openEMS native FDTD output (legacy Port-1-only excitation fallback; assumes symmetric S22=S11)",
         f"# MHz S RI R {z0_val:g}",
@@ -424,8 +487,22 @@ def convert_openems_probes_to_s2p(
             f"{f_hz / 1e6:.6f} {a.real:.6e} {a.imag:.6e} {b.real:.6e} {b.imag:.6e} "
             f"{b.real:.6e} {b.imag:.6e} {a.real:.6e} {a.imag:.6e}"
         )
+    s2p_txt = "\n".join(lines) + "\n"
     s2p_out = job_dir / "openems_result.s2p"
-    s2p_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    s2p_out.write_text(s2p_txt, encoding="utf-8")
+    if quality_out is not None:
+        quality_out.clear()
+        quality_out.update(
+            audit_touchstone_text(
+                s2p_txt,
+                expected_ports=2,
+                solver="openems",
+                missing_probes=missing_probes,
+                inferred_entries=inferred_entries,
+                clipped_count=clipped_count,
+                raw_max_abs_s=raw_max_abs,
+            )
+        )
     return s2p_out
 
 
@@ -874,9 +951,18 @@ def _write_ascii_stl(parts: list[Any], out_path: Path, solid_name: str) -> int:
     return tri_count
 
 
-def convert_palace_csv_to_s2p(csv_path: Path, out_s2p_path: Path, *, z0_ohm: float = 50.0) -> str:
+def convert_palace_csv_to_s2p(
+    csv_path: Path,
+    out_s2p_path: Path,
+    *,
+    z0_ohm: float = 50.0,
+    quality_out: dict[str, Any] | None = None,
+) -> str:
     """Convert AWS Palace `postpro/port-S.csv` into a standard Touchstone v1.0 `.s2p` or `.s3p` file."""
+    from bridge_em.em_quality import audit_touchstone_text
+
     z0_val = max(1.0, float(z0_ohm))
+    inferred_entries: list[str] = []
     with csv_path.open("r", encoding="utf-8", errors="replace", newline="") as fp:
         reader = csv.reader(fp)
         header = [h.strip().lower() for h in next(reader, [])]
@@ -929,11 +1015,20 @@ def convert_palace_csv_to_s2p(csv_path: Path, out_s2p_path: Path, *, z0_ohm: flo
                             cd, ca = col_map[(r, c)]
                             if cd is not None and ca is not None and len(row) > max(cd, ca):
                                 mat_vals[(r, c)] = (float(row[cd]), float(row[ca]))
-                    # Fill any missing reciprocal entries symmetrically
+                    # Track any missing reciprocal or substituted entries transparently
                     for r in (1, 2, 3):
                         for c in (1, 2, 3):
                             if (r, c) not in mat_vals:
-                                mat_vals[(r, c)] = mat_vals.get((c, r), (-80.0, 0.0))
+                                if (c, r) in mat_vals:
+                                    tag = f"S[{r}][{c}] 缺失（按互易项 S[{c}][{r}] 补全）"
+                                    if tag not in inferred_entries:
+                                        inferred_entries.append(tag)
+                                    mat_vals[(r, c)] = mat_vals[(c, r)]
+                                else:
+                                    tag = f"S[{r}][{c}] 缺失（已按 -80 dB 占位，未实际求解）"
+                                    if tag not in inferred_entries:
+                                        inferred_entries.append(tag)
+                                    mat_vals[(r, c)] = (-80.0, 0.0)
                 except ValueError:
                     continue
                 rows3.append((f_mhz, mat_vals))
@@ -955,12 +1050,26 @@ def convert_palace_csv_to_s2p(csv_path: Path, out_s2p_path: Path, *, z0_ohm: flo
                 )
             s3p_text = "\n".join(lines) + "\n"
             out_s2p_path.with_suffix(".s3p").write_text(s3p_text, encoding="utf-8")
+            if quality_out is not None:
+                quality_out.clear()
+                quality_out.update(
+                    audit_touchstone_text(
+                        s3p_text,
+                        expected_ports=3,
+                        solver="palace",
+                        inferred_entries=inferred_entries,
+                    )
+                )
             return s3p_text
 
         c_s12_db = _find_col(("|s[1][2]|",))
         c_s12_deg = _find_col(("arg(s[1][2])",))
         c_s22_db = _find_col(("|s[2][2]|",))
         c_s22_deg = _find_col(("arg(s[2][2])",))
+        if c_s12_db is None or c_s12_deg is None:
+            inferred_entries.append("S[1][2] 列缺失（按互易项 S[2][1] 补全）")
+        if c_s22_db is None or c_s22_deg is None:
+            inferred_entries.append("S[2][2] 列缺失（按对称项 S[1][1] 补全）")
         rows: list[tuple[float, float, float, float, float, float, float, float, float]] = []
         for row in reader:
             if not row or len(row) <= max(c_f, c_s11_db, c_s11_deg, c_s21_db, c_s21_deg):
@@ -990,6 +1099,16 @@ def convert_palace_csv_to_s2p(csv_path: Path, out_s2p_path: Path, *, z0_ohm: flo
         )
     s2p_text = "\n".join(lines) + "\n"
     out_s2p_path.write_text(s2p_text, encoding="utf-8")
+    if quality_out is not None:
+        quality_out.clear()
+        quality_out.update(
+            audit_touchstone_text(
+                s2p_text,
+                expected_ports=2,
+                solver="palace",
+                inferred_entries=inferred_entries,
+            )
+        )
     return s2p_text
 
 
@@ -1482,6 +1601,7 @@ def launch_opensource_em_job(
                         f"Command {' '.join(cmd)} exited with code {proc.returncode}: {(proc.stderr or '')[-400:]}"
                     )
 
+            em_quality: dict[str, Any] = {}
             # For native openEMS.exe CLI runs, compute Touchstone .s2p from port_ut*/port_it* probes
             if solver == "openems" and use_native_openems_cli:
                 meta_oems = bundle.get("openems_meta") or {}
@@ -1491,24 +1611,36 @@ def launch_opensource_em_job(
                     f_stop_hz=float(meta_oems.get("f_stop_hz", (center_freq_mhz + 1.5 * bandwidth_mhz) * 1e6)),
                     num_points=int(meta_oems.get("num_points", 201)),
                     z0_ohm=float(meta_oems.get("z0_ohm", 50.0)),
+                    quality_out=em_quality,
                 )
 
             # For AWS Palace, automatically convert postpro/port-S.csv into standard Touchstone .s2p
             if solver == "palace":
                 palace_csv = job_dir / "postpro" / "port-S.csv"
                 if palace_csv.is_file() and not palace_csv.is_symlink():
-                    convert_palace_csv_to_s2p(palace_csv, job_dir / "palace_result.s2p", z0_ohm=eff_z0)
+                    convert_palace_csv_to_s2p(
+                        palace_csv,
+                        job_dir / "palace_result.s2p",
+                        z0_ohm=eff_z0,
+                        quality_out=em_quality,
+                    )
 
             s2p_name, s2p_txt = _discover_s2p_text(job_dir)
             if not s2p_name or not s2p_txt:
                 raise RuntimeError(
                     f"Solver {solver} exited 0 without producing a Touchstone .s2p output file in {job_dir.name}."
                 )
+            if not em_quality:
+                from bridge_em.em_quality import audit_touchstone_text
+
+                exp_ports = 3 if (filter_kind == "diplexer_manifold" or s2p_name.lower().endswith(".s3p")) else 2
+                em_quality = audit_touchstone_text(s2p_txt, expected_ports=exp_ports, solver=solver)
             with lock:
                 if status["status"] in ("queued", "running"):
                     status["status"] = "completed"
                     status["s2p_filename"] = s2p_name
                     status["s2p_text"] = s2p_txt
+                    status["em_quality"] = em_quality
                     status["stdout_tail"] = "\n".join(out_chunks)[-2000:]
                     status["stderr_tail"] = "\n".join(err_chunks)[-2000:]
         except _JobCancelledError as exc:

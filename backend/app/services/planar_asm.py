@@ -1356,9 +1356,9 @@ def evaluate_passband_metrics(
     if is_lowpass:
         mask = (freq_mhz >= 0.05 * center_freq_mhz) & (freq_mhz <= 0.92 * center_freq_mhz)
     else:
-        f_lo = center_freq_mhz - 0.5 * bandwidth_mhz
-        f_hi = center_freq_mhz + 0.5 * bandwidth_mhz
-        mask = (freq_mhz >= f_lo) & (freq_mhz <= f_hi)
+        from app.core.band_metrics import passband_mask
+
+        mask = passband_mask(freq_mhz, center_freq_mhz, bandwidth_mhz, edge_omega=1.0)
     if not np.any(mask):
         mask = np.ones_like(freq_mhz, dtype=bool)
     s11_mag = np.maximum(np.abs(s11[mask]), 1e-12)

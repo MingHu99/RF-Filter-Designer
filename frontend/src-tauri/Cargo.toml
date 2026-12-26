@@ -1,6 +1,6 @@
 [package]
 name = "rf-filter-designer-desktop"
-version = "1.0.0"
+version = "0.3.0"
 description = "Offline Tauri v2 desktop wrapper for RF Filter Designer"
 license = "GPL-3.0-or-later"
 edition = "2021"

@@ -354,14 +354,15 @@ def simulate_coupling_matrix(
             raise ValueError(f"num_points must be an integer >= 2 for auto sweep, got {num_points}.")
         sf = _validate_positive_finite(span_factor, "span_factor")
         if filter_type == "bandpass":
-            f_start = f0 - sf * bw
-            if f_start <= 0.0:
-                raise ValueError(
-                    f"Auto sweep start frequency ({f_start:.3f} MHz) is non-positive; "
-                    f"reduce span_factor ({sf}) or increase center_freq_mhz ({f0})."
-                )
-            f_stop = f0 + sf * bw
-            f_arr = np.linspace(f_start, f_stop, num_points, dtype=np.float64)
+            from app.core.band_metrics import plan_auto_sweep_mhz
+
+            f_arr = plan_auto_sweep_mhz(
+                f0,
+                bw,
+                span_factor=sf,
+                num_points=num_points,
+                filter_type="bandpass",
+            )
             w_arr = bandpass_to_lowpass_omega(f_arr, f0, bw)
         else:
             f_arr = np.linspace(0.0, sf * bw, num_points, dtype=np.float64)

@@ -11,7 +11,11 @@ Closes the Stage 2 -> Stage 3 -> Stage 2 optimization loop for ANY external EM s
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import math
+import os
+import re
 import threading
 import time
 import uuid
@@ -32,7 +36,7 @@ from app.core.asm_math import (
     update_trust_region_state,
 )
 from app.core.matrix import CouplingMatrix
-from app.core.response import bandpass_to_lowpass_omega
+from app.runtime_paths import get_exports_dir
 from app.services.planar_asm import (
     PLANAR_SIW_KINDS,
     PlanarAsmVarSpec,
@@ -469,6 +473,60 @@ def _apply_coax_vector(
     return out, var_map
 
 
+_SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+
+
+def _compute_geometry_hash(vars_mm: dict[str, float]) -> str:
+    canonical = json.dumps(
+        {str(k): round(float(v), 4) for k, v in sorted(vars_mm.items())},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()[:16]
+
+
+def _serialize_plan_spec(v: PlanarAsmVarSpec) -> dict[str, Any]:
+    return {
+        "name": v.name,
+        "kind": v.kind,
+        "indices": [int(i) for i in v.indices],
+        "init_val": float(v.init_val),
+        "lo": float(v.lo),
+        "hi": float(v.hi),
+        "max_step": float(v.max_step),
+        "expected_sign": float(v.expected_sign),
+    }
+
+
+def _deserialize_plan_spec(d: dict[str, Any]) -> PlanarAsmVarSpec:
+    return PlanarAsmVarSpec(
+        name=str(d["name"]),
+        kind=str(d["kind"]),
+        indices=tuple(int(i) for i in d["indices"]),
+        init_val=float(d["init_val"]),
+        lo=float(d["lo"]),
+        hi=float(d["hi"]),
+        max_step=float(d["max_step"]),
+        expected_sign=float(d["expected_sign"]),
+    )
+
+
+def _serialize_tr_state(tr: TrustRegionState) -> dict[str, Any]:
+    return {
+        "trust_radius": float(tr.trust_radius),
+        "lam": float(tr.lam),
+        "stagnation_count": int(tr.stagnation_count),
+    }
+
+
+def _deserialize_tr_state(d: dict[str, Any]) -> TrustRegionState:
+    return TrustRegionState(
+        trust_radius=float(d.get("trust_radius", 1.0)),
+        lam=float(d.get("lam", 0.1)),
+        stagnation_count=int(d.get("stagnation_count", 0)),
+    )
+
+
 @dataclass
 class _AsmRollbackSnapshot:
     iteration: int
@@ -521,26 +579,269 @@ class ExternalAsmSession:
     best_payload: dict[str, Any] = field(default_factory=dict)
     best_vars_mm: dict[str, float] = field(default_factory=dict)
     converged: bool = False
+    convergence_reason: str = ""
+    current_geometry_hash: str = ""
+    last_s2p_sha256: str | None = None
+    last_rho: float | None = None
+    stepping: bool = False
     history: list[dict[str, Any]] = field(default_factory=list)
     snapshots: list[_AsmRollbackSnapshot] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
     last_access: float = field(default_factory=time.monotonic)
 
 
 class ExternalAsmSessionManager:
     """Thread-safe stateful manager for interactive external-solver Space Mapping sessions."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, storage_dir: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._sessions: dict[str, ExternalAsmSession] = {}
+        self._storage_dir_override = storage_dir
+
+    def _checkpoints_dir(self) -> Path:
+        root = self._storage_dir_override or (get_exports_dir() / "external_asm_sessions")
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _checkpoint_path(self, session_id: str) -> Path:
+        if not _SESSION_ID_RE.match(session_id or ""):
+            raise ValueError(f"Invalid External ASM session_id: {session_id!r}")
+        return self._checkpoints_dir() / f"{session_id}.json"
+
+    def _save_checkpoint(self, sess: ExternalAsmSession) -> None:
+        """Atomically persist full External-ASM session state so it survives app restarts."""
+        try:
+            path = self._checkpoint_path(sess.session_id)
+            doc = {
+                "schema_version": 1,
+                "session_id": sess.session_id,
+                "filter_kind": sess.filter_kind,
+                "topology": sess.topology,
+                "order": sess.order,
+                "center_freq_mhz": sess.center_freq_mhz,
+                "bandwidth_mhz": sess.bandwidth_mhz,
+                "target_rl_db": sess.target_rl_db,
+                "snap_grid_mm": sess.snap_grid_mm,
+                "symmetric": sess.symmetric,
+                "cm_target_matrix": sess.cm_target.matrix.tolist(),
+                "cm_target_topology": sess.cm_target.topology,
+                "base_payload": sess.base_payload,
+                "plan": [_serialize_plan_spec(v) for v in sess.plan],
+                "x_c_star": sess.x_c_star.tolist(),
+                "x_cur": sess.x_cur.tolist(),
+                "lo_vec": sess.lo_vec.tolist(),
+                "hi_vec": sess.hi_vec.tolist(),
+                "max_step_vec": sess.max_step_vec.tolist(),
+                "margin_lo": sess.margin_lo.tolist(),
+                "margin_hi": sess.margin_hi.tolist(),
+                "B": sess.B.tolist(),
+                "diag_anchor": sess.diag_anchor.tolist(),
+                "scales": sess.scales.tolist(),
+                "sparsity_mask": sess.sparsity_mask.astype(int).tolist(),
+                "tr_state": _serialize_tr_state(sess.tr_state),
+                "current_payload": sess.current_payload,
+                "current_vars_mm": sess.current_vars_mm,
+                "prev_x": sess.prev_x.tolist() if sess.prev_x is not None else None,
+                "prev_xc": sess.prev_xc.tolist() if sess.prev_xc is not None else None,
+                "best_iter": sess.best_iter,
+                "best_rl_db": sess.best_rl_db,
+                "best_err_norm": sess.best_err_norm if math.isfinite(sess.best_err_norm) else None,
+                "best_payload": sess.best_payload,
+                "best_vars_mm": sess.best_vars_mm,
+                "converged": sess.converged,
+                "convergence_reason": sess.convergence_reason,
+                "current_geometry_hash": sess.current_geometry_hash,
+                "last_s2p_sha256": sess.last_s2p_sha256,
+                "last_rho": sess.last_rho,
+                "history": [
+                    {k: v for k, v in h.items() if k not in ("freq_mhz", "s11_db", "s21_db")}
+                    for h in sess.history
+                ],
+                "snapshots": [
+                    {
+                        "iteration": s.iteration,
+                        "x_cur": s.x_cur.tolist(),
+                        "B": s.B.tolist(),
+                        "tr_state": _serialize_tr_state(s.tr_state),
+                        "prev_x": s.prev_x.tolist() if s.prev_x is not None else None,
+                        "prev_xc": s.prev_xc.tolist() if s.prev_xc is not None else None,
+                        "payload": s.payload,
+                        "vars_mm": s.vars_mm,
+                        "passband_rl_db": s.passband_rl_db,
+                        "passband_il_db": s.passband_il_db,
+                        "err_norm": s.err_norm if math.isfinite(s.err_norm) else None,
+                        "cme_rmse": s.cme_rmse if math.isfinite(s.cme_rmse) else None,
+                    }
+                    for s in sess.snapshots
+                ],
+                "created_at": sess.created_at,
+                "updated_at": sess.updated_at,
+            }
+            tmp = path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+            tmp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _load_checkpoint_locked(self, session_id: str) -> ExternalAsmSession | None:
+        if not _SESSION_ID_RE.match(session_id or ""):
+            return None
+        path = self._checkpoints_dir() / f"{session_id}.json"
+        if not path.is_file():
+            return None
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            cm_target = CouplingMatrix.from_array(
+                np.asarray(doc["cm_target_matrix"], dtype=np.float64),
+                str(doc.get("cm_target_topology") or doc.get("topology") or "folded"),
+            )
+            snaps = [
+                _AsmRollbackSnapshot(
+                    iteration=int(sd["iteration"]),
+                    x_cur=np.asarray(sd["x_cur"], dtype=np.float64),
+                    B=np.asarray(sd["B"], dtype=np.float64),
+                    tr_state=_deserialize_tr_state(sd["tr_state"]),
+                    prev_x=np.asarray(sd["prev_x"], dtype=np.float64) if sd.get("prev_x") is not None else None,
+                    prev_xc=np.asarray(sd["prev_xc"], dtype=np.float64) if sd.get("prev_xc") is not None else None,
+                    payload=dict(sd["payload"]),
+                    vars_mm={str(k): float(v) for k, v in dict(sd["vars_mm"]).items()},
+                    passband_rl_db=float(sd["passband_rl_db"]),
+                    passband_il_db=float(sd["passband_il_db"]),
+                    err_norm=float(sd["err_norm"]) if sd.get("err_norm") is not None else float("inf"),
+                    cme_rmse=float(sd["cme_rmse"]) if sd.get("cme_rmse") is not None else float("inf"),
+                )
+                for sd in (doc.get("snapshots") or [])
+            ]
+            cur_vars = {str(k): float(v) for k, v in dict(doc["current_vars_mm"]).items()}
+            sess = ExternalAsmSession(
+                session_id=str(doc["session_id"]),
+                filter_kind=str(doc["filter_kind"]),
+                topology=str(doc["topology"]),
+                order=int(doc["order"]),
+                center_freq_mhz=float(doc["center_freq_mhz"]),
+                bandwidth_mhz=float(doc["bandwidth_mhz"]),
+                target_rl_db=float(doc["target_rl_db"]),
+                snap_grid_mm=float(doc["snap_grid_mm"]),
+                symmetric=bool(doc["symmetric"]),
+                cm_target=cm_target,
+                base_payload=dict(doc["base_payload"]),
+                plan=[_deserialize_plan_spec(p) for p in doc["plan"]],
+                x_c_star=np.asarray(doc["x_c_star"], dtype=np.float64),
+                x_cur=np.asarray(doc["x_cur"], dtype=np.float64),
+                lo_vec=np.asarray(doc["lo_vec"], dtype=np.float64),
+                hi_vec=np.asarray(doc["hi_vec"], dtype=np.float64),
+                max_step_vec=np.asarray(doc["max_step_vec"], dtype=np.float64),
+                margin_lo=np.asarray(doc["margin_lo"], dtype=np.float64),
+                margin_hi=np.asarray(doc["margin_hi"], dtype=np.float64),
+                B=np.asarray(doc["B"], dtype=np.float64),
+                diag_anchor=np.asarray(doc["diag_anchor"], dtype=np.float64),
+                scales=np.asarray(doc["scales"], dtype=np.float64),
+                sparsity_mask=np.asarray(doc["sparsity_mask"], dtype=bool),
+                tr_state=_deserialize_tr_state(doc["tr_state"]),
+                current_payload=dict(doc["current_payload"]),
+                current_vars_mm=cur_vars,
+                prev_x=np.asarray(doc["prev_x"], dtype=np.float64) if doc.get("prev_x") is not None else None,
+                prev_xc=np.asarray(doc["prev_xc"], dtype=np.float64) if doc.get("prev_xc") is not None else None,
+                best_iter=int(doc.get("best_iter", 0)),
+                best_rl_db=float(doc.get("best_rl_db", -999.0)),
+                best_err_norm=float(doc["best_err_norm"]) if doc.get("best_err_norm") is not None else float("inf"),
+                best_payload=dict(doc.get("best_payload") or {}),
+                best_vars_mm={str(k): float(v) for k, v in dict(doc.get("best_vars_mm") or {}).items()},
+                converged=bool(doc.get("converged", False)),
+                convergence_reason=str(doc.get("convergence_reason") or ""),
+                current_geometry_hash=str(doc.get("current_geometry_hash") or _compute_geometry_hash(cur_vars)),
+                last_s2p_sha256=doc.get("last_s2p_sha256"),
+                last_rho=float(doc["last_rho"]) if doc.get("last_rho") is not None else None,
+                history=list(doc.get("history") or []),
+                snapshots=snaps,
+                created_at=float(doc.get("created_at", time.time())),
+                updated_at=float(doc.get("updated_at", time.time())),
+                last_access=time.monotonic(),
+            )
+            self._sessions[sess.session_id] = sess
+            return sess
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _get_or_restore_locked(self, session_id: str) -> ExternalAsmSession:
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            sess = self._load_checkpoint_locked(session_id)
+        if sess is None:
+            raise KeyError(f"External ASM session not found: {session_id}")
+        sess.last_access = time.monotonic()
+        return sess
+
+    def list_sessions(
+        self,
+        *,
+        filter_kind: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List recent persisted and in-memory External-ASM sessions for restart recovery."""
+        summaries: dict[str, dict[str, Any]] = {}
+        try:
+            for fp in self._checkpoints_dir().glob("*.json"):
+                try:
+                    doc = json.loads(fp.read_text(encoding="utf-8"))
+                    sid = str(doc.get("session_id") or fp.stem)
+                    fk = str(doc.get("filter_kind") or "")
+                    if filter_kind and fk != filter_kind:
+                        continue
+                    summaries[sid] = {
+                        "session_id": sid,
+                        "filter_kind": fk,
+                        "topology": str(doc.get("topology") or ""),
+                        "order": int(doc.get("order") or 0),
+                        "center_freq_mhz": float(doc.get("center_freq_mhz") or 0.0),
+                        "bandwidth_mhz": float(doc.get("bandwidth_mhz") or 0.0),
+                        "target_rl_db": float(doc.get("target_rl_db") or 20.0),
+                        "iteration_count": len(doc.get("history") or []),
+                        "best_rl_db": (
+                            float(doc["best_rl_db"])
+                            if doc.get("best_rl_db") is not None and float(doc["best_rl_db"]) > -900.0
+                            else None
+                        ),
+                        "converged": bool(doc.get("converged", False)),
+                        "current_geometry_hash": str(doc.get("current_geometry_hash") or ""),
+                        "updated_at": float(doc.get("updated_at") or fp.stat().st_mtime),
+                    }
+                except Exception:  # noqa: BLE001
+                    continue
+        except OSError:
+            pass
+        with self._lock:
+            for sid, s in self._sessions.items():
+                if filter_kind and s.filter_kind != filter_kind:
+                    continue
+                summaries[sid] = {
+                    "session_id": sid,
+                    "filter_kind": s.filter_kind,
+                    "topology": s.topology,
+                    "order": s.order,
+                    "center_freq_mhz": s.center_freq_mhz,
+                    "bandwidth_mhz": s.bandwidth_mhz,
+                    "target_rl_db": s.target_rl_db,
+                    "iteration_count": len(s.history),
+                    "best_rl_db": s.best_rl_db if s.best_rl_db > -900.0 else None,
+                    "converged": s.converged,
+                    "current_geometry_hash": s.current_geometry_hash,
+                    "updated_at": s.updated_at,
+                }
+        ordered = sorted(summaries.values(), key=lambda item: float(item.get("updated_at") or 0.0), reverse=True)
+        return ordered[: max(1, min(100, int(limit)))]
 
     def _evict_expired(self) -> None:
         now = time.monotonic()
-        expired = [sid for sid, s in self._sessions.items() if (now - s.last_access) > _IDLE_TTL_S]
+        expired = [sid for sid, s in self._sessions.items() if (now - s.last_access) > _IDLE_TTL_S and not s.stepping]
         for sid in expired:
             self._sessions.pop(sid, None)
         while len(self._sessions) >= _MAX_SESSIONS:
-            oldest = min(self._sessions.items(), key=lambda kv: kv[1].last_access)[0]
+            cands = [(sid, s) for sid, s in self._sessions.items() if not s.stepping]
+            if not cands:
+                break
+            oldest = min(cands, key=lambda kv: kv[1].last_access)[0]
             self._sessions.pop(oldest, None)
 
     def _apply_vec(
@@ -706,9 +1007,11 @@ class ExternalAsmSessionManager:
                 cme_rmse=float("inf"),
             )
         )
+        sess.current_geometry_hash = _compute_geometry_hash(cur_vars)
         with self._lock:
             self._evict_expired()
             self._sessions[sid] = sess
+            self._save_checkpoint(sess)
         return self._serialize(sess)
 
     def step_session(
@@ -718,13 +1021,9 @@ class ExternalAsmSessionManager:
         s2p_text: str | None = None,
         opensource_job_id: str | None = None,
         damping_factor: float = 1.0,
+        expected_iteration: int | None = None,
+        expected_geometry_hash: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
-            sess = self._sessions.get(session_id)
-            if sess is None:
-                raise KeyError(f"External ASM session not found: {session_id}")
-            sess.last_access = time.monotonic()
-
         raw_s2p = (s2p_text or "").strip()
         source_label = "uploaded_s2p"
         if not raw_s2p and opensource_job_id:
@@ -747,164 +1046,246 @@ class ExternalAsmSessionManager:
         if not raw_s2p:
             raise ValueError("请提供仿真/实测 .s2p 文本内容，或指定已完成的 openEMS/Palace 任务 ID。")
 
-        parsed = parse_touchstone_s2p_string(raw_s2p, filename=f"{session_id}_iter.s2p")
-        f_arr = np.asarray(parsed.freq_mhz, dtype=np.float64)
-        s11 = np.asarray(parsed.s11, dtype=np.complex128)
-        s21 = np.asarray(parsed.s21, dtype=np.complex128)
-        s22 = np.asarray(parsed.s22, dtype=np.complex128)
-
-        omega = bandpass_to_lowpass_omega(f_arr, sess.center_freq_mhz, sess.bandwidth_mhz)
-        pb_mask = np.abs(omega) <= 1.0
-        if not np.any(pb_mask):
-            raise ValueError(
-                f"输入的 S2P 频段 [{f_arr[0]:.1f}, {f_arr[-1]:.1f}] MHz 未覆盖通带 "
-                f"{sess.center_freq_mhz:.1f} ± {0.5 * sess.bandwidth_mhz:.1f} MHz。"
-            )
-        s11_db = 20.0 * np.log10(np.maximum(np.abs(s11), 1e-12))
-        s21_db = 20.0 * np.log10(np.maximum(np.abs(s21), 1e-12))
-        pb_rl_db = float(-np.max(s11_db[pb_mask]))
-        pb_il_db = float(-np.min(s21_db[pb_mask]))
-
-        cme_res, eff_ext_mat, disp_meta = extract_asm_coupling_matrix_adaptive(
-            freq_mhz=f_arr,
-            s11=s11,
-            s21=s21,
-            s22=s22,
-            center_freq_mhz=sess.center_freq_mhz,
-            bandwidth_mhz=sess.bandwidth_mhz,
-            order=sess.order,
-            target_topology=sess.topology,
-            target_matrix=sess.cm_target,
-        )
-        eff_rmse = float(disp_meta["eff_rmse"])
-        x_c = extract_coarse_target_vector(eff_ext_mat, sess.plan, ref_mat=sess.cm_target.matrix)
-        f_res = x_c - sess.x_c_star
-        err_norm = float(np.linalg.norm(f_res))
+        s2p_sha256 = hashlib.sha256(raw_s2p.encode("utf-8")).hexdigest()[:16]
 
         with self._lock:
-            it_num = len(sess.history) + 1
-            x_evaluated = sess.x_cur.copy()
-            payload_evaluated = copy.deepcopy(sess.current_payload)
-            vars_evaluated = dict(sess.current_vars_mm)
+            sess = self._get_or_restore_locked(session_id)
+            if sess.stepping:
+                raise ValueError("当前外部 ASM 会话正在执行步进计算，请等待上一轮完成后再提交。")
 
-            # Update Trust-Region & Schubert Sparse Broyden Jacobian on iteration >= 2
-            if sess.prev_x is not None and sess.prev_xc is not None and eff_rmse < 0.15:
-                dx_prev = x_evaluated - sess.prev_x
-                if float(np.linalg.norm(dx_prev)) > 1e-6:
-                    sess.tr_state, _ = update_trust_region_state(
-                        sess.tr_state,
-                        sess.B,
-                        dx_prev,
-                        sess.prev_xc - sess.x_c_star,
-                        f_res,
-                        lam_min=0.02,
-                        lam_max=2.0,
-                        radius_min=0.25,
-                        radius_max=1.35,
-                    )
-                    sess.B = update_sparse_scaled_broyden(
-                        sess.B,
-                        dx_prev,
-                        x_c - sess.prev_xc,
-                        sess.scales,
-                        damping=0.70,
-                        sparsity_mask=sess.sparsity_mask,
-                        diag_sign_anchor=sess.diag_anchor,
-                    )
+            cur_iter = len(sess.history)
+            clean_exp_hash = (expected_geometry_hash or "").strip() or None
 
-            cme_reliable = eff_rmse <= 0.12
-            improved = (
-                (pb_rl_db >= sess.target_rl_db and pb_rl_db > sess.best_rl_db)
-                or (cme_reliable and sess.best_rl_db < sess.target_rl_db and err_norm < sess.best_err_norm)
-                or (pb_rl_db > sess.best_rl_db + 0.5)
-            )
-            if improved or it_num == 1:
-                sess.best_iter = it_num
-                sess.best_rl_db = round(pb_rl_db, 2)
-                sess.best_err_norm = round(err_norm, 4)
-                sess.best_payload = copy.deepcopy(payload_evaluated)
-                sess.best_vars_mm = dict(vars_evaluated)
+            # Idempotent replay guard: exact duplicate S2P re-submitted -> return current state without advancing twice
+            if sess.last_s2p_sha256 and s2p_sha256 == sess.last_s2p_sha256 and sess.history:
+                return self._serialize(sess, latest_step=sess.history[-1], idempotent_replay=True)
 
-            sess.converged = bool(
-                pb_rl_db >= sess.target_rl_db - 0.05 and err_norm <= 0.04 and eff_rmse <= 0.06
-            )
-
-            damp = max(0.15, min(1.2, float(damping_factor)))
-            dx_next = damp * solve_margin_barrier_lm_step(
-                sess.B,
-                f_res,
-                x_evaluated,
-                sess.lo_vec,
-                sess.hi_vec,
-                sess.max_step_vec,
-                margin_lo=sess.margin_lo,
-                margin_hi=sess.margin_hi,
-                lam=sess.tr_state.lam,
-                trust_radius=sess.tr_state.trust_radius,
-            )
-            x_next = np.clip(x_evaluated + dx_next, sess.lo_vec, sess.hi_vec)
-            next_payload, next_vars = self._apply_vec(
-                sess.filter_kind, sess.base_payload, sess.plan, x_next, sess.snap_grid_mm
-            )
-            # Synchronize x_cur with the exact snapped/clamped geometry returned to the user
-            x_snapped = np.array(
-                [float(next_vars.get(v.name, x_next[idx])) for idx, v in enumerate(sess.plan)],
-                dtype=np.float64,
-            )
-            delta_vars = {
-                k: round(float(next_vars[k]) - float(vars_evaluated.get(k, next_vars[k])), 4)
-                for k in next_vars
-            }
-
-            sess.prev_x = x_evaluated.copy()
-            sess.prev_xc = x_c.copy()
-            sess.x_cur = x_snapped
-            sess.current_payload = next_payload
-            sess.current_vars_mm = next_vars
-
-            rec = {
-                "iteration": it_num,
-                "source": source_label,
-                "passband_rl_db": round(pb_rl_db, 2),
-                "passband_il_db": round(pb_il_db, 3),
-                "err_norm": round(err_norm, 4),
-                "cme_rmse": round(eff_rmse, 5),
-                "cme_converged": bool(cme_res.converged),
-                "used_dispersive_cme": bool(disp_meta["used_dispersive_cme"]),
-                "converged": sess.converged,
-                "evaluated_vars_mm": vars_evaluated,
-                "next_vars_mm": next_vars,
-                "delta_vars_mm": delta_vars,
-                "extracted_matrix": [[round(float(v), 5) for v in row] for row in eff_ext_mat],
-                "freq_mhz": [round(float(f), 3) for f in f_arr],
-                "s11_db": [round(float(v), 2) for v in s11_db],
-                "s21_db": [round(float(v), 2) for v in s21_db],
-            }
-            sess.history.append(rec)
-            sess.snapshots.append(
-                _AsmRollbackSnapshot(
-                    iteration=it_num,
-                    x_cur=x_evaluated.copy(),
-                    B=sess.B.copy(),
-                    tr_state=sess.tr_state,
-                    prev_x=sess.prev_x.copy() if sess.prev_x is not None else None,
-                    prev_xc=sess.prev_xc.copy() if sess.prev_xc is not None else None,
-                    payload=copy.deepcopy(payload_evaluated),
-                    vars_mm=dict(vars_evaluated),
-                    passband_rl_db=round(pb_rl_db, 2),
-                    passband_il_db=round(pb_il_db, 3),
-                    err_norm=round(err_norm, 4),
-                    cme_rmse=round(eff_rmse, 5),
+            if expected_iteration is not None and int(expected_iteration) != cur_iter:
+                raise ValueError(
+                    f"会话迭代号不匹配（请求期望 #{expected_iteration}，当前已推进至 #{cur_iter}），"
+                    "可能存在并发提交或已回滚；请刷新会话后提交当前几何对应 S2P。"
                 )
+            if clean_exp_hash and sess.current_geometry_hash and clean_exp_hash != sess.current_geometry_hash:
+                raise ValueError(
+                    f"待评价几何签名不匹配（提交 {clean_exp_hash} ≠ 当前 {sess.current_geometry_hash}），"
+                    "已阻止错配 S2P 污染雅可比矩阵。"
+                )
+
+            sess.stepping = True
+            eval_f0 = sess.center_freq_mhz
+            eval_bw = sess.bandwidth_mhz
+            eval_order = sess.order
+            eval_topo = sess.topology
+            eval_cm_target = sess.cm_target
+            eval_plan = list(sess.plan)
+            eval_xc_star = sess.x_c_star.copy()
+
+        try:
+            from app.core.band_metrics import bandpass_edges_mhz, evaluate_passband_metrics
+            from bridge_em.em_quality import audit_touchstone_text
+
+            em_quality = audit_touchstone_text(raw_s2p, expected_ports=2, solver=source_label)
+            if em_quality["status"] == "anomalous":
+                err_detail = "；".join(em_quality.get("errors") or ["S 参数存在严重物理或数值异常"])
+                raise ValueError(f"输入 S2P 未通过 EM 质检（{err_detail}），已拒绝进入 ASM 迭代以防污染模型。")
+
+            parsed = parse_touchstone_s2p_string(raw_s2p, filename=f"{session_id}_iter.s2p")
+            f_arr = np.asarray(parsed.freq_mhz, dtype=np.float64)
+            s11 = np.asarray(parsed.s11, dtype=np.complex128)
+            s21 = np.asarray(parsed.s21, dtype=np.complex128)
+            s22 = np.asarray(parsed.s22, dtype=np.complex128)
+
+            s11_db = 20.0 * np.log10(np.maximum(np.abs(s11), 1e-12))
+            s21_db = 20.0 * np.log10(np.maximum(np.abs(s21), 1e-12))
+            pb_metrics = evaluate_passband_metrics(
+                f_arr,
+                s11_db,
+                s21_db,
+                center_freq_mhz=eval_f0,
+                bandwidth_mhz=eval_bw,
+                edge_omega=1.0,
             )
-            sess.last_access = time.monotonic()
-            return self._serialize(sess, latest_step=rec)
+            if pb_metrics.coverage_status == "uncovered" or pb_metrics.passband_rl_db is None or pb_metrics.max_il_db is None:
+                f_lo_pb, f_hi_pb = bandpass_edges_mhz(eval_f0, eval_bw, edge_omega=1.0)
+                raise ValueError(
+                    f"输入的 S2P 频段 [{f_arr[0]:.1f}, {f_arr[-1]:.1f}] MHz 未覆盖通带 "
+                    f"[{f_lo_pb:.1f}, {f_hi_pb:.1f}] MHz。"
+                )
+            pb_rl_db = float(pb_metrics.passband_rl_db)
+            pb_il_db = float(pb_metrics.max_il_db)
+
+            cme_res, eff_ext_mat, disp_meta = extract_asm_coupling_matrix_adaptive(
+                freq_mhz=f_arr,
+                s11=s11,
+                s21=s21,
+                s22=s22,
+                center_freq_mhz=eval_f0,
+                bandwidth_mhz=eval_bw,
+                order=eval_order,
+                target_topology=eval_topo,
+                target_matrix=eval_cm_target,
+            )
+            eff_rmse = float(disp_meta["eff_rmse"])
+            x_c = extract_coarse_target_vector(eff_ext_mat, eval_plan, ref_mat=eval_cm_target.matrix)
+            f_res = x_c - eval_xc_star
+            err_norm = float(np.linalg.norm(f_res))
+
+            with self._lock:
+                it_num = len(sess.history) + 1
+                x_evaluated = sess.x_cur.copy()
+                payload_evaluated = copy.deepcopy(sess.current_payload)
+                vars_evaluated = dict(sess.current_vars_mm)
+                eval_geom_hash = sess.current_geometry_hash or _compute_geometry_hash(vars_evaluated)
+                step_rho: float | None = None
+
+                # Update Trust-Region & Schubert Sparse Broyden Jacobian on iteration >= 2
+                if sess.prev_x is not None and sess.prev_xc is not None and eff_rmse < 0.15:
+                    dx_prev = x_evaluated - sess.prev_x
+                    if float(np.linalg.norm(dx_prev)) > 1e-6:
+                        sess.tr_state, rho_val = update_trust_region_state(
+                            sess.tr_state,
+                            sess.B,
+                            dx_prev,
+                            sess.prev_xc - sess.x_c_star,
+                            f_res,
+                            lam_min=0.02,
+                            lam_max=2.0,
+                            radius_min=0.25,
+                            radius_max=1.35,
+                        )
+                        if math.isfinite(float(rho_val)):
+                            step_rho = round(float(rho_val), 4)
+                        sess.B = update_sparse_scaled_broyden(
+                            sess.B,
+                            dx_prev,
+                            x_c - sess.prev_xc,
+                            sess.scales,
+                            damping=0.70,
+                            sparsity_mask=sess.sparsity_mask,
+                            diag_sign_anchor=sess.diag_anchor,
+                        )
+
+                cme_reliable = eff_rmse <= 0.12
+                improved = (
+                    (pb_rl_db >= sess.target_rl_db and pb_rl_db > sess.best_rl_db)
+                    or (cme_reliable and sess.best_rl_db < sess.target_rl_db and err_norm < sess.best_err_norm)
+                    or (pb_rl_db > sess.best_rl_db + 0.5)
+                )
+                if improved or it_num == 1:
+                    sess.best_iter = it_num
+                    sess.best_rl_db = round(pb_rl_db, 2)
+                    sess.best_err_norm = round(err_norm, 4)
+                    sess.best_payload = copy.deepcopy(payload_evaluated)
+                    sess.best_vars_mm = dict(vars_evaluated)
+
+                rl_ok = pb_rl_db >= sess.target_rl_db - 0.05
+                err_ok = err_norm <= 0.04
+                rmse_ok = eff_rmse <= 0.06
+                sess.converged = bool(rl_ok and err_ok and rmse_ok)
+                if sess.converged:
+                    sess.convergence_reason = "RL、矩阵残差与 CME 拟合度均达终检收敛标准"
+                elif rl_ok:
+                    sess.convergence_reason = (
+                        f"通带 RL 已达标 ({pb_rl_db:.2f} dB)，但仍需继续确认"
+                        + (f" ||ΔM||={err_norm:.4f}>0.04" if not err_ok else "")
+                        + (f" CME_RMSE={eff_rmse:.4f}>0.06" if not rmse_ok else "")
+                    )
+                else:
+                    sess.convergence_reason = f"继续迭代：当前 RL={pb_rl_db:.2f} dB < 目标 {sess.target_rl_db:.1f} dB"
+
+                damp = max(0.15, min(1.2, float(damping_factor)))
+                dx_next = damp * solve_margin_barrier_lm_step(
+                    sess.B,
+                    f_res,
+                    x_evaluated,
+                    sess.lo_vec,
+                    sess.hi_vec,
+                    sess.max_step_vec,
+                    margin_lo=sess.margin_lo,
+                    margin_hi=sess.margin_hi,
+                    lam=sess.tr_state.lam,
+                    trust_radius=sess.tr_state.trust_radius,
+                )
+                x_next = np.clip(x_evaluated + dx_next, sess.lo_vec, sess.hi_vec)
+                next_payload, next_vars = self._apply_vec(
+                    sess.filter_kind, sess.base_payload, sess.plan, x_next, sess.snap_grid_mm
+                )
+                x_snapped = np.array(
+                    [float(next_vars.get(v.name, x_next[idx])) for idx, v in enumerate(sess.plan)],
+                    dtype=np.float64,
+                )
+                delta_vars = {
+                    k: round(float(next_vars[k]) - float(vars_evaluated.get(k, next_vars[k])), 4)
+                    for k in next_vars
+                }
+                next_geom_hash = _compute_geometry_hash(next_vars)
+
+                sess.prev_x = x_evaluated.copy()
+                sess.prev_xc = x_c.copy()
+                sess.x_cur = x_snapped
+                sess.current_payload = next_payload
+                sess.current_vars_mm = next_vars
+                sess.current_geometry_hash = next_geom_hash
+                sess.last_s2p_sha256 = s2p_sha256
+                sess.last_rho = step_rho
+                sess.updated_at = time.time()
+
+                rec = {
+                    "iteration": it_num,
+                    "source": source_label,
+                    "s2p_sha256": s2p_sha256,
+                    "em_quality_status": em_quality["status"],
+                    "evaluated_geometry_hash": eval_geom_hash,
+                    "next_geometry_hash": next_geom_hash,
+                    "passband_rl_db": round(pb_rl_db, 2),
+                    "passband_il_db": round(pb_il_db, 3),
+                    "err_norm": round(err_norm, 4),
+                    "cme_rmse": round(eff_rmse, 5),
+                    "cme_converged": bool(cme_res.converged),
+                    "used_dispersive_cme": bool(disp_meta["used_dispersive_cme"]),
+                    "trust_region_rho": step_rho,
+                    "trust_radius": round(float(sess.tr_state.trust_radius), 3),
+                    "lm_lambda": round(float(sess.tr_state.lam), 4),
+                    "converged": sess.converged,
+                    "convergence_reason": sess.convergence_reason,
+                    "evaluated_vars_mm": vars_evaluated,
+                    "next_vars_mm": next_vars,
+                    "delta_vars_mm": delta_vars,
+                    "extracted_matrix": [[round(float(v), 5) for v in row] for row in eff_ext_mat],
+                    "freq_mhz": [round(float(f), 3) for f in f_arr],
+                    "s11_db": [round(float(v), 2) for v in s11_db],
+                    "s21_db": [round(float(v), 2) for v in s21_db],
+                }
+                sess.history.append(rec)
+                sess.snapshots.append(
+                    _AsmRollbackSnapshot(
+                        iteration=it_num,
+                        x_cur=x_evaluated.copy(),
+                        B=sess.B.copy(),
+                        tr_state=sess.tr_state,
+                        prev_x=sess.prev_x.copy() if sess.prev_x is not None else None,
+                        prev_xc=sess.prev_xc.copy() if sess.prev_xc is not None else None,
+                        payload=copy.deepcopy(payload_evaluated),
+                        vars_mm=dict(vars_evaluated),
+                        passband_rl_db=round(pb_rl_db, 2),
+                        passband_il_db=round(pb_il_db, 3),
+                        err_norm=round(err_norm, 4),
+                        cme_rmse=round(eff_rmse, 5),
+                    )
+                )
+                sess.last_access = time.monotonic()
+                self._save_checkpoint(sess)
+                return self._serialize(sess, latest_step=rec)
+        finally:
+            with self._lock:
+                if session_id in self._sessions:
+                    self._sessions[session_id].stepping = False
 
     def rollback_session(self, session_id: str, *, target_iteration: int | None = None) -> dict[str, Any]:
         with self._lock:
-            sess = self._sessions.get(session_id)
-            if sess is None:
-                raise KeyError(f"External ASM session not found: {session_id}")
+            sess = self._get_or_restore_locked(session_id)
+            if sess.stepping:
+                raise ValueError("当前外部 ASM 会话正在执行步进，暂不可回滚。")
             target_it = sess.best_iter if target_iteration is None else int(target_iteration)
             snap = next((s for s in sess.snapshots if s.iteration == target_it), None)
             if snap is None:
@@ -916,17 +1297,18 @@ class ExternalAsmSessionManager:
             sess.prev_xc = None
             sess.current_payload = copy.deepcopy(snap.payload)
             sess.current_vars_mm = dict(snap.vars_mm)
+            sess.current_geometry_hash = _compute_geometry_hash(sess.current_vars_mm)
+            sess.last_s2p_sha256 = None
+            sess.updated_at = time.time()
             sess.last_access = time.monotonic()
+            self._save_checkpoint(sess)
             out = self._serialize(sess)
             out["rolled_back_to_iteration"] = snap.iteration
             return out
 
     def get_session(self, session_id: str) -> dict[str, Any]:
         with self._lock:
-            sess = self._sessions.get(session_id)
-            if sess is None:
-                raise KeyError(f"External ASM session not found: {session_id}")
-            sess.last_access = time.monotonic()
+            sess = self._get_or_restore_locked(session_id)
             return self._serialize(sess)
 
     def _serialize(
@@ -934,6 +1316,7 @@ class ExternalAsmSessionManager:
         sess: ExternalAsmSession,
         *,
         latest_step: dict[str, Any] | None = None,
+        idempotent_replay: bool = False,
     ) -> dict[str, Any]:
         out: dict[str, Any] = {
             "session_id": sess.session_id,
@@ -945,11 +1328,16 @@ class ExternalAsmSessionManager:
             "target_rl_db": sess.target_rl_db,
             "iteration_count": len(sess.history),
             "converged": sess.converged,
+            "convergence_reason": sess.convergence_reason,
+            "current_geometry_hash": sess.current_geometry_hash,
+            "last_rho": sess.last_rho,
+            "idempotent_replay": idempotent_replay,
             "best_iter": sess.best_iter,
             "best_rl_db": sess.best_rl_db if sess.best_rl_db > -900.0 else None,
             "best_err_norm": sess.best_err_norm if math.isfinite(sess.best_err_norm) else None,
             "trust_radius": round(float(sess.tr_state.trust_radius), 3),
             "lm_lambda": round(float(sess.tr_state.lam), 4),
+            "updated_at": sess.updated_at,
             "variables": [
                 {
                     "name": v.name,

@@ -78,6 +78,9 @@ datas: list[tuple[str, str]] = [
     # Ansys AEDT's external CPython executes bridge_em/aedt_worker.py directly as a plain .py file
     (str(BRIDGE_EM_DIR / "aedt_worker.py"), "bridge_em"),
 ]
+_version_file = REPO_ROOT / "VERSION"
+if _version_file.is_file():
+    datas.append((str(_version_file), "."))
 binaries: list[tuple[str, str]] = []
 
 # Bundle integrated native openEMS / Gmsh / Palace solvers when staged under repo solvers/

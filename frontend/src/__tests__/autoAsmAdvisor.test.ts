@@ -92,4 +92,22 @@ describe('evaluateAutoAsmAdvice', () => {
     expect(advice.primaryAction).toBe('apply_best')
     expect(advice.secondaryAction).toBe('pull_cme')
   })
+
+  it('distinguishes coarse/unverified target RL from true backend final convergence', () => {
+    const advice = evaluateAutoAsmAdvice({
+      ...BASE_INPUT,
+      job: {
+        job_id: 'asm_test_4',
+        status: 'completed',
+        converged: false,
+        best_rl_db: 21.5,
+      },
+      history: [{ iter: 2, stage: 'coarse', pb_rl_db: 21.5, err_norm: 0.14 }],
+    })
+    expect(advice.kind).toBe('target_rl_unverified')
+    expect(advice.tone).toBe('warn')
+    expect(advice.activeStep).toBe(3)
+    expect(advice.primaryAction).toBe('resume_more_iters')
+    expect(advice.secondaryAction).toBe('apply_best')
+  })
 })

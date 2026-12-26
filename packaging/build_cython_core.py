@@ -130,7 +130,10 @@ def build_cython_stage(stage_dir: Path, jobs: int, clean: bool, run_smoke: bool)
         shutil.rmtree(stage_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Stage clean copies of backend/run_server.py, backend/app, bridge_em
+    # 1. Stage clean copies of VERSION, backend/run_server.py, backend/app, bridge_em
+    version_src = REPO_ROOT / "VERSION"
+    if version_src.is_file():
+        shutil.copy2(version_src, stage_dir / "VERSION")
     shutil.copy2(BACKEND_DIR / "run_server.py", stage_dir / "run_server.py")
     _copy_tree_clean(BACKEND_DIR / "app", stage_dir / "app")
     _copy_tree_clean(BRIDGE_EM_DIR, stage_dir / "bridge_em")
@@ -189,9 +192,10 @@ def build_cython_stage(stage_dir: Path, jobs: int, clean: bool, run_smoke: bool)
                 "always_allow_keywords": True,
             },
         )
+        core_ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip() if (REPO_ROOT / "VERSION").is_file() else "0.3.0"
         setup(
             name="rf_filter_designer_core",
-            version="1.0.0",
+            version=core_ver,
             ext_modules=ext_modules,
             script_args=[
                 "build_ext",

@@ -1,8 +1,9 @@
 """Fabrication-Grade 2D PCB / SIW Engineering Blueprint SVG Generator.
 
 Renders a crisp, self-contained metric SVG engineering drawing directly from the
-canonical ``Filter3DModel`` (exact same copper polygons, ground vias, board outline,
-and stackup metadata as STEP, DXF, Gerber RS-274X, and HFSS).
+canonical ``Filter3DModel`` and ``extract_pcb_fabrication_data`` (exact same copper
+polygons, CPWG pads/vias, ground vias, coax probe bores, board outline, and Excellon
+tool table as STEP, DXF, Gerber RS-274X, PCB BOM, and HFSS).
 
 Includes:
   - Formal GB/T-style drawing frame & title block (板材 / εr / h / 铜厚 / Z0 / 外形尺寸)
@@ -18,14 +19,13 @@ from __future__ import annotations
 import html
 from typing import Any
 
-from bridge_em.dxf_pcb import _KIND_CN_NAMES, _collect_element_dim_rows, _collect_pcb_drill_table
-from bridge_em.gerber_export import is_planar_pcb_model
+from bridge_em.dxf_pcb import _KIND_CN_NAMES, _collect_element_dim_rows
 from bridge_em.geometry_3d import (
     BoxPrimitive3D,
-    CylinderPrimitive3D,
     Filter3DModel,
     PolygonPrismPrimitive3D,
 )
+from bridge_em.pcb_fabrication_data import extract_pcb_fabrication_data, is_planar_pcb_model
 
 
 def _esc(text: Any) -> str:
@@ -46,14 +46,9 @@ def export_planar_siw_svg_string(
             f"2D PCB/SIW SVG blueprint export applies to planar microstrip and SIW filters, not '{model.filter_kind}'."
         )
 
+    fab = extract_pcb_fabrication_data(model)
+    (bx0, by0), (bx1, by1) = fab.board_bounds_xy_mm
     meta = model.metadata
-    board = meta.get("board_bounds_xy_mm")
-    if board is not None:
-        (bx0, by0), (bx1, by1) = board
-        bx0, by0, bx1, by1 = float(bx0), float(by0), float(bx1), float(by1)
-    else:
-        bmin, bmax = model.bounding_box_mm
-        bx0, by0, bx1, by1 = float(bmin[0]), float(bmin[1]), float(bmax[0]), float(bmax[1])
 
     span_x = max(2.0, bx1 - bx0)
     span_y = max(2.0, by1 - by0)
@@ -148,7 +143,7 @@ def export_planar_siw_svg_string(
         "</g>",
     ]
 
-    # Top copper polygons (L1) + ports
+    # Top copper polygons (L1) + ports + canonical CPWG ground pads & tapers
     svg.append('<g id="layer-copper-top">')
     for part in model.parts:
         if str(part.id).startswith("cpwg_gnd_pad_"):
@@ -180,58 +175,43 @@ def export_planar_siw_svg_string(
                         f'  <polygon points="{pts_str}" fill="{bg}" fill-opacity="0.85" '
                         f'stroke="{dim_col}" stroke-dasharray="3 2" stroke-width="0.9"/>'
                     )
-    # Gerber-synced CPWG edge-launch ground pads
-    cpwg_pads_svg: list[tuple[float, float, float, float]] = []
-    cpwg_vias_svg: list[tuple[float, float, float]] = []
-    try:
-        from bridge_em.gerber_export import export_pcb_gerber_bundle
 
-        _gs = export_pcb_gerber_bundle(model).get("summary") or {}
-        cpwg_pads_svg = [
-            (float(p[0]), float(p[1]), float(p[2]), float(p[3]))
-            for p in (_gs.get("cpwg_ground_pads_xy") or ())
-            if len(p) == 4
-        ]
-        cpwg_vias_svg = [
-            (float(v[0]), float(v[1]), float(v[2]))
-            for v in (_gs.get("cpwg_vias_xy_d_mm") or ())
-            if len(v) == 3
-        ]
-    except Exception:  # noqa: BLE001
-        pass
+    for t_poly in fab.cpwg_taper_polys:
+        pts_str = " ".join(f"{sx(px):.2f},{sy(py):.2f}" for px, py in t_poly)
+        svg.append(
+            f'  <polygon points="{pts_str}" fill="{port_fill}" fill-opacity="0.90" '
+            f'stroke="{cu_stroke}" stroke-width="0.9">'
+            "<title>CPWG Signal Pin Taper</title></polygon>"
+        )
 
-    for px0, py0, px1, py1 in cpwg_pads_svg:
+    for px0, py0, px1, py1 in fab.cpwg_ground_pads_xy:
         rx0, ry0 = sx(px0), sy(py1)
         rw = (px1 - px0) * scale
         rh = (py1 - py0) * scale
         svg.append(
             f'  <rect x="{rx0:.2f}" y="{ry0:.2f}" width="{rw:.2f}" height="{rh:.2f}" '
             f'fill="{cu_fill}" fill-opacity="0.55" stroke="{cu_stroke}" stroke-width="0.7" stroke-dasharray="2 1">'
-            f"<title>CPWG Launch Ground Pad</title></rect>"
+            "<title>CPWG Launch Ground Pad</title></rect>"
         )
     svg.append("</g>")
 
     # Plated ground vias & capture pads + CPWG stitching vias + SIW coaxial feed probes (pin + anti-pad)
     svg.append('<g id="layer-vias">')
-    for part in model.parts:
-        if str(part.id).startswith("cpwg_stitch_via_"):
-            continue
-        if part.category == "via":
-            for prim in part.primitives:
-                if isinstance(prim, CylinderPrimitive3D):
-                    vx = sx(float(prim.center_start[0]))
-                    vy = sy(float(prim.center_start[1]))
-                    vr = max(2.2, float(prim.radius) * scale)
-                    svg.append(
-                        f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="{vr + 1.4:.2f}" '
-                        f'fill="{via_ring}" fill-opacity="0.65"/>'
-                    )
-                    svg.append(
-                        f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="{vr:.2f}" '
-                        f'fill="{via_fill}" stroke="{frame_stroke}" stroke-width="0.9">'
-                        f"<title>{_esc(part.name)}</title></circle>"
-                    )
-    for vx_mm, vy_mm, vd_mm in cpwg_vias_svg:
+    pth_title_prefix = "SIW Via Fence" if model.filter_kind == "siw_cavity" else "RF Ground Via"
+    for vx_mm, vy_mm, vd_mm in fab.pth_vias_xy_d_mm:
+        vx = sx(vx_mm)
+        vy = sy(vy_mm)
+        vr = max(2.2, 0.5 * vd_mm * scale)
+        svg.append(
+            f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="{vr + 1.4:.2f}" '
+            f'fill="{via_ring}" fill-opacity="0.65"/>'
+        )
+        svg.append(
+            f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="{vr:.2f}" '
+            f'fill="{via_fill}" stroke="{frame_stroke}" stroke-width="0.9">'
+            f"<title>{pth_title_prefix} Ø{vd_mm:.2f} mm</title></circle>"
+        )
+    for vx_mm, vy_mm, vd_mm in fab.cpwg_vias_xy_d_mm:
         vx = sx(vx_mm)
         vy = sy(vy_mm)
         vr = max(2.0, 0.5 * vd_mm * scale)
@@ -244,34 +224,21 @@ def export_planar_siw_svg_string(
             f'fill="{via_fill}" stroke="{frame_stroke}" stroke-width="0.85">'
             f"<title>CPWG Stitching Via Ø{vd_mm:.2f} mm</title></circle>"
         )
-    for pr_idx, pspec in enumerate(meta.get("probe_specs") or (), start=1):
-        if isinstance(pspec, dict):
-            px_val = pspec.get("cx", pspec.get("x_mm", 0.0))
-            py_val = pspec.get("cy", pspec.get("y_mm", 0.0))
-            px_p = sx(float(px_val))
-            py_p = sy(float(py_val))
-            r_pin_mm = (
-                float(pspec["r_pin"])
-                if pspec.get("r_pin") is not None
-                else 0.5 * float(pspec.get("pin_d_mm", pspec.get("probe_diameter_mm", 0.30)))
-            )
-            r_anti_mm = (
-                float(pspec["r_antipad"])
-                if pspec.get("r_antipad") is not None
-                else 0.5 * float(pspec.get("antipad_d_mm", pspec.get("antipad_diameter_mm", 1.05)))
-            )
-            r_pin = max(2.4, r_pin_mm * scale)
-            r_anti = max(r_pin + 2.5, r_anti_mm * scale)
-            svg.append(
-                f'  <circle cx="{px_p:.2f}" cy="{py_p:.2f}" r="{r_anti:.2f}" '
-                f'fill="none" stroke="{dim_col}" stroke-width="1.1" stroke-dasharray="3 2">'
-                f"<title>Coax Probe P{pr_idx} Anti-Pad</title></circle>"
-            )
-            svg.append(
-                f'  <circle cx="{px_p:.2f}" cy="{py_p:.2f}" r="{r_pin:.2f}" '
-                f'fill="{port_fill}" stroke="{cu_stroke}" stroke-width="1.0">'
-                f"<title>Coax Probe P{pr_idx} Pin</title></circle>"
-            )
+    for pr_idx, (px_val, py_val, r_pin_mm, r_anti_mm) in enumerate(fab.probe_bores_xy_rpin_rap_mm, start=1):
+        px_p = sx(px_val)
+        py_p = sy(py_val)
+        r_pin = max(2.4, r_pin_mm * scale)
+        r_anti = max(r_pin + 2.5, r_anti_mm * scale)
+        svg.append(
+            f'  <circle cx="{px_p:.2f}" cy="{py_p:.2f}" r="{r_anti:.2f}" '
+            f'fill="none" stroke="{dim_col}" stroke-width="1.1" stroke-dasharray="3 2">'
+            f"<title>Coax Probe P{pr_idx} Anti-Pad</title></circle>"
+        )
+        svg.append(
+            f'  <circle cx="{px_p:.2f}" cy="{py_p:.2f}" r="{r_pin:.2f}" '
+            f'fill="{port_fill}" stroke="{cu_stroke}" stroke-width="1.0">'
+            f"<title>Coax Probe P{pr_idx} Pin</title></circle>"
+        )
     svg.append("</g>")
 
     # P1 / P2 Port Callout Badges + GB/T L & W Overall Dimensions
@@ -366,9 +333,9 @@ def export_planar_siw_svg_string(
         ]
     )
 
-    # Right-Middle Inset: Excellon Drill Summary Table
+    # Right-Middle Inset: Excellon Drill Summary Table (1:1 from fab.drill_tools)
     dr_x, dr_y, dr_w, dr_h = 740.0, 278.0, 352.0, 234.0
-    drill_rows = _collect_pcb_drill_table(model, cpwg_vias_xy_d_mm=cpwg_vias_svg)
+    drill_rows = [dict(r) for r in fab.drill_tools]
     svg.extend(
         [
             f'<rect x="{dr_x:.0f}" y="{dr_y:.0f}" width="{dr_w:.0f}" height="{dr_h:.0f}" '

@@ -58,6 +58,7 @@ from app.services.logging_config import (
 )
 from app.services.planar_asm import planar_asm_manager
 from app.services.task_store import task_store
+from app.version import APP_VERSION
 
 _logger = configure_backend_logging()
 
@@ -97,7 +98,7 @@ _HIDE_API_DOCS = (
 
 app = FastAPI(
     title="RF Filter Designer API",
-    version="1.0.0",
+    version=APP_VERSION,
     description="Open-source RF/Microwave filter synthesis, 3D EM modeling, simulation, and diagnostics engine.",
     lifespan=_app_lifespan,
     docs_url=None if _HIDE_API_DOCS else "/docs",
@@ -228,6 +229,7 @@ def health_check() -> HealthResponse:
     benchmarks = load_golden_benchmarks()
     return HealthResponse(
         status="ok",
+        app_version=APP_VERSION,
         phase="Phase 6 — Computer-Aided Tuning (CAT / VNA) & Tauri v2 Desktop Ready",
         python_version=f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         packages={
