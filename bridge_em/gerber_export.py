@@ -17,6 +17,7 @@ from typing import Any
 
 from bridge_em.geometry_3d import (
     BoxPrimitive3D,
+    CylinderPrimitive3D,
     Filter3DModel,
     PolygonPrismPrimitive3D,
     _ensure_ccw_polygon_2d,
@@ -88,6 +89,172 @@ def is_planar_pcb_model(model: Filter3DModel) -> bool:
     return False
 
 
+def _collect_cpwg_launch_features(
+    *,
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+    rf_boxes: list[tuple[float, float, float, float]],
+    edge_launch_ports: list[dict[str, Any]],
+    existing_vias: list[tuple[float, float, float]],
+    process_tier: str = "rf_precision_pcb",
+) -> dict[str, Any]:
+    """Synthesize non-colliding CPWG edge-launch ground pads, mmWave signal-pin tapers & stitching vias."""
+    work_rf_boxes = list(rf_boxes)
+    ports = [dict(lp) for lp in edge_launch_ports]
+
+    taper_pad_polys: list[tuple[tuple[float, float], ...]] = []
+    taper_wing_pairs: list[
+        tuple[str, tuple[tuple[float, float], ...], tuple[tuple[float, float], ...]]
+    ] = []
+    for lp in ports:
+        w_f = float(lp["w"])
+        yc = float(lp["yc"])
+        is_left = lp["side"] == "left"
+        launch_len = min(2.2, max(0.75, 0.70 * float(lp["len"])))
+        lx0 = bx0 if is_left else (bx1 - launch_len)
+        lx1 = (bx0 + launch_len) if is_left else bx1
+        g_cpwg = max(0.20, min(0.45, 0.35 * max(w_f, 0.50)))
+        w_land = w_f
+
+        # Optional tapered launch pad for ultra-narrow mmWave feeds (w_f < 0.45 mm -> 0.50 mm 2.92mm pin land)
+        if w_f < 0.45 and launch_len >= 0.75:
+            w_land = min(0.55, max(w_f + 0.12, 0.48))
+            t_len = min(0.45, 0.45 * launch_len)
+            if is_left:
+                t_poly: tuple[tuple[float, float], ...] = (
+                    (bx0, yc - 0.5 * w_land),
+                    (bx0 + t_len, yc - 0.5 * w_f),
+                    (bx0 + t_len, yc + 0.5 * w_f),
+                    (bx0, yc + 0.5 * w_land),
+                )
+                wing_neg: tuple[tuple[float, float], ...] = (
+                    (bx0, yc - 0.5 * w_land),
+                    (bx0 + t_len, yc - 0.5 * w_f),
+                    (bx0, yc - 0.5 * w_f),
+                )
+                wing_pos: tuple[tuple[float, float], ...] = (
+                    (bx0, yc + 0.5 * w_f),
+                    (bx0 + t_len, yc + 0.5 * w_f),
+                    (bx0, yc + 0.5 * w_land),
+                )
+                work_rf_boxes.append((bx0, yc - 0.5 * w_land, bx0 + t_len, yc + 0.5 * w_land))
+            else:
+                t_poly = (
+                    (bx1 - t_len, yc - 0.5 * w_f),
+                    (bx1, yc - 0.5 * w_land),
+                    (bx1, yc + 0.5 * w_land),
+                    (bx1 - t_len, yc + 0.5 * w_f),
+                )
+                wing_neg = (
+                    (bx1 - t_len, yc - 0.5 * w_f),
+                    (bx1, yc - 0.5 * w_land),
+                    (bx1, yc - 0.5 * w_f),
+                )
+                wing_pos = (
+                    (bx1 - t_len, yc + 0.5 * w_f),
+                    (bx1, yc + 0.5 * w_f),
+                    (bx1, yc + 0.5 * w_land),
+                )
+                work_rf_boxes.append((bx1 - t_len, yc - 0.5 * w_land, bx1, yc + 0.5 * w_land))
+            taper_pad_polys.append(t_poly)
+            taper_wing_pairs.append((str(lp.get("part_id", "port")), wing_neg, wing_pos))
+
+        lp["launch_len"] = launch_len
+        lp["lx0"] = lx0
+        lp["lx1"] = lx1
+        lp["g_cpwg"] = g_cpwg
+        lp["half_sig"] = 0.5 * max(w_f, w_land, 0.50)
+
+    cpwg_ground_polys: list[tuple[tuple[float, float], ...]] = []
+    cpwg_ground_boxes: list[tuple[float, float, float, float]] = []
+    cpwg_vias: list[tuple[float, float, float]] = []
+    bottom_launch_reliefs: list[tuple[tuple[float, float], ...]] = []
+    min_tier_drill = {"standard_pcb": 0.20, "rf_precision_pcb": 0.15, "thin_film": 0.075}.get(
+        str(process_tier or "rf_precision_pcb"),
+        0.15,
+    )
+
+    for lp_idx, lp in enumerate(ports):
+        w_f = float(lp["w"])
+        yc = float(lp["yc"])
+        launch_len = float(lp["launch_len"])
+        lx0 = float(lp["lx0"])
+        lx1 = float(lp["lx1"])
+        g_cpwg = float(lp["g_cpwg"])
+        half_sig = float(lp["half_sig"])
+        gnd_pad_w = max(0.75, min(1.60, 1.15 * max(w_f, 0.65)))
+
+        for sgn in (-1.0, +1.0):
+            if sgn < 0:
+                gy1 = yc - half_sig - g_cpwg
+                gy0 = max(by0 + 0.12, gy1 - gnd_pad_w)
+                for o_idx, other in enumerate(ports):
+                    if o_idx == lp_idx or other["side"] != lp["side"]:
+                        continue
+                    o_yc = float(other["yc"])
+                    if o_yc < yc:
+                        other_clear_y = o_yc + float(other["half_sig"]) + float(other["g_cpwg"])
+                        mid_y = 0.5 * (gy1 + other_clear_y)
+                        safe_lo = max(other_clear_y, mid_y + 0.05)
+                        if gy0 < safe_lo:
+                            gy0 = safe_lo
+            else:
+                gy0 = yc + half_sig + g_cpwg
+                gy1 = min(by1 - 0.12, gy0 + gnd_pad_w)
+                for o_idx, other in enumerate(ports):
+                    if o_idx == lp_idx or other["side"] != lp["side"]:
+                        continue
+                    o_yc = float(other["yc"])
+                    if o_yc > yc:
+                        other_clear_y = o_yc - float(other["half_sig"]) - float(other["g_cpwg"])
+                        mid_y = 0.5 * (gy0 + other_clear_y)
+                        safe_hi = min(other_clear_y, mid_y - 0.05)
+                        if gy1 > safe_hi:
+                            gy1 = safe_hi
+
+            if gy1 - gy0 < 0.15:
+                continue
+            cand_bb = (lx0, gy0, lx1, gy1)
+            clr_margin = max(0.0, g_cpwg - 1e-6)
+            if any(_rects_overlap(cand_bb, rb, pad=clr_margin) for rb in work_rf_boxes):
+                continue
+            if any(_rects_overlap(cand_bb, gb, pad=0.02) for gb in cpwg_ground_boxes):
+                continue
+            cpwg_ground_boxes.append(cand_bb)
+            cpwg_ground_polys.append(((lx0, gy0), (lx1, gy0), (lx1, gy1), (lx0, gy1)))
+            pad_w_eff = gy1 - gy0
+            d_sv = min(0.30, 0.45 * pad_w_eff, pad_w_eff - 0.15)
+            n_sv = max(2, min(3, int(launch_len / 0.75) + 1))
+            vx_margin = max(0.32, d_sv)
+            if d_sv >= max(0.15, min_tier_drill) - 1e-6 and lx1 - lx0 > 2.0 * vx_margin:
+                for iv in range(n_sv):
+                    t_v = iv / max(1, n_sv - 1)
+                    vx = (lx0 + vx_margin) + t_v * ((lx1 - vx_margin) - (lx0 + vx_margin))
+                    vy = 0.5 * (gy0 + gy1)
+                    if all(
+                        (vx - ex) ** 2 + (vy - ey) ** 2 > (d_sv + 0.15) ** 2
+                        for ex, ey, _ in (*existing_vias, *cpwg_vias)
+                    ):
+                        cpwg_vias.append((vx, vy, round(d_sv, 4)))
+
+        bm_half_y = half_sig + g_cpwg + gnd_pad_w
+        b_y0 = max(by0 + 0.10, yc - bm_half_y)
+        b_y1 = min(by1 - 0.10, yc + bm_half_y)
+        bottom_launch_reliefs.append(((lx0, b_y0), (lx1, b_y0), (lx1, b_y1), (lx0, b_y1)))
+
+    return {
+        "taper_polys": taper_pad_polys,
+        "taper_wing_pairs": taper_wing_pairs,
+        "ground_polys": cpwg_ground_polys,
+        "ground_boxes": cpwg_ground_boxes,
+        "cpwg_vias": cpwg_vias,
+        "bottom_launch_reliefs": bottom_launch_reliefs,
+        "rf_boxes_with_tapers": work_rf_boxes,
+    }
+
+
 def export_pcb_gerber_bundle(model: Filter3DModel) -> dict[str, Any]:
     """Export complete fab-ready Gerber RS-274X + Excellon 2 drill package for microstrip & SIW filters."""
     if not is_planar_pcb_model(model):
@@ -109,17 +276,27 @@ def export_pcb_gerber_bundle(model: Filter3DModel) -> dict[str, Any]:
     ]
     probe_specs: list[dict[str, Any]] = list(meta.get("probe_specs") or ())
 
-    # Collect ALL top-layer RF copper primitives (copper_trace AND port) & detect planar edge-launch ports
+    existing_gnd_parts = [p for p in model.parts if p.id.startswith("cpwg_gnd_pad_")]
+    existing_taper_parts = [p for p in model.parts if p.id.startswith("cpwg_pin_taper_")]
+    existing_stitch_parts = [p for p in model.parts if p.id.startswith("cpwg_stitch_via_")]
+
+    # Collect top-layer base RF copper primitives (excluding 3D CPWG launch pads/tapers so deduplication is 1:1)
+    base_rf_boxes: list[tuple[float, float, float, float]] = []
     rf_all_boxes: list[tuple[float, float, float, float]] = []
     edge_launch_ports: list[dict[str, Any]] = []
     for part in model.parts:
         if part.category not in ("copper_trace", "port"):
             continue
+        is_cpwg_gnd = part.id.startswith("cpwg_gnd_pad_")
+        is_cpwg_taper = part.id.startswith("cpwg_pin_taper_")
         for prim in part.primitives:
             bb = _prim_xy_bounds(prim)
             if bb is None:
                 continue
-            rf_all_boxes.append(bb)
+            if not is_cpwg_gnd:
+                rf_all_boxes.append(bb)
+            if not is_cpwg_gnd and not is_cpwg_taper:
+                base_rf_boxes.append(bb)
             if part.category == "port":
                 px0, py0, px1, py1 = bb
                 touches_left = abs(px0 - bx0) <= 0.25
@@ -164,124 +341,73 @@ def export_pcb_gerber_bundle(model: Filter3DModel) -> dict[str, Any]:
                 }
             )
 
-    # Pass 1: Synthesize edge-launch tapered transition pads & precompute per-port launch metrics
-    taper_pad_polys: list[tuple[tuple[float, float], ...]] = []
-    for lp in edge_launch_ports:
-        w_f = float(lp["w"])
-        yc = float(lp["yc"])
-        is_left = lp["side"] == "left"
-        launch_len = min(2.2, max(0.75, 0.70 * float(lp["len"])))
-        lx0 = bx0 if is_left else (bx1 - launch_len)
-        lx1 = (bx0 + launch_len) if is_left else bx1
-        g_cpwg = max(0.20, min(0.45, 0.35 * max(w_f, 0.50)))
-        w_land = w_f
+    cpwg_feat = _collect_cpwg_launch_features(
+        bx0=bx0,
+        by0=by0,
+        bx1=bx1,
+        by1=by1,
+        rf_boxes=base_rf_boxes,
+        edge_launch_ports=edge_launch_ports,
+        existing_vias=via_hits,
+        process_tier=str(meta.get("process_tier") or "rf_precision_pcb"),
+    )
 
-        # Optional tapered launch pad for ultra-narrow mmWave feeds (w_f < 0.45 mm -> 0.50 mm 2.92mm pin land)
-        if w_f < 0.45 and launch_len >= 0.75:
-            w_land = min(0.55, max(w_f + 0.12, 0.48))
-            t_len = min(0.45, 0.45 * launch_len)
-            if is_left:
-                t_poly: tuple[tuple[float, float], ...] = (
-                    (bx0, yc - 0.5 * w_land),
-                    (bx0 + t_len, yc - 0.5 * w_f),
-                    (bx0 + t_len, yc + 0.5 * w_f),
-                    (bx0, yc + 0.5 * w_land),
-                )
-                rf_all_boxes.append((bx0, yc - 0.5 * w_land, bx0 + t_len, yc + 0.5 * w_land))
-            else:
-                t_poly = (
-                    (bx1 - t_len, yc - 0.5 * w_f),
-                    (bx1, yc - 0.5 * w_land),
-                    (bx1, yc + 0.5 * w_land),
-                    (bx1 - t_len, yc + 0.5 * w_f),
-                )
-                rf_all_boxes.append((bx1 - t_len, yc - 0.5 * w_land, bx1, yc + 0.5 * w_land))
-            taper_pad_polys.append(t_poly)
+    if existing_taper_parts:
+        # 3D model already carries cpwg_pin_taper_* parts; model.parts loop emits them into .gtl
+        taper_pad_polys: list[tuple[tuple[float, float], ...]] = []
+    else:
+        taper_pad_polys = list(cpwg_feat["taper_polys"])
+        rf_all_boxes = list(cpwg_feat["rf_boxes_with_tapers"])
 
-        lp["launch_len"] = launch_len
-        lp["lx0"] = lx0
-        lp["lx1"] = lx1
-        lp["g_cpwg"] = g_cpwg
-        lp["half_sig"] = 0.5 * max(w_f, w_land, 0.50)
+    emit_extra_cpwg_ground_gtl = not bool(existing_gnd_parts)
+    if existing_gnd_parts:
+        cpwg_ground_polys: list[tuple[tuple[float, float], ...]] = []
+        cpwg_ground_boxes: list[tuple[float, float, float, float]] = []
+        for gp in existing_gnd_parts:
+            for prim in gp.primitives:
+                bb = _prim_xy_bounds(prim)
+                if bb is not None:
+                    cpwg_ground_boxes.append(bb)
+                if isinstance(prim, PolygonPrismPrimitive3D):
+                    cpwg_ground_polys.append(tuple((float(x), float(y)) for x, y in prim.points_xy))
+                elif isinstance(prim, BoxPrimitive3D):
+                    cpwg_ground_polys.append(
+                        ((prim.x_min, prim.y_min), (prim.x_max, prim.y_min), (prim.x_max, prim.y_max), (prim.x_min, prim.y_max))
+                    )
+    else:
+        cpwg_ground_polys = list(cpwg_feat["ground_polys"])
+        cpwg_ground_boxes = list(cpwg_feat["ground_boxes"])
 
-    # Pass 2: Synthesize strictly non-colliding CPWG ground solder pads & stitching vias
-    # Checked against ALL top-layer RF copper (copper_trace + port + taper) AND already-emitted CPWG ground pads!
-    cpwg_ground_polys: list[tuple[tuple[float, float], ...]] = []
-    cpwg_ground_boxes: list[tuple[float, float, float, float]] = []
-    cpwg_vias: list[tuple[float, float, float]] = []
-    bottom_launch_reliefs: list[tuple[tuple[float, float], ...]] = []
-    for lp_idx, lp in enumerate(edge_launch_ports):
-        w_f = float(lp["w"])
-        yc = float(lp["yc"])
-        launch_len = float(lp["launch_len"])
-        lx0 = float(lp["lx0"])
-        lx1 = float(lp["lx1"])
-        g_cpwg = float(lp["g_cpwg"])
-        half_sig = float(lp["half_sig"])
-        gnd_pad_w = max(0.75, min(1.60, 1.15 * max(w_f, 0.65)))
+    if existing_stitch_parts:
+        # Deduplicate 3D cpwg_stitch_via_* primitives against via_hits so .gtl pads and .drl drills never double-hit
+        raw_stitch_vias: list[tuple[float, float, float]] = []
+        for sp in existing_stitch_parts:
+            for prim in sp.primitives:
+                if isinstance(prim, CylinderPrimitive3D):
+                    raw_stitch_vias.append(
+                        (
+                            float(prim.center_start[0]),
+                            float(prim.center_start[1]),
+                            round(2.0 * float(prim.radius), 4),
+                        )
+                    )
+        cpwg_vias: list[tuple[float, float, float]] = []
+        for vx, vy, vd in raw_stitch_vias:
+            if all((vx - ex) ** 2 + (vy - ey) ** 2 > 1e-6 for ex, ey, _ in (*via_hits, *cpwg_vias)):
+                cpwg_vias.append((vx, vy, vd))
+        # Ensure via_hits has no duplicate entries already matching existing_stitch_parts if metadata overlapped
+        via_hits = [
+            (vx, vy, vd)
+            for vx, vy, vd in via_hits
+            if all((vx - sx) ** 2 + (vy - sy) ** 2 > 1e-6 for sx, sy, _ in raw_stitch_vias)
+        ]
+        for vx, vy, vd in raw_stitch_vias:
+            if all((vx - ex) ** 2 + (vy - ey) ** 2 > 1e-6 for ex, ey, _ in (*via_hits, *cpwg_vias)):
+                cpwg_vias.append((vx, vy, vd))
+    else:
+        cpwg_vias = list(cpwg_feat["cpwg_vias"])
 
-        for sgn in (-1.0, +1.0):
-            if sgn < 0:
-                gy1 = yc - half_sig - g_cpwg
-                gy0 = max(by0 + 0.12, gy1 - gnd_pad_w)
-                # Trim cleanly to safe midpoint clearance if an adjacent same-edge port sits below
-                for o_idx, other in enumerate(edge_launch_ports):
-                    if o_idx == lp_idx or other["side"] != lp["side"]:
-                        continue
-                    o_yc = float(other["yc"])
-                    if o_yc < yc:
-                        other_clear_y = o_yc + float(other["half_sig"]) + float(other["g_cpwg"])
-                        mid_y = 0.5 * (gy1 + other_clear_y)
-                        safe_lo = max(other_clear_y, mid_y + 0.05)
-                        if gy0 < safe_lo:
-                            gy0 = safe_lo
-            else:
-                gy0 = yc + half_sig + g_cpwg
-                gy1 = min(by1 - 0.12, gy0 + gnd_pad_w)
-                # Trim cleanly to safe midpoint clearance if an adjacent same-edge port sits above
-                for o_idx, other in enumerate(edge_launch_ports):
-                    if o_idx == lp_idx or other["side"] != lp["side"]:
-                        continue
-                    o_yc = float(other["yc"])
-                    if o_yc > yc:
-                        other_clear_y = o_yc - float(other["half_sig"]) - float(other["g_cpwg"])
-                        mid_y = 0.5 * (gy0 + other_clear_y)
-                        safe_hi = min(other_clear_y, mid_y - 0.05)
-                        if gy1 > safe_hi:
-                            gy1 = safe_hi
-
-            if gy1 - gy0 < 0.15:
-                continue
-            cand_bb = (lx0, gy0, lx1, gy1)
-            clr_margin = max(0.0, g_cpwg - 1e-6)
-            if any(_rects_overlap(cand_bb, rb, pad=clr_margin) for rb in rf_all_boxes):
-                continue
-            if any(_rects_overlap(cand_bb, gb, pad=0.02) for gb in cpwg_ground_boxes):
-                continue
-            cpwg_ground_boxes.append(cand_bb)
-            cpwg_ground_polys.append(((lx0, gy0), (lx1, gy0), (lx1, gy1), (lx0, gy1)))
-            # Place 2-3 CPWG ground stitching vias (d <= 0.30 mm, capture pad strictly inside pad width)
-            pad_w_eff = gy1 - gy0
-            d_sv = min(0.30, 0.45 * pad_w_eff, pad_w_eff - 0.15)
-            n_sv = max(2, min(3, int(launch_len / 0.75) + 1))
-            vx_margin = max(0.32, d_sv)
-            if d_sv >= 0.15 and lx1 - lx0 > 2.0 * vx_margin:
-                for iv in range(n_sv):
-                    t_v = iv / max(1, n_sv - 1)
-                    vx = (lx0 + vx_margin) + t_v * ((lx1 - vx_margin) - (lx0 + vx_margin))
-                    vy = 0.5 * (gy0 + gy1)
-                    # Deduplicate against both existing via fence hits AND previously appended CPWG vias
-                    if all(
-                        (vx - ex) ** 2 + (vy - ey) ** 2 > (d_sv + 0.15) ** 2
-                        for ex, ey, _ in (*via_hits, *cpwg_vias)
-                    ):
-                        cpwg_vias.append((vx, vy, round(d_sv, 4)))
-
-        # Bottom soldermask relief tab for SMA/2.92mm edge-launch ground legs
-        bm_half_y = half_sig + g_cpwg + gnd_pad_w
-        b_y0 = max(by0 + 0.10, yc - bm_half_y)
-        b_y1 = min(by1 - 0.10, yc + bm_half_y)
-        bottom_launch_reliefs.append(((lx0, b_y0), (lx1, b_y0), (lx1, b_y1), (lx0, b_y1)))
+    bottom_launch_reliefs: list[tuple[tuple[float, float], ...]] = list(cpwg_feat["bottom_launch_reliefs"])
 
     all_top_vias = list(via_hits) + list(cpwg_vias)
 
@@ -315,11 +441,12 @@ def export_pcb_gerber_bundle(model: Filter3DModel) -> dict[str, Any]:
                     ((prim.x_min, prim.y_min), (prim.x_max, prim.y_min), (prim.x_max, prim.y_max), (prim.x_min, prim.y_max)),
                 )
 
-    # Emit edge-launch tapered transition pads & CPWG ground pads
+    # Emit edge-launch tapered transition pads & CPWG ground pads (only if not already emitted from model.parts)
     for poly in taper_pad_polys:
         _emit_gerber_region(gtl, poly)
-    for poly in cpwg_ground_polys:
-        _emit_gerber_region(gtl, poly)
+    if emit_extra_cpwg_ground_gtl:
+        for poly in cpwg_ground_polys:
+            _emit_gerber_region(gtl, poly)
 
     # Flash via capture pads on top copper
     for d_v, d_code in ap_map.items():
@@ -580,5 +707,12 @@ def export_pcb_gerber_bundle(model: Filter3DModel) -> dict[str, Any]:
             "soldermask_relief_enabled": True,
             "edge_launch_port_count": len(edge_launch_ports),
             "cpwg_stitch_via_count": len(cpwg_vias),
+            "cpwg_vias_xy_d_mm": [
+                (round(vx, 4), round(vy, 4), round(vd, 4)) for vx, vy, vd in cpwg_vias
+            ],
+            "cpwg_ground_pads_xy": [
+                (round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4))
+                for x0, y0, x1, y1 in cpwg_ground_boxes
+            ],
         },
     }

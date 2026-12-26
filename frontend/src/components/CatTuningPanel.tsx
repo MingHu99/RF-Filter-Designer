@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { EChartsOption } from 'echarts'
-import { AlertTriangle, Check, CheckCircle2, FastForward, Loader2, Network, Play, RotateCcw, RotateCw, ShieldCheck, SlidersHorizontal, Square, StepForward, Upload } from 'lucide-react'
+import { AlertTriangle, Check, CheckCircle2, Download, FastForward, Loader2, Network, Play, RotateCcw, RotateCw, Save, Send, ShieldCheck, SlidersHorizontal, Square, StepForward, Undo2, Upload } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { getJsonEnvelope, postJsonEnvelope } from '../lib/apiClient'
+import { downloadTextBlob } from '../lib/download'
 import { isPlanarLpfKind } from '../lib/payloads/planarAndWaveguidePayload'
 import { useFilterStore } from '../store/useFilterStore'
 import { EChartBox } from './EChartBox'
@@ -22,6 +23,7 @@ interface ScrewGuidance {
   direction: 'cw' | 'ccw' | 'aligned'
   priority: number
   in_tolerance: boolean
+  limit_hit?: 'min' | 'max' | null
 }
 
 interface CatHistoryItem {
@@ -45,6 +47,13 @@ interface CatSessionData {
   session_id: string
   device_resource?: string
   vna_dialect?: string
+  is_virtual?: boolean
+  supports_s22?: boolean
+  can_undo?: boolean
+  best_step?: number | null
+  best_rl_db?: number | null
+  tracked_screw_positions?: Record<string, number>
+  reverse_turns?: Record<string, number>
   calibration_active?: boolean | null
   sweep_points?: number
   binary_real64?: boolean
@@ -154,9 +163,12 @@ export function CatTuningPanel() {
     activeTab,
     coTuneSplitOpen,
     catSessionData,
+    projectImportNonce,
     setCatSessionData,
     setCmeState,
     setActiveTab,
+    clearStageStale,
+    saveManagedProject,
     notify,
   } = useFilterStore(
     useShallow((s) => ({
@@ -168,9 +180,12 @@ export function CatTuningPanel() {
       activeTab: s.activeTab,
       coTuneSplitOpen: s.coTuneSplitOpen,
       catSessionData: s.catSessionData,
+      projectImportNonce: s.projectImportNonce,
       setCatSessionData: s.setCatSessionData,
       setCmeState: s.setCmeState,
       setActiveTab: s.setActiveTab,
+      clearStageStale: s.clearStageStale,
+      saveManagedProject: s.saveManagedProject,
       notify: s.notify,
     })),
   )
@@ -220,7 +235,11 @@ export function CatTuningPanel() {
   const [stepping, setStepping] = useState<boolean>(false)
   const [autoTuning, setAutoTuning] = useState<boolean>(false)
   const [aborting, setAborting] = useState<boolean>(false)
-  const isBusy = connecting || stepping || autoTuning || aborting
+  const [undoBusy, setUndoBusy] = useState<boolean>(false)
+  const [exportS2pBusy, setExportS2pBusy] = useState<'download' | 'cme' | null>(null)
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false)
+  const [manualTurnsInput, setManualTurnsInput] = useState<string>('')
+  const isBusy = connecting || stepping || autoTuning || aborting || undoBusy || tcpBusy
   const [err, setErr] = useState<string | null>(null)
   const sessionRef = useRef<CatSessionData | null>(session)
   sessionRef.current = session
@@ -229,6 +248,12 @@ export function CatTuningPanel() {
   const autoLoopCancelRef = useRef<boolean>(false)
   const stepAbortCtrlRef = useRef<AbortController | null>(null)
   const connectAbortCtrlRef = useRef<AbortController | null>(null)
+  const auxAbortCtrlRef = useRef<AbortController | null>(null)
+  const auxEpochRef = useRef<number>(0)
+  const fixtureEpochRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 })
+  const mountedRef = useRef<boolean>(true)
+  const catDesignSig = `${spec.order}|${spec.center_freq_mhz}|${spec.bandwidth_mhz}|${spec.topology}|${projectImportNonce}`
+  const sessionOriginSigRef = useRef<string | null>(session ? catDesignSig : null)
   const catBodyRef = useRef<HTMLDivElement | null>(null)
   const catBodyWidth = useContainerWidth(catBodyRef, 1180)
   const isCatWide = catBodyWidth >= 860
@@ -249,6 +274,66 @@ export function CatTuningPanel() {
     activeSessionIdRef.current = session?.session_id ?? null
   }, [session?.session_id])
 
+  // Probe restored CAT session liveness so reloaded project snapshots cleanly enter read-only mode if expired
+  const probedSessionIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    const sid = session?.session_id
+    if (!sid) {
+      setSessionExpired(false)
+      probedSessionIdRef.current = null
+      return
+    }
+    if (probedSessionIdRef.current === sid) return
+    probedSessionIdRef.current = sid
+    let settled = false
+    const controller = new AbortController()
+    void getJsonEnvelope<CatSessionData>(`/api/v1/cat/session/${encodeURIComponent(sid)}`, {
+      signal: controller.signal,
+      timeoutMs: 8_000,
+    })
+      .then(({ data }) => {
+        settled = true
+        if (!controller.signal.aborted && data) {
+          setSessionExpired(false)
+          if (sessionRef.current?.session_id === sid) {
+            sessionRef.current = data
+            setSession(data)
+          }
+        }
+      })
+      .catch(() => {
+        settled = true
+        if (!controller.signal.aborted && activeSessionIdRef.current === sid) {
+          setSessionExpired(true)
+        }
+      })
+    return () => {
+      controller.abort()
+      if (!settled && probedSessionIdRef.current === sid) {
+        probedSessionIdRef.current = null
+      }
+    }
+  }, [session?.session_id])
+
+  // Mark active CAT session read-only & abort in-flight ops when core filter spec or project changes
+  useEffect(() => {
+    if (!sessionRef.current) {
+      sessionOriginSigRef.current = null
+      return
+    }
+    if (sessionOriginSigRef.current === null) {
+      sessionOriginSigRef.current = catDesignSig
+      return
+    }
+    if (sessionOriginSigRef.current !== catDesignSig) {
+      autoLoopCancelRef.current = true
+      stepAbortCtrlRef.current?.abort()
+      auxAbortCtrlRef.current?.abort()
+      auxEpochRef.current += 1
+      setSessionExpired(true)
+    }
+  }, [catDesignSig])
+
   // P1-11: Automatically pause auto-tune & abort in-flight step requests whenever CAT leaves view
   useEffect(() => {
     if (isCatVisible) return
@@ -260,10 +345,14 @@ export function CatTuningPanel() {
   }, [isCatVisible])
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       autoLoopCancelRef.current = true
+      auxEpochRef.current += 1
       stepAbortCtrlRef.current?.abort()
       connectAbortCtrlRef.current?.abort()
+      auxAbortCtrlRef.current?.abort()
     }
   }, [])
 
@@ -291,6 +380,7 @@ export function CatTuningPanel() {
   }, [])
 
   const onFixtureUpload = (side: 'left' | 'right', file: File | null) => {
+    const myEpoch = ++fixtureEpochRef.current[side]
     if (!file) {
       if (side === 'left') {
         setFixtureLeftName(null)
@@ -301,15 +391,22 @@ export function CatTuningPanel() {
       }
       return
     }
-    void file.text().then((txt) => {
-      if (side === 'left') {
-        setFixtureLeftName(file.name)
-        setFixtureLeftS2p(txt)
-      } else {
-        setFixtureRightName(file.name)
-        setFixtureRightS2p(txt)
-      }
-    })
+    void file
+      .text()
+      .then((txt) => {
+        if (!mountedRef.current || fixtureEpochRef.current[side] !== myEpoch) return
+        if (side === 'left') {
+          setFixtureLeftName(file.name)
+          setFixtureLeftS2p(txt)
+        } else {
+          setFixtureRightName(file.name)
+          setFixtureRightS2p(txt)
+        }
+      })
+      .catch((e) => {
+        if (!mountedRef.current || fixtureEpochRef.current[side] !== myEpoch) return
+        setErr(e instanceof Error ? e.message : `读取夹具文件 ${file.name} 失败`)
+      })
   }
 
   const startSession = async () => {
@@ -377,9 +474,14 @@ export function CatTuningPanel() {
         { signal: controller.signal, fallbackError: '启动 VNA 调试会话失败', timeoutMs: 30_000 },
       )
       if (!controller.signal.aborted) {
+        probedSessionIdRef.current = startedSession.session_id
+        sessionOriginSigRef.current = catDesignSig
+        setSessionExpired(false)
+        setManualTurnsInput('')
         sessionRef.current = startedSession
         activeSessionIdRef.current = startedSession.session_id
         setSession(startedSession)
+        clearStageStale('debug')
       }
     } catch (e) {
       if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
@@ -393,7 +495,7 @@ export function CatTuningPanel() {
   }
 
   const runStep = async () => {
-    if (!session || isBusy || !isCatVisibleRef.current) return
+    if (!session || isBusy || sessionExpired || !isCatVisibleRef.current) return
     const sid = session.session_id
     autoLoopCancelRef.current = false
     stepAbortCtrlRef.current?.abort()
@@ -403,14 +505,32 @@ export function CatTuningPanel() {
     setAborting(false)
     setErr(null)
     try {
+      const topTarget =
+        session.guidance.find((g) => !g.in_tolerance) ?? session.guidance[0] ?? null
+      const trimmedTurns = manualTurnsInput.trim()
+      let parsedTurns: number | null = null
+      if (trimmedTurns !== '') {
+        parsedTurns = Number(trimmedTurns)
+        if (!Number.isFinite(parsedTurns) || Math.abs(parsedTurns) > 10) {
+          setErr('实旋圈数须为 [-10, +10] 之间的有效数字（正=旋入，负=旋出），请修正后再步进。')
+          setStepping(false)
+          return
+        }
+      }
+      const bodyPayload =
+        topTarget && parsedTurns !== null
+          ? { manual_turns: { [topTarget.screw_id]: parsedTurns } }
+          : {}
       const { data: steppedSession } = await postJsonEnvelope<CatSessionData>(
         `/api/v1/cat/session/${sid}/step`,
-        {},
+        bodyPayload,
         { signal: controller.signal, fallbackError: '单步调谐失败', timeoutMs: 30_000 },
       )
       if (!controller.signal.aborted && sessionRef.current?.session_id === sid) {
         sessionRef.current = steppedSession
         setSession(steppedSession)
+        setManualTurnsInput('')
+        clearStageStale('debug')
       }
     } catch (e) {
       if (
@@ -430,8 +550,102 @@ export function CatTuningPanel() {
     }
   }
 
+  const runUndoStep = async () => {
+    if (!session || isBusy || sessionExpired || !session.can_undo) return
+    const sid = session.session_id
+    auxAbortCtrlRef.current?.abort()
+    const ctrl = new AbortController()
+    auxAbortCtrlRef.current = ctrl
+    const myEpoch = ++auxEpochRef.current
+    setUndoBusy(true)
+    setErr(null)
+    try {
+      const { data: undone } = await postJsonEnvelope<CatSessionData>(
+        `/api/v1/cat/session/${encodeURIComponent(sid)}/undo`,
+        {},
+        { signal: ctrl.signal, fallbackError: '撤销上一步调谐失败', timeoutMs: 15_000 },
+      )
+      if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== auxEpochRef.current) return
+      if (sessionRef.current?.session_id === sid) {
+        sessionRef.current = undone
+        setSession(undone)
+        setManualTurnsInput('')
+        const revEntries = Object.entries(undone.reverse_turns ?? {}).filter(
+          ([, v]) => Math.abs(v) > 1e-4,
+        )
+        const revText =
+          undone.is_virtual === false && revEntries.length > 0
+            ? `请手动反向旋回：${revEntries.map(([k, v]) => `${k} ${v >= 0 ? '+' : ''}${v.toFixed(2)} 圈`).join('，')}`
+            : `已回退至第 #${undone.step} 步 · 通带 RL ${undone.current_passband_rl_db.toFixed(1)} dB`
+        notify('info', '已撤销上一步 CAT 调谐', revText)
+      }
+    } catch (e) {
+      if (!mountedRef.current || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+      setErr(e instanceof Error ? e.message : '撤销上一步调谐失败')
+    } finally {
+      if (mountedRef.current && auxAbortCtrlRef.current === ctrl) {
+        auxAbortCtrlRef.current = null
+        setUndoBusy(false)
+      }
+    }
+  }
+
+  const exportCatS2p = async (target: 'download' | 'cme') => {
+    if (!session || sessionExpired || exportS2pBusy !== null) return
+    const sid = session.session_id
+    auxAbortCtrlRef.current?.abort()
+    const ctrl = new AbortController()
+    auxAbortCtrlRef.current = ctrl
+    const myEpoch = ++auxEpochRef.current
+    setExportS2pBusy(target)
+    setErr(null)
+    try {
+      const { data } = await getJsonEnvelope<{ filename: string; content: string }>(
+        `/api/v1/cat/session/${encodeURIComponent(sid)}/export-s2p`,
+        { signal: ctrl.signal, fallbackError: '导出 CAT 实测 .s2p 失败', timeoutMs: 15_000 },
+      )
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        myEpoch !== auxEpochRef.current ||
+        sessionRef.current?.session_id !== sid
+      ) {
+        return
+      }
+      if (!data?.content) throw new Error('导出的 .s2p 内容为空')
+      if (target === 'download') {
+        downloadTextBlob(data.filename || `cat_${sid}_step${session.step}.s2p`, data.content)
+        notify('success', `已导出 ${data.filename || 'CAT .s2p'}`)
+      } else {
+        setCmeState({
+          s2pText: data.content,
+          sourceLabel: `CAT VNA Step #${session.step} (${session.vna_dialect ?? 'vna'})`,
+          result: null,
+        })
+        setActiveTab('cme')
+        notify('success', '已将当前 CAT 实测 S2P 送入 CME 诊断', `Step #${session.step} · RL ${session.current_passband_rl_db.toFixed(1)} dB`)
+      }
+    } catch (e) {
+      if (!mountedRef.current || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+      setErr(e instanceof Error ? e.message : '导出 CAT .s2p 失败')
+    } finally {
+      if (mountedRef.current && auxAbortCtrlRef.current === ctrl) {
+        auxAbortCtrlRef.current = null
+        setExportS2pBusy(null)
+      }
+    }
+  }
+
   const runAutoTune = async () => {
-    if (!session || isBusy || !isCatVisibleRef.current) return
+    if (!session || isBusy || sessionExpired || !isCatVisibleRef.current) return
+    if (session.is_virtual === false) {
+      notify(
+        'warning',
+        '硬件 VNA 禁止无人值守自动连跑',
+        '为防止螺钉机械过拧，实机矢网请按推荐圈数手动旋拧并点击「已完成，下一步」确认采集。',
+      )
+      return
+    }
     autoLoopCancelRef.current = false
     setAutoTuning(true)
     setAborting(false)
@@ -533,6 +747,10 @@ export function CatTuningPanel() {
     autoLoopCancelRef.current = true
     stepAbortCtrlRef.current?.abort()
     stepAbortCtrlRef.current = null
+    auxAbortCtrlRef.current?.abort()
+    auxAbortCtrlRef.current = null
+    auxEpochRef.current += 1
+    sessionOriginSigRef.current = null
     sessionRef.current = null
     activeSessionIdRef.current = null
     setSession(null)
@@ -550,6 +768,10 @@ export function CatTuningPanel() {
       setErr('请输入矢网 LAN IP 或主机名')
       return
     }
+    auxAbortCtrlRef.current?.abort()
+    const ctrl = new AbortController()
+    auxAbortCtrlRef.current = ctrl
+    const myEpoch = ++auxEpochRef.current
     setTcpBusy(true)
     setErr(null)
     try {
@@ -568,8 +790,9 @@ export function CatTuningPanel() {
           timeout_s: 3.0,
           vendor_dialect: selectedDialect || null,
         },
-        { fallbackError: 'TCP SCPI 矢网探测失败', timeoutMs: 10_000 },
+        { signal: ctrl.signal, fallbackError: 'TCP SCPI 矢网探测失败', timeoutMs: 10_000 },
       )
+      if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== auxEpochRef.current) return
       setTcpProbeInfo(data)
       setDevices((prev) =>
         prev.some((d) => d.resource === data.resource)
@@ -580,9 +803,13 @@ export function CatTuningPanel() {
       setSelectedDialect(data.vendor_id)
       notify('success', `已识别 LAN 矢网: ${data.display_name}`, `${data.resource} (${data.latency_ms} ms)`)
     } catch (e) {
+      if (!mountedRef.current || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
       setErr(e instanceof Error ? e.message : 'TCP SCPI 矢网探测失败')
     } finally {
-      setTcpBusy(false)
+      if (mountedRef.current && auxAbortCtrlRef.current === ctrl) {
+        auxAbortCtrlRef.current = null
+        setTcpBusy(false)
+      }
     }
   }
 
@@ -592,6 +819,10 @@ export function CatTuningPanel() {
       setErr('请输入矢网 LAN IP 或主机名')
       return
     }
+    auxAbortCtrlRef.current?.abort()
+    const ctrl = new AbortController()
+    auxAbortCtrlRef.current = ctrl
+    const myEpoch = ++auxEpochRef.current
     setTcpBusy(true)
     setErr(null)
     try {
@@ -614,8 +845,9 @@ export function CatTuningPanel() {
           vendor_dialect: selectedDialect || null,
           timeout_s: 12.0,
         },
-        { fallbackError: 'LAN 矢网抓帧失败', timeoutMs: 20_000 },
+        { signal: ctrl.signal, fallbackError: 'LAN 矢网抓帧失败', timeoutMs: 20_000 },
       )
+      if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== auxEpochRef.current) return
       setCmeState({
         s2pText: data.s2p_text,
         sourceLabel: `LAN SCPI (${data.display_name} · ${data.num_points} pts)`,
@@ -624,9 +856,13 @@ export function CatTuningPanel() {
       notify('success', `已抓取 ${data.num_points} 点 S 参数并导入 CME`, `${data.resource} (${data.latency_ms} ms)`)
       setActiveTab('cme')
     } catch (e) {
+      if (!mountedRef.current || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
       setErr(e instanceof Error ? e.message : 'LAN 矢网抓帧失败')
     } finally {
-      setTcpBusy(false)
+      if (mountedRef.current && auxAbortCtrlRef.current === ctrl) {
+        auxAbortCtrlRef.current = null
+        setTcpBusy(false)
+      }
     }
   }
 
@@ -815,6 +1051,21 @@ export function CatTuningPanel() {
           <>
             {session.vna_dialect && session.vna_dialect !== 'virtual' && (
               <span className="rf-tag rf-mono text-[10px]">{session.vna_dialect}</span>
+            )}
+            {session.supports_s22 === false && (
+              <span className="rf-tag am text-[10px]" title="该仪表仅单向输出 S11/S21（如 NanoVNA），CME 自动跳过 S22 拟合">
+                单向 S11/S21
+              </span>
+            )}
+            {session.best_rl_db != null && (
+              <span className="rf-tag em rf-mono text-[10px]" title="本次调谐会话历史最佳通带回波损耗">
+                Best {session.best_rl_db.toFixed(1)}dB (#{session.best_step ?? 0})
+              </span>
+            )}
+            {sessionExpired && (
+              <span className="rf-tag warn text-[10px]" title="后端历史会话已超时或重启，当前为只读快照；请重新启动 VNA 开始新会话">
+                只读快照 (已过期)
+              </span>
             )}
             {session.calibration_active === true ? (
               <span className="rf-tag em inline-flex items-center gap-1" title="VNA 误差校准已激活 (CORR:STAT=ON)">
@@ -1195,6 +1446,17 @@ export function CatTuningPanel() {
         </div>
       )}
 
+      {session && sessionExpired && (
+        <div className="rf-banner warn flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              当前显示的 CAT 曲线与历史为工程恢复快照，后端 VNA 会话已过期或服务已重启；点击右上角「{isVirtual ? '启动虚拟 VNA' : '连接实机 VNA'}」可重新开始实时调谐。
+            </span>
+          </span>
+        </div>
+      )}
+
       {err && <div className="rf-banner bad">{err}</div>}
 
       {!session ? (
@@ -1295,58 +1557,130 @@ export function CatTuningPanel() {
               max={Math.max(25, Math.ceil(session.target_rl_db + 6))}
             />
 
-            {/* Step / Auto Actions */}
-            <div className="flex items-center gap-1.5">
-              {isCoaxial ? (
-                <>
+            {/* Step / Undo / Auto Actions */}
+            <div className="space-y-1.5">
+              {isCoaxial && !session.converged && !sessionExpired && topScrew && (
+                <div className="flex items-center gap-1.5 text-[10.5px]">
+                  <span style={{ color: 'var(--t3)' }} className="whitespace-nowrap">
+                    实旋圈数 ({topScrew.screw_id}):
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    disabled={isBusy}
+                    value={manualTurnsInput}
+                    onChange={(e) => setManualTurnsInput(e.target.value)}
+                    placeholder={`默认 ${topScrew.recommended_turns >= 0 ? '+' : ''}${topScrew.recommended_turns.toFixed(2)}`}
+                    title="留空则按推荐圈数步进；实机调谐时可输入技师实际旋拧圈数（正=旋入、负=旋出）以精确更新 Broyden 雅可比"
+                    className="rf-inp sm flex-1 rf-mono text-[10.5px]"
+                  />
+                </div>
+              )}
+              <div className="flex items-center gap-1.5">
+                {isCoaxial ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isBusy || sessionExpired || session.converged}
+                      onClick={() => void runStep()}
+                      className="rf-btn acc flex-1"
+                      title={
+                        sessionExpired
+                          ? '历史快照为只读，请重新启动 VNA'
+                          : session.converged
+                            ? '当前会话已达标收敛'
+                            : '按推荐或实旋圈数执行单步调谐并刷新 VNA 帧'
+                      }
+                    >
+                      {stepping ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                      {stepping ? '步进中…' : '已完成，下一步'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy || sessionExpired || !session.can_undo}
+                      onClick={() => void runUndoStep()}
+                      className="rf-btn icon"
+                      title={
+                        !session.can_undo
+                          ? '暂无可撤销的调谐步骤'
+                          : session.is_virtual === false
+                            ? '撤销上一步状态并提示技师反向旋回圈数'
+                            : '撤销上一步调谐并恢复上一帧 VNA 状态'
+                      }
+                    >
+                      {undoBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Undo2 className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy || sessionExpired || session.converged || session.is_virtual === false}
+                      onClick={() => void runAutoTune()}
+                      className="rf-btn"
+                      title={
+                        session.is_virtual === false
+                          ? '实机硬件 VNA 安全锁：请手动旋拧螺钉后逐帧点击「已完成，下一步」'
+                          : sessionExpired
+                            ? '历史快照为只读，请重新启动 VNA'
+                            : session.converged
+                              ? '当前会话已达标收敛'
+                              : `前端逐帧循环自动调谐（最多 ${maxAutoSteps} 步，随时可中断）`
+                      }
+                    >
+                      {autoTuning ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <FastForward className="w-3.5 h-3.5" />
+                      )}
+                      {autoTuning ? (aborting ? '正在中断…' : `自动中 #${session.step}`) : '自动'}
+                    </button>
+                  </>
+                ) : (
                   <button
                     type="button"
-                    disabled={isBusy || session.converged}
-                    onClick={() => void runStep()}
+                    onClick={() => setActiveTab('cme')}
                     className="rf-btn acc flex-1"
-                    title={session.converged ? '当前会话已达标收敛' : '按推荐动作执行单步调谐并刷新 VNA 帧'}
+                    title="无螺钉平面/波导拓扑请前往 CME 面板查看失谐与物理改版建议"
                   >
-                    {stepping ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                    {stepping ? '步进中…' : '已完成，下一步'}
+                    前往 CME 物理诊断
                   </button>
-                  <button
-                    type="button"
-                    disabled={isBusy || session.converged}
-                    onClick={() => void runAutoTune()}
-                    className="rf-btn"
-                    title={
-                      session.converged
-                        ? '当前会话已达标收敛'
-                        : `前端逐帧循环自动调谐（最多 ${maxAutoSteps} 步，随时可中断）`
-                    }
-                  >
-                    {autoTuning ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <FastForward className="w-3.5 h-3.5" />
-                    )}
-                    {autoTuning ? (aborting ? '正在中断…' : `自动中 #${session.step}`) : '自动'}
-                  </button>
-                </>
-              ) : (
+                )}
                 <button
                   type="button"
-                  onClick={() => setActiveTab('cme')}
-                  className="rf-btn acc flex-1"
-                  title="无螺钉平面/波导拓扑请前往 CME 面板查看失谐与物理改版建议"
+                  disabled={isBusy}
+                  onClick={() => void startSession()}
+                  className="rf-btn icon"
+                  title={isVirtual ? '重新生成失谐样本' : '重新采集 VNA 基准帧'}
                 >
-                  前往 CME 物理诊断
+                  <RotateCcw className="w-3.5 h-3.5" />
                 </button>
-              )}
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => void startSession()}
-                className="rf-btn icon"
-                title={isVirtual ? '重新生成失谐样本' : '重新采集 VNA 基准帧'}
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={sessionExpired || exportS2pBusy !== null}
+                  onClick={() => void exportCatS2p('cme')}
+                  className="rf-btn sm ghost flex-1"
+                  title="将当前 CAT 实测 VNA 帧导出为 .s2p 并直接送入 Stage ④ CME 深度诊断"
+                >
+                  <Send className="w-3 h-3" /> {exportS2pBusy === 'cme' ? '导入中…' : '送入 CME'}
+                </button>
+                <button
+                  type="button"
+                  disabled={sessionExpired || exportS2pBusy !== null}
+                  onClick={() => void exportCatS2p('download')}
+                  className="rf-btn sm ghost flex-1"
+                  title="导出当前实测帧为标准 Touchstone .s2p 文件归档"
+                >
+                  <Download className="w-3 h-3" /> {exportS2pBusy === 'download' ? '导出中…' : '导出 .s2p'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void saveManagedProject()}
+                  className="rf-btn sm ghost"
+                  title="将当前调谐会话与收敛记录保存至托管工程工作区 (Ctrl+S)"
+                >
+                  <Save className="w-3 h-3" /> 保存
+                </button>
+              </div>
             </div>
 
             {/* Priority Screw Queue / Detuning Monitor List */}
@@ -1387,6 +1721,14 @@ export function CatTuningPanel() {
                           ? '✓ 已对准'
                           : `${g.direction === 'cw' ? '旋入' : '旋出'} ${absTurns.toFixed(2)} 圈 (${Math.abs(g.recommended_mm ?? absTurns * (g.thread_pitch_mm ?? 0.5)).toFixed(2)}mm)`}
                     </span>
+                    {g.limit_hit && (
+                      <span
+                        className="rf-tag bad text-[9px] px-1"
+                        title={g.limit_hit === 'max' ? '螺钉已触及最大行程上限，需调整结构杆长' : '螺钉已退至下限，需调整结构杆长'}
+                      >
+                        {g.limit_hit === 'max' ? '⚠ 上限' : '⚠ 下限'}
+                      </span>
+                    )}
                     <div className="flex-1" />
                     <span className="rf-mono text-[10px]" style={{ color: 'var(--t3)' }}>
                       {g.error_display}
@@ -1418,10 +1760,10 @@ export function CatTuningPanel() {
                 {isCoaxial && (
                   <button
                     type="button"
-                    disabled={isBusy || session.converged}
+                    disabled={isBusy || sessionExpired || session.converged}
                     onClick={() => void runStep()}
                     className="rf-btn sm ghost"
-                    title={session.converged ? '当前会话已达标收敛' : '执行单步调谐并刷新 VNA 帧'}
+                    title={sessionExpired ? '历史快照为只读' : session.converged ? '当前会话已达标收敛' : '执行单步调谐并刷新 VNA 帧'}
                   >
                     <StepForward className="w-3 h-3" /> 单步
                   </button>

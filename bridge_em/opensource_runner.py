@@ -80,6 +80,8 @@ def get_opensource_jobs_root() -> Path:
 
 
 _WSL_PALACE_CACHE: bool | None = None
+_WSL_PALACE_CACHE_TS: float = 0.0
+_WSL_PALACE_NEG_TTL_S: float = 60.0
 _ACTIVE_JOBS_LOCK = threading.Lock()
 _ACTIVE_JOBS: dict[str, dict[str, Any]] = {}
 _JOB_TLS = threading.local()
@@ -88,6 +90,33 @@ _GMSH_PYTHON_LOCK = threading.Lock()
 
 class _JobCancelledError(RuntimeError):
     """Raised internally when a user requests cancellation of a running openEMS/Palace job."""
+
+
+def _terminate_wsl_palace_if_present(job_dir: Path | None) -> None:
+    """Best-effort kill of an orphaned Linux palace process inside WSL2 using its recorded PID file."""
+    if os.name != "nt" or job_dir is None:
+        return
+    pid_file = job_dir / ".palace_wsl.pid"
+    if not pid_file.is_file():
+        return
+    try:
+        raw = pid_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if raw.isdigit() and int(raw) > 1:
+            subprocess.run(
+                ["wsl", "-e", "sh", "-lc", f"kill -TERM {raw} 2>/dev/null || true; sleep 0.2; kill -KILL {raw} 2>/dev/null || true"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4.0,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        try:
+            pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _terminate_proc_tree(proc: subprocess.Popen[str]) -> None:
@@ -156,13 +185,16 @@ def _locate_solver_binary(which_name: str, rel_candidates: tuple[str, ...]) -> s
     return shutil.which(which_name)
 
 
-def _probe_wsl_palace() -> bool:
-    """Return True if Windows WSL2 has `palace` installed on Linux PATH (cached once)."""
-    global _WSL_PALACE_CACHE
-    if _WSL_PALACE_CACHE is not None:
-        return _WSL_PALACE_CACHE
+def _probe_wsl_palace(*, force: bool = False) -> bool:
+    """Return True if Windows WSL2 has `palace` installed on Linux PATH (negative results expire after 60s)."""
+    global _WSL_PALACE_CACHE, _WSL_PALACE_CACHE_TS
+    now = time.monotonic()
+    if not force and _WSL_PALACE_CACHE is not None:
+        if _WSL_PALACE_CACHE or (now - _WSL_PALACE_CACHE_TS) < _WSL_PALACE_NEG_TTL_S:
+            return _WSL_PALACE_CACHE
     if os.name != "nt" or shutil.which("wsl") is None:
         _WSL_PALACE_CACHE = False
+        _WSL_PALACE_CACHE_TS = now
         return False
     try:
         proc = subprocess.run(
@@ -174,8 +206,10 @@ def _probe_wsl_palace() -> bool:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         _WSL_PALACE_CACHE = proc.returncode == 0
+        _WSL_PALACE_CACHE_TS = now
     except Exception:  # noqa: BLE001
         _WSL_PALACE_CACHE = False
+        _WSL_PALACE_CACHE_TS = now
     return _WSL_PALACE_CACHE
 
 
@@ -463,6 +497,11 @@ def _resolve_job_dir(job_id: str) -> Path:
     clean = (job_id or "").strip()
     if not clean or not _JOB_ID_RE.match(clean):
         raise ValueError(f"Invalid job_id: {job_id!r}")
+    with _ACTIVE_JOBS_LOCK:
+        rec = _ACTIVE_JOBS.get(clean)
+        active_dir = rec.get("job_dir") if isinstance(rec, dict) else None
+    if isinstance(active_dir, Path) and active_dir.is_dir() and not active_dir.is_symlink():
+        return active_dir
     root = get_opensource_jobs_root().resolve()
     raw_target = root / clean
     if raw_target.is_symlink():
@@ -808,24 +847,27 @@ def _write_ascii_stl(parts: list[Any], out_path: Path, solid_name: str) -> int:
         f_arr = np.asarray(indices, dtype=np.int64).reshape((-1, 3))
         if v_arr.ndim != 2 or v_arr.shape[1] != 3 or f_arr.size == 0:
             continue
-        for i0, i1, i2 in f_arr:
-            p0, p1, p2 = v_arr[i0], v_arr[i1], v_arr[i2]
-            n_vec = np.cross(p1 - p0, p2 - p0)
-            n_norm = float(np.linalg.norm(n_vec))
-            if n_norm > 1e-12:
-                n_vec = n_vec / n_norm
-            else:
-                n_vec = np.array([0.0, 0.0, 1.0])
-            buf.write(
-                f"  facet normal {n_vec[0]:.6e} {n_vec[1]:.6e} {n_vec[2]:.6e}\n"
-                "    outer loop\n"
-                f"      vertex {p0[0]:.6f} {p0[1]:.6f} {p0[2]:.6f}\n"
-                f"      vertex {p1[0]:.6f} {p1[1]:.6f} {p1[2]:.6f}\n"
-                f"      vertex {p2[0]:.6f} {p2[1]:.6f} {p2[2]:.6f}\n"
-                "    endloop\n"
-                "  endfacet\n"
-            )
-            tri_count += 1
+        p0_all = v_arr[f_arr[:, 0]]
+        p1_all = v_arr[f_arr[:, 1]]
+        p2_all = v_arr[f_arr[:, 2]]
+        n_all = np.cross(p1_all - p0_all, p2_all - p0_all)
+        norms = np.linalg.norm(n_all, axis=1)
+        valid = norms > 1e-12
+        n_unit = np.empty_like(n_all)
+        n_unit[valid] = n_all[valid] / norms[valid, None]
+        n_unit[~valid] = (0.0, 0.0, 1.0)
+        lines = [
+            f"  facet normal {nv[0]:.6e} {nv[1]:.6e} {nv[2]:.6e}\n"
+            "    outer loop\n"
+            f"      vertex {a[0]:.6f} {a[1]:.6f} {a[2]:.6f}\n"
+            f"      vertex {b[0]:.6f} {b[1]:.6f} {b[2]:.6f}\n"
+            f"      vertex {c[0]:.6f} {c[1]:.6f} {c[2]:.6f}\n"
+            "    endloop\n"
+            "  endfacet\n"
+            for nv, a, b, c in zip(n_unit, p0_all, p1_all, p2_all, strict=True)
+        ]
+        buf.write("".join(lines))
+        tri_count += len(lines)
     buf.write(f"endsolid {solid_name}\n")
     if tri_count > 0:
         out_path.write_text(buf.getvalue(), encoding="utf-8")
@@ -1033,10 +1075,12 @@ def _run_subprocess_cmd(
     try:
         while proc.poll() is None:
             if stop_ev is not None and stop_ev.is_set():
+                _terminate_wsl_palace_if_present(cwd)
                 _terminate_proc_tree(proc)
                 raise _JobCancelledError("任务已被用户中止。")
             now = time.monotonic()
             if now >= deadline:
+                _terminate_wsl_palace_if_present(cwd)
                 _terminate_proc_tree(proc)
                 raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout_s)
             if live_hook is not None and (now - last_flush) >= 1.5:
@@ -1193,6 +1237,11 @@ def prepare_openems_palace_bundle(
         eff_z0 = float(geometry_payload["z0_ohm"])
     eff_z0 = max(1.0, eff_z0)
 
+    eff_dual_mode = bool(
+        (built_model is not None and isinstance(built_model.metadata, dict) and built_model.metadata.get("dual_mode"))
+        or (isinstance(geometry_payload, dict) and geometry_payload.get("dual_mode"))
+    )
+
     bundle = build_openems_palace_bundle(
         filter_kind=filter_kind,
         center_freq_mhz=float(center_freq_mhz),
@@ -1212,6 +1261,7 @@ def prepare_openems_palace_bundle(
         shield_air_height_mm=shield_air_h_mm,
         board_x_bounds_mm=board_x_bounds_mm,
         air_domain_boxes_mm=air_domain_boxes_mm,
+        dual_mode=eff_dual_mode,
     )
     return bundle, built_model, resolved_step, metal_parts, diel_groups, eff_z0
 
@@ -1350,6 +1400,7 @@ def launch_opensource_em_job(
             "proc": None,
             "lock": lock,
             "status": status,
+            "job_dir": job_dir,
         }
 
     def _worker() -> None:
@@ -1408,7 +1459,13 @@ def launch_opensource_em_job(
                     raise RuntimeError("未找到可用的 Gmsh 网格剖分器。")
                 if via_wsl:
                     wsl_dir = _win_to_wsl_path(job_dir)
-                    cmds.append(["wsl", "-e", "sh", "-lc", f"cd {shlex.quote(wsl_dir)} && palace palace_config.json"])
+                    cmds.append([
+                        "wsl",
+                        "-e",
+                        "sh",
+                        "-lc",
+                        f"cd {shlex.quote(wsl_dir)} && echo $$ > .palace_wsl.pid && exec palace palace_config.json",
+                    ])
                 else:
                     cmds.append([str(palace_bin or "palace"), "palace_config.json"])
 
@@ -1525,10 +1582,14 @@ def prune_opensource_jobs(
             try:
                 st = json.loads(sf.read_text(encoding="utf-8"))
                 if not isinstance(st, dict) or st.get("status") in ("queued", "running"):
-                    continue
+                    # Non-active crashed/orphaned jobs older than ttl (or >=10min if ttl==0) are safe to reap
+                    stale_limit = max(600.0, ttl) if ttl > 0.0 else 600.0
+                    if (t_now - mtime) < stale_limit:
+                        continue
             except Exception:  # noqa: BLE001
-                # Fail closed on transient read/JSON errors so active jobs are never deleted mid-flush
-                continue
+                # Short grace window for mid-flush writes; reap permanently corrupt files once stale
+                if (t_now - mtime) < max(600.0, ttl if ttl > 0.0 else 600.0):
+                    continue
         terminal.append((child, mtime))
 
     to_remove: list[Path] = []
@@ -1585,6 +1646,7 @@ def stop_opensource_em_job(job_id: str) -> dict[str, Any]:
             proc_to_kill = rec.get("proc")
             job_lock = rec.get("lock")
             job_status = rec.get("status")
+    _terminate_wsl_palace_if_present(job_dir)
     if proc_to_kill is not None:
         _terminate_proc_tree(proc_to_kill)
     if job_lock is not None and job_status is not None:

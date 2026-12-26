@@ -107,6 +107,7 @@ def launch_local_hfss_job(
         acquire_job_lease,
         get_hfss_jobs_root,
         prune_hfss_jobs,
+        release_job_lease,
         write_json_atomic,
     )
 
@@ -114,6 +115,14 @@ def launch_local_hfss_job(
     legacy_major = infer_legacy_hfss_major(chosen_exe, chosen_ver) if is_legacy_hfss else None
     if is_legacy_hfss and chosen_ver == "custom" and legacy_major is not None:
         chosen_ver = f"HFSS {legacy_major}.0"
+
+    aedt_py = find_aedt_python(chosen_exe)
+    legacy_needs_com = is_legacy_hfss and (legacy_major is not None and legacy_major < 13)
+    if legacy_needs_com and aedt_py is None:
+        raise ValueError(
+            f"检测到旧版 {chosen_ver} (HFSS {legacy_major})，该版本内置脚本引擎仅支持 VBScript 而非 IronPython。"
+            "请在后端 Python 环境中安装 pywin32 (`pip install pywin32`)，即可通过 COM (AnsoftHfss.HfssScriptInterface) 外部驱动 HFSS 11/12 建模与仿真。"
+        )
 
     base_dir = exports_root or get_hfss_jobs_root()
     job_id = f"hfss_{filter_kind}_n{order}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -135,15 +144,58 @@ def launch_local_hfss_job(
 
     if step_content:
         step_file.write_text(step_content, encoding="utf-8")
-    port_planes = (
-        extract_coaxial_port_planes(model)
-        if (
-            filter_kind in ("coaxial_cavity", "dielectric_resonator", "diplexer_manifold")
-            and native_coax_spec is None
-            and model is not None
+    is_microstrip_bandstop = (
+        filter_kind == "bandstop_notch"
+        and model is not None
+        and (
+            str(model.metadata.get("style") or model.metadata.get("implementation_style") or "") == "microstrip_stub"
+            or any("bs_ms_through_line" in p.id.lower() for p in model.parts)
         )
-        else []
     )
+    if (
+        filter_kind in ("coaxial_cavity", "dielectric_resonator", "diplexer_manifold")
+        or (filter_kind == "bandstop_notch" and not is_microstrip_bandstop)
+    ) and native_coax_spec is None and model is not None:
+        port_planes = extract_coaxial_port_planes(model)
+    elif filter_kind == "waveguide_circular" and model is not None:
+        cwg_body = [
+            p for p in model.parts
+            if not any(tok in p.id.lower() for tok in ("dowel", "bolt", "fastener"))
+        ] or list(model.parts)
+        cx0 = min(p.bounds_mm[0][0] for p in cwg_body)
+        cx1 = max(p.bounds_mm[1][0] for p in cwg_body)
+        wg_r = max(0.25, float(model.metadata.get("radius_mm") or 0.5 * float(model.metadata.get("diameter_mm") or 22.0)))
+        wg_tw_c = max(0.4, float(model.metadata.get("wall_thickness_mm") or 2.0))
+        flange_t_c = max(1.0, min(4.5, 1.5 * wg_tw_c))
+        port_stub_c = float(model.metadata.get("port_stub_length_mm") or 7.0)
+        deemb_c = port_stub_c + flange_t_c
+        n_modes_c = 2 if bool(model.metadata.get("dual_mode", False)) else 1
+        port_planes = [
+            {
+                "name": "Port1",
+                "port_kind": "waveguide_circular",
+                "axis": "X",
+                "sign": -1.0,
+                "center_mm": [round(float(cx0), 4), 0.0, 0.0],
+                "radius_mm": round(float(wg_r), 4),
+                "barrel_radius_mm": round(float(wg_r + wg_tw_c + 1.5), 4),
+                "deembed_mm": round(float(deemb_c), 4),
+                "num_modes": n_modes_c,
+            },
+            {
+                "name": "Port2",
+                "port_kind": "waveguide_circular",
+                "axis": "X",
+                "sign": 1.0,
+                "center_mm": [round(float(cx1), 4), 0.0, 0.0],
+                "radius_mm": round(float(wg_r), 4),
+                "barrel_radius_mm": round(float(wg_r + wg_tw_c + 1.5), 4),
+                "deembed_mm": round(float(deemb_c), 4),
+                "num_modes": n_modes_c,
+            },
+        ]
+    else:
+        port_planes = []
     planned_ports = (
         [p["name"] for p in native_coax_spec["ports"]]
         if native_coax_spec is not None
@@ -151,13 +203,6 @@ def launch_local_hfss_job(
     )
     bbox_min = tuple(float(x) for x in model.bounding_box_min) if model is not None else (0.0, 0.0, 0.0)
     bbox_max = tuple(float(x) for x in model.bounding_box_max) if model is not None else (10.0, 10.0, 10.0)
-    aedt_py = find_aedt_python(chosen_exe)
-    legacy_needs_com = is_legacy_hfss and (legacy_major is not None and legacy_major < 13)
-    if legacy_needs_com and aedt_py is None:
-        raise ValueError(
-            f"检测到旧版 {chosen_ver} (HFSS {legacy_major})，该版本内置脚本引擎仅支持 VBScript 而非 IronPython。"
-            "请在后端 Python 环境中安装 pywin32 (`pip install pywin32`)，即可通过 COM (AnsoftHfss.HfssScriptInterface) 外部驱动 HFSS 11/12 建模与仿真。"
-        )
     attach_existing = (
         (legacy_needs_com and aedt_py is not None)
         or ((not non_graphical) and is_aedt_running() and (aedt_py is not None))
@@ -192,7 +237,11 @@ def launch_local_hfss_job(
         half_tag = "极速原生解析几何"
     is_native_planar_siw = (
         model is not None
-        and (filter_kind == "siw_cavity" or filter_kind.startswith("microstrip_"))
+        and (
+            filter_kind == "siw_cavity"
+            or filter_kind.startswith("microstrip_")
+            or is_microstrip_bandstop
+        )
     )
     if is_native_planar_siw:
         from bridge_em.hfss_planar_siw import build_native_planar_or_siw_hfss_script
@@ -219,6 +268,18 @@ def launch_local_hfss_job(
         from bridge_em.waveguide_3d import WaveguideIris3DParams, build_native_waveguide_hfss_script
 
         wg_meta = model.metadata
+        raw_ci = wg_meta.get("cross_iris") or []
+        ci_tuple = tuple(
+            (int(item[0]), int(item[1]), float(item[2]))
+            for item in raw_ci
+            if isinstance(item, (list, tuple)) and len(item) >= 3
+        )
+        raw_neg = wg_meta.get("negative_cross_pairs") or []
+        neg_tuple = tuple(
+            (int(pair[0]), int(pair[1]))
+            for pair in raw_neg
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2
+        )
         wg_params = WaveguideIris3DParams(
             order=int(model.order),
             a_mm=float(wg_meta["a_mm"]),
@@ -231,6 +292,8 @@ def launch_local_hfss_job(
             band_name=str(wg_meta.get("band_name", "WR-90")),
             flange_style=str(wg_meta.get("flange_style", "UG-39/U")),
             housing_material=str(housing_material or wg_meta.get("housing_material", "silver")),
+            cross_iris=ci_tuple,
+            negative_cross_pairs=neg_tuple,
         )
         planned_design_name = f"RF_Filter_waveguide_iris_N{order}_{design_suffix}"
         planned_odd_design_name = None
@@ -276,6 +339,8 @@ def launch_local_hfss_job(
             design_suffix=design_suffix,
             ceramic_er=float(model.metadata["ceramic_er"]) if (model is not None and "ceramic_er" in model.metadata) else None,
             ceramic_tan_d=float(model.metadata["ceramic_tan_d"]) if (model is not None and "ceramic_tan_d" in model.metadata) else None,
+            substrate_er=float(model.metadata["substrate_er"]) if (model is not None and "substrate_er" in model.metadata) else None,
+            substrate_tan_d=float(model.metadata["substrate_tan_d"]) if (model is not None and "substrate_tan_d" in model.metadata) else None,
             top_diel_er=(
                 float(model.metadata["top_diel_er"])
                 if (model is not None and model.metadata.get("top_diel_enabled"))
@@ -336,14 +401,18 @@ def launch_local_hfss_job(
         creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
         )
-    with _HFSS_COM_LOCK:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(job_dir),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creation_flags,
-        )
+    try:
+        with _HFSS_COM_LOCK:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(job_dir),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creation_flags,
+            )
+    except Exception:
+        release_job_lease(job_dir)
+        raise
     with _ACTIVE_HFSS_PROCS_LOCK:
         _ACTIVE_HFSS_PROCS[job_id] = proc
     initial_status["pid"] = proc.pid
@@ -394,6 +463,7 @@ def update_local_hfss_variables(
         acquire_job_lease,
         get_hfss_jobs_root,
         prune_hfss_jobs,
+        release_job_lease,
         write_json_atomic,
     )
 
@@ -451,14 +521,18 @@ def update_local_hfss_variables(
         "s2p_path": str(s2p_file),
     }
     write_json_atomic(status_file, initial_status)
-    with _HFSS_COM_LOCK:
-        proc = subprocess.Popen(
-            [str(aedt_py), str(script_file)],
-            cwd=str(job_dir),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+    try:
+        with _HFSS_COM_LOCK:
+            proc = subprocess.Popen(
+                [str(aedt_py), str(script_file)],
+                cwd=str(job_dir),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+    except Exception:
+        release_job_lease(job_dir)
+        raise
     with _ACTIVE_HFSS_PROCS_LOCK:
         _ACTIVE_HFSS_PROCS[job_id] = proc
     initial_status["pid"] = proc.pid
@@ -626,6 +700,11 @@ def read_hfss_job_status(job_id: str, exports_root: Path | None = None) -> dict[
     data["job_dir"] = str(job_dir)
     s2p_path = data.get("s2p_path")
     data["s2p_ready"] = bool(s2p_path and Path(s2p_path).is_file())
+    # Reap finished subprocess handles to prevent unbounded dict growth
+    with _ACTIVE_HFSS_PROCS_LOCK:
+        stale_ids = [jid for jid, p in _ACTIVE_HFSS_PROCS.items() if p.poll() is not None]
+        for jid in stale_ids:
+            _ACTIVE_HFSS_PROCS.pop(jid, None)
     return data
 
 
@@ -660,19 +739,52 @@ def cancel_local_hfss_job(job_id: str, exports_root: Path | None = None) -> dict
     prev_stage = str(data.get("stage") or data.get("status") or "").strip().lower()
     terminated_pid: int | None = None
 
+    def _is_expected_hfss_image(pid: int) -> bool:
+        if os.name != "nt":
+            return True
+        try:
+            res = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            out_l = (res.stdout or "").lower()
+            return any(img in out_l for img in ("ansysedt.exe", "hfss.exe", "python.exe", "ipy64.exe", "ipy.exe"))
+        except Exception:
+            return False
+
+    def _kill_pid_tree_windows(pid: int) -> None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=4.0,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                pass
+
     if proc is not None:
         try:
             if proc.poll() is None:
                 terminated_pid = int(proc.pid)
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                _kill_pid_tree_windows(terminated_pid)
+                if proc.poll() is None:
+                    proc.terminate()
                     try:
-                        proc.wait(timeout=1.5)
+                        proc.wait(timeout=2.0)
                     except subprocess.TimeoutExpired:
-                        pass
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=1.5)
+                        except subprocess.TimeoutExpired:
+                            pass
         except OSError:
             pass
     else:
@@ -682,9 +794,13 @@ def cancel_local_hfss_job(job_id: str, exports_root: Path | None = None) -> dict
             and pid_raw > 0
             and pid_raw != os.getpid()
             and _is_pid_alive(pid_raw)
+            and _is_expected_hfss_image(pid_raw)
         ):
             try:
-                os.kill(pid_raw, signal.SIGTERM)
+                if os.name == "nt":
+                    _kill_pid_tree_windows(pid_raw)
+                else:
+                    os.kill(pid_raw, signal.SIGTERM)
                 terminated_pid = pid_raw
             except OSError:
                 pass

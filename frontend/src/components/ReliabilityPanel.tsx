@@ -9,9 +9,12 @@ import {
   serializeTopDielectricPayload,
 } from '../lib/payloads/coaxDielectric'
 import { computeMatrixTargets, deriveCoaxialEffectiveParams } from '../lib/payloads/coaxialPayload'
-import { isPlanarLpfKind } from '../lib/payloads/planarAndWaveguidePayload'
+import {
+  isPcbOrSiwFilterKind,
+  isPlanarLpfKind,
+} from '../lib/payloads/planarAndWaveguidePayload'
 import { computeMatrixSignature } from '../lib/requestEpoch'
-import { useFilterStore } from '../store/useFilterStore'
+import { type CavityDesignConfig, useFilterStore } from '../store/useFilterStore'
 import type {
   CavityThermalMaterial,
   MonteCarloData,
@@ -296,6 +299,10 @@ export function ReliabilityPanel() {
     recentTasks,
     isAnalyzing,
     setReliabilitySubMode,
+    setCavityConfig,
+    setSpec,
+    synthesize,
+    clearStageStale,
     loadRecentTasks,
     restoreTask,
     notify,
@@ -327,6 +334,10 @@ export function ReliabilityPanel() {
       recentTasks: s.recentTasks,
       isAnalyzing: s.isAnalyzing,
       setReliabilitySubMode: s.setReliabilitySubMode,
+      setCavityConfig: s.setCavityConfig,
+      setSpec: s.setSpec,
+      synthesize: s.synthesize,
+      clearStageStale: s.clearStageStale,
       loadRecentTasks: s.loadRecentTasks,
       restoreTask: s.restoreTask,
       notify: s.notify,
@@ -335,6 +346,7 @@ export function ReliabilityPanel() {
   const hasActiveMatrix = activeMatrix !== null
   const isCoaxial = cavityConfig.filterKind === 'coaxial_cavity'
   const isWaveguide = cavityConfig.filterKind === 'waveguide_iris'
+  const isPcbOrSiw = isPcbOrSiwFilterKind(cavityConfig.filterKind)
   const isPlanarSteppedLpf = isPlanarLpfKind(cavityConfig.filterKind)
   const isMatrixlessLpf = !hasActiveMatrix && isPlanarSteppedLpf
   const isReliabilityVisible =
@@ -377,6 +389,8 @@ export function ReliabilityPanel() {
   const [cncTolBusy, setCncTolBusy] = useState(false)
   const [cncTolData, setCncTolData] = useState<{
     as_machined_yield_pct: number
+    derived_freq_tol_mhz?: number
+    derived_coupling_tol_pct?: number
     worst_3sigma_df_mhz: number
     tunable_margin_ok: boolean
     summary: string
@@ -615,9 +629,12 @@ export function ReliabilityPanel() {
       cavity_impedance_ohm?: number
       ambient_pressure_torr?: number
       filter_kind?: string
-      is_waveguide?: boolean
+      waveguide_a_mm?: number
       waveguide_b_mm?: number
-      te10_wave_impedance_ohm?: number
+      radius_mm?: number
+      top_diel_thickness_mm?: number
+      top_diel_er?: number
+      substrate_er?: number
     }) => {
       if (!activeMatrix || isMatrixlessLpf) {
         if (!activeMatrix) notify('warning', '尚未生成耦合矩阵', '请先运行综合再执行功率容量分析')
@@ -659,20 +676,22 @@ export function ReliabilityPanel() {
         ) {
           payload.ambient_pressure_torr = Math.min(3800, Math.max(0.0, opts.ambient_pressure_torr))
         }
-        if (opts?.filter_kind) {
-          payload.filter_kind = opts.filter_kind
+        if (opts?.filter_kind) payload.filter_kind = opts.filter_kind
+        if (typeof opts?.waveguide_a_mm === 'number' && Number.isFinite(opts.waveguide_a_mm)) {
+          payload.waveguide_a_mm = opts.waveguide_a_mm
         }
-        if (opts?.is_waveguide) {
-          payload.is_waveguide = true
-          if (typeof opts.waveguide_b_mm === 'number' && Number.isFinite(opts.waveguide_b_mm)) {
-            payload.waveguide_b_mm = opts.waveguide_b_mm
-          }
-          if (
-            typeof opts.te10_wave_impedance_ohm === 'number' &&
-            Number.isFinite(opts.te10_wave_impedance_ohm)
-          ) {
-            payload.te10_wave_impedance_ohm = opts.te10_wave_impedance_ohm
-          }
+        if (typeof opts?.waveguide_b_mm === 'number' && Number.isFinite(opts.waveguide_b_mm)) {
+          payload.waveguide_b_mm = opts.waveguide_b_mm
+        }
+        if (typeof opts?.radius_mm === 'number' && Number.isFinite(opts.radius_mm)) {
+          payload.radius_mm = opts.radius_mm
+        }
+        if (typeof opts?.top_diel_thickness_mm === 'number' && opts.top_diel_thickness_mm > 0) {
+          payload.top_diel_thickness_mm = opts.top_diel_thickness_mm
+          payload.top_diel_er = opts.top_diel_er ?? 1.0
+        }
+        if (typeof opts?.substrate_er === 'number' && opts.substrate_er > 1.0) {
+          payload.substrate_er = opts.substrate_er
         }
         const { data } = await postJsonEnvelope<PowerHandlingData>(
           '/api/v1/analyze/power',
@@ -757,6 +776,8 @@ export function ReliabilityPanel() {
             cte_ppm_per_c: cteVal,
             tcr_per_c: opts?.tcr_per_c ?? 0.0,
             delta_temp_c: deltaTVal,
+            filter_kind: cavityConfig.filterKind,
+            top_diel_enabled: isCoaxial && cavityConfig.topDielEnabled,
           },
           { signal: controller.signal, fallbackError: '热漂移分析失败', timeoutMs: 45_000 },
         )
@@ -919,17 +940,25 @@ export function ReliabilityPanel() {
         cavity_impedance_ohm: 75.0,
         ambient_pressure_torr: ambientPressureTorr,
         filter_kind: 'coaxial_cavity',
+        top_diel_thickness_mm: topDielClearanceMeta?.thicknessMm ?? 0,
+        top_diel_er: topDielClearanceMeta?.er ?? 1.0,
       }
     }
     if (isWaveguide) {
+      const isCirc = cavityConfig.waveguideMode === 'circular'
+      const wgDataObj = (wave3FamilyData.waveguide ?? null) as Record<string, unknown> | null
+      const circRadius =
+        isCirc && typeof wgDataObj?.diameter_mm === 'number' && wgDataObj.diameter_mm > 1
+          ? Number((wgDataObj.diameter_mm / 2).toFixed(3))
+          : undefined
       return {
         resonator_gap_mm: effectivePowerGapMm,
         cavity_impedance_ohm: waveguidePowerDims.cavityZOhm,
         ambient_pressure_torr: ambientPressureTorr,
-        filter_kind: 'waveguide_iris',
-        is_waveguide: true,
+        filter_kind: isCirc ? 'waveguide_circular' : 'waveguide_iris',
+        waveguide_a_mm: waveguidePowerDims.aMm,
         waveguide_b_mm: waveguidePowerDims.bMm,
-        te10_wave_impedance_ohm: waveguidePowerDims.zTe10Ohm,
+        radius_mm: circRadius,
       }
     }
     return {
@@ -937,15 +966,21 @@ export function ReliabilityPanel() {
       cavity_impedance_ohm: effectivePowerZOhm,
       ambient_pressure_torr: ambientPressureTorr,
       filter_kind: cavityConfig.filterKind,
+      substrate_er: isPcbOrSiw ? cavityConfig.substrateEr : 1.0,
     }
   }, [
     gasPressureKpa,
     isCoaxial,
     isWaveguide,
+    isPcbOrSiw,
     effectivePowerGapMm,
     effectivePowerZOhm,
     waveguidePowerDims,
+    topDielClearanceMeta,
+    wave3FamilyData.waveguide,
     cavityConfig.filterKind,
+    cavityConfig.waveguideMode,
+    cavityConfig.substrateEr,
   ])
   const powerSyncSigRef = useRef<string | null>(null)
   const powerSyncSig = `${cavityConfig.filterKind}|${effectivePowerGapMm.toFixed(3)}|${effectivePowerZOhm.toFixed(1)}|${gasPressureKpa}`
@@ -1034,6 +1069,8 @@ export function ReliabilityPanel() {
           : Array.from({ length: order }, () => cavityConfig.tuningScrewDepthMm)
       const { data } = await postJsonEnvelope<{
         as_machined_yield_pct: number
+        derived_freq_tol_mhz?: number
+        derived_coupling_tol_pct?: number
         worst_3sigma_df_mhz: number
         tunable_margin_ok: boolean
         summary: string
@@ -1062,7 +1099,11 @@ export function ReliabilityPanel() {
           iris_tol_mm: 0.02,
           target_rl_db: Math.max(12, spec.return_loss_db - 2),
           num_samples: 300,
-          unloaded_q: typeof specUnloadedQ === 'number' ? specUnloadedQ : 4000,
+          unloaded_q:
+            typeof specUnloadedQ === 'number' ||
+            (Array.isArray(specUnloadedQ) && specUnloadedQ.length > 0)
+              ? specUnloadedQ
+              : 4000,
           ...serializeTopDielectricPayload(cavityConfig),
         },
         { signal: controller.signal, fallbackError: 'CNC 物理公差核算失败' },
@@ -1075,6 +1116,7 @@ export function ReliabilityPanel() {
         return null
       }
       setCncTolData(data)
+      clearStageStale('analysis')
       return data
     } catch (e) {
       if (
@@ -1272,7 +1314,8 @@ export function ReliabilityPanel() {
 
   const maxStoredEnergy = useMemo(() => {
     if (!powerHandling || powerHandling.peak_energy_nj_per_w.length === 0) return null
-    return Math.max(...powerHandling.peak_energy_nj_per_w)
+    const finiteEnergies = powerHandling.peak_energy_nj_per_w.filter((v) => Number.isFinite(v))
+    return finiteEnergies.length > 0 ? Math.max(...finiteEnergies) : null
   }, [powerHandling])
 
   const liveBreakdownPower = useMemo(() => {
@@ -1481,9 +1524,52 @@ export function ReliabilityPanel() {
                         <div className="font-sans leading-snug" style={{ color: 'var(--t3)' }}>
                           {cncTolData.summary}
                         </div>
+                        {!cncTolData.tunable_margin_ok && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const topGap = Math.max(
+                                0.6,
+                                cavityConfig.cavityHeightMm - cavityConfig.rodLengthMm,
+                              )
+                              const recDepth = Number(
+                                Math.max(0.3, Math.min(topGap - 0.6, topGap * 0.38)).toFixed(2),
+                              )
+                              setCavityConfig({ tuningScrewDepthMm: recDepth })
+                              notify(
+                                'success',
+                                `已将标称螺钉预留深度居中设为 ${recDepth} mm`,
+                                '正反调谐余量已同步回写阶段 ②，可重新核算 ±0.02mm 行程裕量',
+                              )
+                            }}
+                            className="rf-btn sm pri w-full justify-center mt-1"
+                            title="将调谐螺钉标称深度设为顶隙的 38%，兼顾旋出与旋入双向余量"
+                          >
+                            一键居中螺钉预留深度至阶段②
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
+                )}
+                {monteCarlo && monteCarlo.yield_pct < 85 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextRl = Number(Math.min(26, spec.return_loss_db + 2).toFixed(1))
+                      setSpec({ return_loss_db: nextRl })
+                      void synthesize()
+                      notify(
+                        'success',
+                        `已将目标 RL 提升至 ${nextRl} dB 并重新综合`,
+                        '通过留出更高回损设计裕量改善公差量产直通率',
+                      )
+                    }}
+                    className="rf-btn sm acc w-full justify-center mt-2"
+                    title="提升目标回损设计裕量 +2 dB 并回写阶段 ① 重新综合"
+                  >
+                    ↑ 良率偏低：提升目标 RL (+2 dB) 至阶段①
+                  </button>
                 )}
               </div>
             </div>
@@ -1564,6 +1650,26 @@ export function ReliabilityPanel() {
                         ? '⚠ 当前有效空气间隙 < 0.70 mm，高功率易放电击穿。'
                         : '当前机械间隙安全，建议结合右侧峰值电压 |V_k| 评估高功率裕度。'}
                     </div>
+                    {(liveMinScrewGap < 0.9 ||
+                      (powerHandling?.estimated_air_breakdown_power_w != null &&
+                        powerHandling.estimated_air_breakdown_power_w * 0.25 < 150)) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nextH = Number((cavityConfig.cavityHeightMm + 2.0).toFixed(2))
+                          setCavityConfig({ cavityHeightMm: nextH })
+                          notify(
+                            'success',
+                            `已将腔体高度增至 ${nextH} mm (+2.0 mm)`,
+                            '顶端空气间隙已增大并回写阶段 ②，功率击穿裕量将自动刷新',
+                          )
+                        }}
+                        className="rf-btn sm pri w-full justify-center"
+                        title="增大同轴腔高 +2.0 mm 拉大顶端高场空气间隙以提升击穿功率"
+                      >
+                        ↑ 增大腔高 +2.0 mm 提升击穿裕量至阶段②
+                      </button>
+                    )}
                   </div>
                 ) : isWaveguide ? (
                   <div
@@ -1654,28 +1760,96 @@ export function ReliabilityPanel() {
                   </div>
                 )}
 
-                <button
-                  type="button"
-                  disabled={isAnalyzing || !hasActiveMatrix || isMatrixlessLpf}
-                  onClick={() => {
-                    const comp = thermalMaterials.find((m) => m.id === 'al_invar_comp')
-                    const targetCte = comp?.cte_ppm_per_c ?? 3.5
-                    const targetTcr = comp?.tcr_per_c ?? 0.0038
-                    userOverrodeMaterialRef.current = true
-                    setIsSyncedToCavity(false)
-                    setSelectedMaterialId('al_invar_comp')
-                    setCte(targetCte)
-                    setTcr(targetTcr)
-                    void runThermalDriftCancellable(targetCte, deltaTemp, {
-                      material_id: 'al_invar_comp',
-                      tcr_per_c: includeTcrLoss ? targetTcr : 0.0,
-                    })
-                  }}
-                  className="rf-btn sm acc w-full justify-center"
-                  title="一键加载 6061 铝腔 + 因瓦镀银杆双金属温补组合 (CTE 3.5 ppm/°C) 并运行温漂对比"
-                >
-                  ✨ 尝试「铝壳 + 因瓦镀银杆」温补组合
-                </button>
+                {(isCoaxial || isWaveguide) ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isAnalyzing || !hasActiveMatrix || isMatrixlessLpf}
+                      onClick={() => {
+                        const comp = thermalMaterials.find((m) => m.id === 'al_invar_comp')
+                        const targetCte = comp?.cte_ppm_per_c ?? 3.5
+                        const targetTcr = comp?.tcr_per_c ?? 0.0038
+                        userOverrodeMaterialRef.current = true
+                        setIsSyncedToCavity(false)
+                        setSelectedMaterialId('al_invar_comp')
+                        setCte(targetCte)
+                        setTcr(targetTcr)
+                        void runThermalDriftCancellable(targetCte, deltaTemp, {
+                          material_id: 'al_invar_comp',
+                          tcr_per_c: includeTcrLoss ? targetTcr : 0.0,
+                        })
+                      }}
+                      className="rf-btn sm acc w-full justify-center"
+                      title="一键加载 6061 铝腔 + 因瓦镀银杆双金属温补组合 (CTE 3.5 ppm/°C) 并运行温漂对比"
+                    >
+                      ✨ 尝试「铝壳 + 因瓦镀银杆」温补组合
+                    </button>
+
+                    {selectedMaterialId !== 'stage2_mixed' && selectedMaterialId !== 'custom' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const matMap: Record<string, Partial<CavityDesignConfig>> = {
+                            aluminum_6061: { material: 'aluminum', resonatorMaterial: 'aluminum', screwMaterial: 'silver' },
+                            aluminum_pure: { material: 'aluminum', resonatorMaterial: 'aluminum' },
+                            aluminum_diecast: { material: 'aluminum', resonatorMaterial: 'aluminum', screwMaterial: 'silver' },
+                            red_copper: { material: 'copper', resonatorMaterial: 'copper', screwMaterial: 'copper' },
+                            brass: { material: 'brass', resonatorMaterial: 'brass', screwMaterial: 'brass' },
+                            invar_36: { material: 'silver', resonatorMaterial: 'silver', screwMaterial: 'invar_silver' },
+                            titanium_ti6al4v: { material: 'silver', resonatorMaterial: 'silver', screwMaterial: 'invar_silver' },
+                            stainless_304: { material: 'silver', resonatorMaterial: 'silver', screwMaterial: 'stainless_steel' },
+                            al_invar_comp: { material: 'aluminum', resonatorMaterial: 'silver', screwMaterial: 'invar_silver' },
+                          }
+                          const target = matMap[selectedMaterialId]
+                          if (!target) return
+                          setCavityConfig(target)
+                          setIsSyncedToCavity(true)
+                          notify(
+                            'success',
+                            `已将推荐材料方案写回阶段 ② (${formatDualMaterialLabel(target.material ?? cavityConfig.material, target.resonatorMaterial ?? cavityConfig.resonatorMaterial)})`,
+                          )
+                        }}
+                        className="rf-btn sm pri w-full justify-center"
+                        title="将当前选中的腔体/谐振杆/螺钉材料方案写回阶段 ② 物理结构"
+                      >
+                        ✓ 应用当前材料组合至阶段②
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <div
+                    className="rounded px-2 py-1.5 text-[10px] leading-snug"
+                    style={{
+                      background: 'var(--s0)',
+                      border: '1px solid var(--ln)',
+                      color: 'var(--t3)',
+                    }}
+                  >
+                    当前为 PCB / SIW / 介质滤波器；如需调整板材 TCDk / CTE 温补方案，请直接在右侧「PCB / SIW 专属可靠性套件」中切换低漂移基材。
+                  </div>
+                )}
+
+                {thermalDrift && Math.abs(thermalDrift.freq_shift_mhz) >= 0.25 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const shift = thermalDrift.freq_shift_mhz
+                      const nextF0 = Number((spec.center_freq_mhz - 0.5 * shift).toFixed(2))
+                      const nextBw = Number((spec.bandwidth_mhz + Math.abs(shift)).toFixed(2))
+                      setSpec({ center_freq_mhz: nextF0, bandwidth_mhz: nextBw })
+                      void synthesize()
+                      notify(
+                        'success',
+                        `已按温漂 (${shift >= 0 ? '+' : ''}${shift.toFixed(2)} MHz) 预补偿阶段 ① 指标`,
+                        `f₀ → ${nextF0} MHz，BW → ${nextBw} MHz 并已触发重新综合`,
+                      )
+                    }}
+                    className="rf-btn sm ghost w-full justify-center"
+                    title="将中心频率反偏 0.5·Δf 并将通带展宽 |Δf| 回写阶段 ①，确保高低温下通带仍覆盖指标"
+                  >
+                    ⇄ 按温漂预偏置 f₀ / 展宽 BW 至阶段①
+                  </button>
+                )}
 
                 <ScrubNumericField
                   label="热膨胀 CTE"
@@ -1803,11 +1977,21 @@ export function ReliabilityPanel() {
                       cnc && Number.isFinite(cnc.worst_3sigma_df_mhz) && cnc.worst_3sigma_df_mhz > 0
                         ? Number(Math.max(0.05, cnc.worst_3sigma_df_mhz / 3).toFixed(3))
                         : freqTolMhz
-                    if (cnc) setFreqTolMhz(derivedSigmaF)
+                    const derivedCoupPct =
+                      cnc &&
+                      typeof cnc.derived_coupling_tol_pct === 'number' &&
+                      Number.isFinite(cnc.derived_coupling_tol_pct) &&
+                      cnc.derived_coupling_tol_pct > 0
+                        ? Number(Math.max(0.1, cnc.derived_coupling_tol_pct).toFixed(3))
+                        : couplingTolPct
+                    if (cnc) {
+                      setFreqTolMhz(derivedSigmaF)
+                      setCouplingTolPct(derivedCoupPct)
+                    }
                     void runMonteCarloCancellable({
                       num_samples: numSamples,
                       freq_tol_mhz: derivedSigmaF,
-                      coupling_tol_pct: couplingTolPct,
+                      coupling_tol_pct: derivedCoupPct,
                       seed,
                     })
                   })
@@ -1946,7 +2130,12 @@ export function ReliabilityPanel() {
               <div className="rf-kc">
                 <span>最大螺钉补偿</span>
                 <b style={{ color: cncTolData.tunable_margin_ok ? 'var(--ok)' : 'var(--er)' }}>
-                  ±{Math.max(...cncTolData.per_cavity_margin.map((c) => c.req_turns)).toFixed(2)} 圈
+                  ±{(() => {
+                    const turns = cncTolData.per_cavity_margin
+                      .map((c) => c.req_turns)
+                      .filter((v) => Number.isFinite(v))
+                    return (turns.length > 0 ? Math.max(...turns) : 0).toFixed(2)
+                  })()} 圈
                 </b>
               </div>
             ) : (
@@ -2078,9 +2267,11 @@ export function ReliabilityPanel() {
               <small>
                 {topDielClearanceMeta
                   ? `mm · 已扣陶瓷厚 ${topDielClearanceMeta.thicknessMm.toFixed(2)} mm`
-                  : isWaveguide
-                    ? `${waveguidePowerDims.bandLabel} · Z_TE10≈${waveguidePowerDims.zTe10Ohm.toFixed(0)} Ω`
-                    : `极限线距 ≥${(cavityConfig.pcbMinGapMm ?? 0.08).toFixed(2)} mm`}
+                  : isCoaxial
+                    ? `mm · 安全间隙 ≥${cavityConfig.postStyle === 'hollow_post' ? '0.20' : '0.70'} mm`
+                    : isWaveguide
+                      ? `${waveguidePowerDims.bandLabel} · Z_TE10≈${waveguidePowerDims.zTe10Ohm.toFixed(0)} Ω`
+                      : `极限线距 ≥${(cavityConfig.pcbMinGapMm ?? 0.08).toFixed(2)} mm`}
               </small>
             </div>
             <div className="rf-kc">
@@ -2151,11 +2342,9 @@ export function ReliabilityPanel() {
         )}
 
         {/* For PCB / SIW topologies, show the dedicated PCB/SIW Reliability Suite (auto-expanded for matrix-less LPF) */}
-        {(subMode !== 'tdr' || isMatrixlessLpf) &&
-          cavityConfig.filterKind !== 'coaxial_cavity' &&
-          cavityConfig.filterKind !== 'waveguide_iris' && (
-            <PcbReliabilitySection defaultExpanded={isMatrixlessLpf} />
-          )}
+        {(subMode !== 'tdr' || isMatrixlessLpf) && isPcbOrSiw && (
+          <PcbReliabilitySection defaultExpanded={isMatrixlessLpf} />
+        )}
 
         {/* Full-Height L0 Chart Panel */}
         <div className="rf-panel flex-1 min-h-[220px]">

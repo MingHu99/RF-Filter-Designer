@@ -504,6 +504,10 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
   // Stage ② calibration domain hook (Step 1 eigenmode, Step 2 Qe sweep, Step 3 k_ij wizard)
   const {
     unitSimBusy,
+    unitSimErr,
+    retryUnitSim,
+    tapSweepErr,
+    retryTapSweep,
     solvingRod,
     miniaturizeSummary,
     calBusy,
@@ -1304,6 +1308,9 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     autoAsmBusy,
     autoAsmJob,
     setAutoAsmJob,
+    hfssCancelling,
+    autoAsmS2pBusy,
+    autoAsmWritebackBusy,
     cncTolBusy,
     refreshHfssInstallations,
     exportCad,
@@ -1312,10 +1319,13 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     downloadScriptFile,
     copyScriptText,
     launchLocalHfss,
+    cancelLocalHfssJob,
     syncHfssVariables,
     startHfssAutoAsm,
     stopHfssAutoAsm,
     resumeHfssAutoAsm,
+    sendAutoAsmS2pToCme,
+    writebackAutoAsmToWorkspace,
     exportAutoAsmReport,
     runCncToleranceCheck,
     applyAutoAsmBestTo3DAndTimeline,
@@ -1537,6 +1547,17 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     )
   const autoAsmHist = autoAsmJob?.history ?? autoAsmJob?.iterations ?? []
 
+  const liveIrisScrewDepthsMap = useMemo<Record<string, number> | null>(() => {
+    if (!liveTuneState || liveTuneState.irisScrewDepths.length === 0) return null
+    const map: Record<string, number> = {}
+    liveTuneState.irisScrewDepths.forEach((depth, i) => {
+      if (Number.isFinite(depth)) {
+        map[`${i + 1}-${i + 2}`] = depth
+      }
+    })
+    return map
+  }, [liveTuneState])
+
   return {
     activeStep3Pair,
     activeTimelineId,
@@ -1559,14 +1580,17 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     autoAsmMaxIters,
     autoAsmMode,
     autoAsmNominalIrisScrew,
+    autoAsmS2pBusy,
     autoAsmShowGui,
     autoAsmTargetRl,
     autoAsmVerifyFull,
+    autoAsmWritebackBusy,
     bottomChartMode,
     bridgeStatus,
     buildGeometryPayload,
     calBusy,
     calData,
+    cancelLocalHfssJob,
     cavityConfig,
     cmeAppliedIndices,
     cmeRecommendedDepths,
@@ -1601,6 +1625,7 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     fullFilterTargetChartOption,
     generateSolverScript,
     hasLiveTuneOverrides,
+    hfssCancelling,
     hfssDrawerOpen,
     hfssDrawerW,
     hfssHalfSymmetry,
@@ -1628,6 +1653,7 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     kcalRowRef,
     kcalRowWidth,
     launchLocalHfss,
+    liveIrisScrewDepthsMap,
     liveTuneState,
     loading,
     matrixTargets,
@@ -1656,6 +1682,8 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     resetStep5StageH,
     restoreTuningRound,
     resumeHfssAutoAsm,
+    retryTapSweep,
+    retryUnitSim,
     runCalibrationWizard: runCalibrationWizardSynced,
     runCncToleranceCheck,
     runSpaceMapping,
@@ -1670,6 +1698,7 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     scriptText,
     scriptTitle,
     selectedHfssVer,
+    sendAutoAsmS2pToCme,
     setActiveStage,
     setActiveTab,
     setAutoAsmCoarseToFine,
@@ -1735,11 +1764,13 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     symTuneLock,
     syncHfssVariables,
     tapSweep,
+    tapSweepErr,
     targetRl,
     timelineExpanded,
     tuningTimeline,
     unitSim,
     unitSimBusy,
+    unitSimErr,
     updateCavityScrewDiameter,
     updateCrossPenLive,
     updateIrisScrewDepthLive,
@@ -1749,6 +1780,7 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     updateScrewDepth,
     updateTapHeightLive,
     wizardStep,
+    writebackAutoAsmToWorkspace,
   }
 }
 

@@ -40,6 +40,8 @@ FilterKind = Literal[
     "microstrip_spiral_lc",
     "siw_cavity",
     "waveguide_iris",
+    "waveguide_circular",
+    "bandstop_notch",
     "dielectric_resonator",
     "diplexer_manifold",
 ]
@@ -262,7 +264,7 @@ class ArcRootArmPrimitive3D:
             (
                 (u_v, v_v)
                 for u_v, v_v in ring_uv
-                if u_v > 0.0 and (-half_w + 1e-9 < v_v < half_w - 1e-9)
+                if u_v > 0.0 and (-half_w + 2e-5 < v_v < half_w - 2e-5)
             ),
             key=lambda p: p[1],
         )
@@ -374,11 +376,11 @@ def _ensure_ccw_polygon_2d(pts: Sequence[tuple[float, float]]) -> tuple[tuple[fl
     cleaned: list[tuple[float, float]] = []
     for p in pts:
         pt = (float(p[0]), float(p[1]))
-        if not cleaned or math.hypot(pt[0] - cleaned[-1][0], pt[1] - cleaned[-1][1]) > 1e-8:
+        if not cleaned or math.hypot(pt[0] - cleaned[-1][0], pt[1] - cleaned[-1][1]) > 2e-5:
             cleaned.append(pt)
     if len(cleaned) >= 2 and math.hypot(
         cleaned[0][0] - cleaned[-1][0], cleaned[0][1] - cleaned[-1][1]
-    ) <= 1e-8:
+    ) <= 2e-5:
         cleaned.pop()
     if len(cleaned) < 3:
         raise ValueError("Polygon prism requires at least 3 distinct 2D vertices.")
@@ -911,16 +913,17 @@ def _compute_model_bbox(
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     if not parts:
         return ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    core_parts = [p for p in parts if p.category != "fastener"] or list(parts)
     return (
         (
-            min(p.bounds_mm[0][0] for p in parts),
-            min(p.bounds_mm[0][1] for p in parts),
-            min(p.bounds_mm[0][2] for p in parts),
+            min(p.bounds_mm[0][0] for p in core_parts),
+            min(p.bounds_mm[0][1] for p in core_parts),
+            min(p.bounds_mm[0][2] for p in core_parts),
         ),
         (
-            max(p.bounds_mm[1][0] for p in parts),
-            max(p.bounds_mm[1][1] for p in parts),
-            max(p.bounds_mm[1][2] for p in parts),
+            max(p.bounds_mm[1][0] for p in core_parts),
+            max(p.bounds_mm[1][1] for p in core_parts),
+            max(p.bounds_mm[1][2] for p in core_parts),
         ),
     )
 

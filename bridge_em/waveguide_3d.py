@@ -19,6 +19,7 @@ from bridge_em.geometry_3d import (
     BoxPrimitive3D,
     CylinderPrimitive3D,
     Filter3DModel,
+    OrientedPrismPrimitive3D,
     PartMesh3D,
     _compute_model_bbox,
     _make_part,
@@ -105,6 +106,7 @@ def _build_folded_waveguide_iris_model(params: WaveguideIris3DParams) -> Filter3
             category="housing",
             material=params.housing_material,
             color=metal_color,
+            cutaway_hide=True,
             primitives=[BoxPrimitive3D(x0, -y_out, 0.0, x1 + tw, -y_in, b, dxf_layer="CAVITY_WALLS")],
         ),
         _make_part(
@@ -217,9 +219,10 @@ def _build_folded_waveguide_iris_model(params: WaveguideIris3DParams) -> Filter3
         cx0, cx1 = col_x_spans[c]
         cx_mid = 0.5 * (cx0 + cx1)
         lc = cx1 - cx0
+        iris_margin = min(0.6, 0.20 * lc)
         if c == n_cols - 1:
             # Turnaround iris between Cav k and Cav k+1
-            w_turn = min(lc - 0.6, max(0.15 * lc, float(params.iris_widths_mm[n_cols])))
+            w_turn = min(lc - iris_margin, max(0.15 * lc, float(params.iris_widths_mm[n_cols])))
             parts.append(
                 _make_part(
                     part_id=f"wg_turnaround_iris_{n_cols}_{n_cols + 1}",
@@ -234,7 +237,7 @@ def _build_folded_waveguide_iris_model(params: WaveguideIris3DParams) -> Filter3
                 )
             )
         elif c in cross_map:
-            w_cross = min(lc - 0.6, max(0.12 * lc, cross_map[c]))
+            w_cross = min(lc - iris_margin, max(0.12 * lc, cross_map[c]))
             is_neg = (c, n - 1 - c) in neg_set
             parts.append(
                 _make_part(
@@ -260,7 +263,7 @@ def _build_folded_waveguide_iris_model(params: WaveguideIris3DParams) -> Filter3
                         category="tuning_screw",
                         material="brass",
                         color="#eab308",
-                        cutaway_hide=True,
+                        cutaway_hide=False,
                         primitives=[
                             CylinderPrimitive3D(
                                 center_start=(cx_mid, 0.0, b - p_len),
@@ -339,6 +342,7 @@ def _build_folded_waveguide_iris_model(params: WaveguideIris3DParams) -> Filter3
             "cavity_lengths_mm": list(params.cavity_lengths_mm),
             "cavity_centers_xy_mm": cav_centers_xy,
             "cross_iris": [list(c) for c in params.cross_iris],
+            "negative_cross_pairs": [[int(i), int(j)] for i, j in params.negative_cross_pairs],
             "port_x_min_mm": x_port,
             "port_x_max_mm": round(x1 + tw, 5),
             "port_specs": [
@@ -420,6 +424,7 @@ def build_waveguide_iris_model(params: WaveguideIris3DParams) -> Filter3DModel:
             category="housing",
             material=params.housing_material,
             color=metal_color,
+            cutaway_hide=True,
             primitives=[BoxPrimitive3D(x_min=x0, y_min=-y_out, z_min=0.0, x_max=x1, y_max=-y_in, z_max=b, dxf_layer="CAVITY_WALLS")],
         )
     )
@@ -502,8 +507,9 @@ def build_waveguide_iris_model(params: WaveguideIris3DParams) -> Filter3DModel:
                     primitives=[prim],
                 )
             )
-        # Waveport reference sheet marker (thin non-overlapping cylinder pin on flange perimeter)
-        pin_x = fx0 - 0.02 if p_idx == 1 else fx1 + 0.02
+        # Waveport reference alignment dowel seated flush on outer flange face (zero air gap, zero overlap)
+        dowel_len = 0.5
+        dowel_x0 = (fx0 - dowel_len) if p_idx == 1 else fx1
         parts.append(
             _make_part(
                 part_id=f"wg_port{p_idx}_dowel",
@@ -513,9 +519,9 @@ def build_waveguide_iris_model(params: WaveguideIris3DParams) -> Filter3DModel:
                 color="#cbd5e1",
                 primitives=[
                     CylinderPrimitive3D(
-                        center_start=(pin_x if p_idx == 2 else pin_x - 0.5, fy_out - 1.5, fz1 - 1.5),
+                        center_start=(dowel_x0, fy_out - 1.5, fz1 - 1.5),
                         axis="x",
-                        length=0.5,
+                        length=dowel_len,
                         radius=0.6,
                         segments=10,
                         dxf_emit=False,
@@ -545,6 +551,7 @@ def build_waveguide_iris_model(params: WaveguideIris3DParams) -> Filter3DModel:
             "cavity_lengths_mm": list(params.cavity_lengths_mm),
             "iris_x_centers_mm": iris_x_centers,
             "cavity_x_centers_mm": cav_x_centers,
+            "negative_cross_pairs": [[int(i), int(j)] for i, j in params.negative_cross_pairs],
             "inner_x_min_mm": round(x0, 5),
             "inner_x_max_mm": round(x1, 5),
             "port_x_min_mm": x_port1,
@@ -650,9 +657,11 @@ def build_native_waveguide_hfss_script(
         "com_prog_id": str(com_prog_id or "Ansoft.ElectronicsDesktop"),
         "com_lock_path": str(com_lock_path or ""),
     }
-    cfg_json = json.dumps(cfg, ensure_ascii=False)
+    cfg_json = json.dumps(cfg, ensure_ascii=True)
 
-    return f'''"""Auto-generated Native HFSS Script: Rectangular Waveguide Inductive-Iris Bandpass ({params.band_name}, N={params.order})."""
+    return f'''# -*- coding: utf-8 -*-
+"""Auto-generated Native HFSS Script: Rectangular Waveguide Inductive-Iris Bandpass ({params.band_name}, N={params.order})."""
+from __future__ import print_function
 import json
 import os
 import traceback
@@ -753,7 +762,7 @@ def run_waveguide_hfss(oDesktop):
         # Turnaround iris across Y=0 at far-right column
         cx0_t, cx1_t = col_spans[n_cols - 1]
         lc_t = cx1_t - cx0_t
-        w_turn = min(lc_t - 0.6, max(0.15 * lc_t, float(irises[n_cols])))
+        w_turn = min(lc_t - min(0.6, 0.20 * lc_t), max(0.15 * lc_t, float(irises[n_cols])))
         segments.append(("Air_Turnaround_Iris", 0.5 * (cx0_t + cx1_t) - 0.5 * w_turn, -0.5 * ti, 0.0, w_turn, ti, b))
         # Facing cross-coupling irises across Y=0 + optional capacitive phase-reversing probes
         neg_set = set((min(int(p[0]), int(p[1])), max(int(p[0]), int(p[1]))) for p in (CFG.get("negative_cross_pairs") or []))
@@ -763,7 +772,7 @@ def run_waveguide_hfss(oDesktop):
                 cx0_c, cx1_c = col_spans[lo_i]
                 lc_c = cx1_c - cx0_c
                 cx_mid_c = 0.5 * (cx0_c + cx1_c)
-                w_cr = min(lc_c - 0.6, max(0.12 * lc_c, float(w_c)))
+                w_cr = min(lc_c - min(0.6, 0.20 * lc_c), max(0.12 * lc_c, float(w_c)))
                 segments.append(("Air_Cross_" + str(lo_i + 1) + "_" + str(hi_i + 1), cx_mid_c - 0.5 * w_cr, -0.5 * ti, 0.0, w_cr, ti, b))
                 if (lo_i, hi_i) in neg_set:
                     p_r = min(0.32 * w_cr, max(0.35, 0.08 * a))
@@ -913,10 +922,110 @@ def run_waveguide_hfss(oDesktop):
         _write_status("ready", "矩形波导膜片 HFSS 原生模型、TE10 波端口与 Setup1 已创建就绪。", ports_created=["Port1", "Port2"])
 
 
+def _acquire_com_lock(timeout_s=600.0):
+    lp = CFG.get("com_lock_path") or ""
+    if not lp:
+        return None
+    import time as _t
+    use_msvcrt = False
+    if os.name == "nt":
+        try:
+            import msvcrt as _msvcrt
+            use_msvcrt = hasattr(_msvcrt, "locking") and hasattr(_msvcrt, "LK_NBLCK")
+        except Exception:
+            use_msvcrt = False
+    if os.name == "nt" and not use_msvcrt:
+        start = _t.time()
+        notified = False
+        try:
+            from System.IO import FileStream, FileMode, FileAccess, FileShare
+        except Exception:
+            return None
+        while True:
+            try:
+                return FileStream(lp, FileMode.OpenOrCreate, FileAccess.ReadWrite, getattr(FileShare, "None"))
+            except Exception:
+                if not notified:
+                    _write_status("queued", "Waiting for active HFSS COM operation to finish...")
+                    notified = True
+                if _t.time() - start > timeout_s:
+                    raise RuntimeError("Timed out waiting for HFSS COM lock (%ds)." % int(timeout_s))
+                _t.sleep(0.25)
+    fp = open(lp, "a+b")
+    fp.seek(0, 2)
+    if fp.tell() == 0:
+        fp.write(b" ")
+        fp.flush()
+    start = _t.time()
+    notified = False
+    while True:
+        try:
+            fp.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fp
+        except (IOError, OSError):
+            if not notified:
+                _write_status("queued", "Waiting for active HFSS COM operation to finish...")
+                notified = True
+            if _t.time() - start > timeout_s:
+                fp.close()
+                raise RuntimeError("Timed out waiting for HFSS COM lock (%ds)." % int(timeout_s))
+            _t.sleep(0.25)
+
+
+def _release_com_lock(fp):
+    if fp is None:
+        return
+    if hasattr(fp, "Dispose"):
+        try:
+            fp.Close()
+        except Exception:
+            pass
+        try:
+            fp.Dispose()
+        except Exception:
+            pass
+        return
+    try:
+        fp.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            if hasattr(msvcrt, "locking"):
+                msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        fp.close()
+    except Exception:
+        pass
+
+
+def _release_job_lease():
+    sp = CFG.get("status_path") or ""
+    if not sp:
+        return
+    try:
+        lease_p = os.path.join(os.path.dirname(sp), ".job_lease.json")
+        if os.path.isfile(lease_p):
+            os.remove(lease_p)
+    except Exception:
+        pass
+
+
 def _bootstrap_run():
     desktop = globals().get("oDesktop")
     script_env = None
+    lock_held = None
     try:
+        lock_held = _acquire_com_lock()
         if desktop is None:
             if CFG.get("attach_existing"):
                 import win32com.client
@@ -938,6 +1047,8 @@ def _bootstrap_run():
                 script_env.Shutdown()
             except Exception:
                 pass
+        _release_com_lock(lock_held)
+        _release_job_lease()
 
 
 if "__WORKER_PROJECT__" in globals():
@@ -978,20 +1089,65 @@ class CircularWaveguide3DParams:
                 )
 
 
+def _circular_cradle_saddle_yz(
+    r_out: float,
+    half_w: float,
+    z_bot: float,
+    segments: int = 36,
+) -> tuple[tuple[float, float], ...]:
+    """Build CCW (Y, Z) polygon for a mounting cradle whose concave top conforms exactly to the outer N-gon barrel."""
+    k = max(12, int(segments))
+    hw = min(float(half_w), 0.92 * float(r_out))
+    ring_yz = [
+        (r_out * math.cos(2.0 * math.pi * i / k), r_out * math.sin(2.0 * math.pi * i / k))
+        for i in range(k)
+    ]
+
+    def _intersect_lower_y(y_tgt: float) -> float:
+        for idx in range(k):
+            y0, z0 = ring_yz[idx]
+            y1, z1 = ring_yz[(idx + 1) % k]
+            if min(z0, z1) > 1e-9:
+                continue
+            if (y0 - 1e-12 <= y_tgt <= y1 + 1e-12) or (y1 - 1e-12 <= y_tgt <= y0 + 1e-12):
+                dy = y1 - y0
+                if abs(dy) < 1e-12:
+                    z_hit = min(z0, z1)
+                else:
+                    t = (y_tgt - y0) / dy
+                    z_hit = z0 + t * (z1 - z0)
+                if z_hit <= 1e-9:
+                    return z_hit
+        return -math.sqrt(max(0.0, r_out * r_out - y_tgt * y_tgt))
+
+    z_left = _intersect_lower_y(-hw)
+    z_right = _intersect_lower_y(hw)
+    interior = sorted(
+        (
+            (yv, zv)
+            for yv, zv in ring_yz
+            if zv < 0.0 and (-hw + 2e-5 < yv < hw - 2e-5)
+        ),
+        key=lambda p: p[0],
+    )
+    top_arc_right_to_left = [(hw, z_right), *reversed(interior), (-hw, z_left)]
+    return ((-hw, z_bot), (hw, z_bot), *top_arc_right_to_left)
+
+
 def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3DModel:
     """Build a watertight, zero-overlap 3D TE111 circular waveguide inductive-iris assembly."""
     n = int(params.order)
     r_in = float(params.radius_mm)
-    tw = max(0.8, float(params.wall_thickness_mm))
+    tw = max(min(0.8, 0.25 * r_in), float(params.wall_thickness_mm))
     r_out = r_in + tw
     ti = float(params.iris_thickness_mm)
-    l_stub = max(2.5, float(params.port_stub_length_mm))
+    l_stub = max(min(2.5, 0.60 * r_in), float(params.port_stub_length_mm))
 
     inner_x_len = 2.0 * l_stub + sum(params.cavity_lengths_mm) + (n + 1) * ti
     x0 = -0.5 * inner_x_len
     x1 = +0.5 * inner_x_len
-    flange_t = round(max(2.0, min(4.5, 1.5 * tw)), 3)
-    flange_r = round(r_out + max(3.2, 0.38 * r_in), 3)
+    flange_t = round(max(min(2.0, 1.2 * tw), min(4.5, 1.5 * tw)), 4)
+    flange_r = round(r_out + max(min(3.2, 0.55 * r_in), 0.38 * r_in), 4)
 
     metal_color = "#cbd5e1" if params.housing_material == "silver" else "#d97706"
     barrel_color = "#94a3b8"
@@ -1023,7 +1179,9 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
             )
         )
         r_bolt = 0.5 * (r_out + flange_r)
-        pin_x = (fx0 - 0.6) if p_idx == 1 else (fx1 + 0.02)
+        bolt_len = min(0.60, 0.45 * flange_t)
+        pin_x = (fx0 - bolt_len) if p_idx == 1 else fx1
+        bolt_r = max(min(0.35, 0.12 * (flange_r - r_out)), min(0.85, 0.18 * (flange_r - r_out)))
         for b_idx, ang_deg in enumerate((45.0, 135.0, 225.0, 315.0), start=1):
             rad = math.radians(ang_deg)
             parts.append(
@@ -1037,8 +1195,8 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
                         CylinderPrimitive3D(
                             center_start=(pin_x, r_bolt * math.cos(rad), r_bolt * math.sin(rad)),
                             axis="x",
-                            length=0.58,
-                            radius=max(0.35, min(0.85, 0.18 * (flange_r - r_out))),
+                            length=bolt_len,
+                            radius=bolt_r,
                             segments=10,
                             dxf_emit=False,
                         )
@@ -1074,8 +1232,27 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
     cursor = x0 + l_stub
     cav_x_centers: list[float] = []
     iris_x_centers: list[float] = []
-    screw_r = round(max(0.30, min(1.2, 0.09 * r_in)), 3)
-    screw_pen = round(max(0.4, min(0.28 * r_in, 2.2)), 3)
+    if r_in < 2.5:
+        screw_r = round(max(0.02, 0.09 * r_in), 4)
+        screw_pen = round(max(0.04, 0.26 * r_in), 4)
+    else:
+        screw_r = round(max(0.30, min(1.2, 0.09 * r_in)), 3)
+        screw_pen = round(max(0.4, min(0.28 * r_in, 2.2)), 3)
+
+    r_apoth = r_in * math.cos(math.pi / 36.0)
+    r_in_chord = math.sqrt(max(1e-6, r_apoth * r_apoth - screw_r * screw_r))
+    hw_45 = round(0.82 * screw_r, 5)
+    r_in_chord_45 = math.sqrt(max(1e-6, r_apoth * r_apoth - hw_45 * hw_45))
+    tip_clr = max(0.015, 0.16 * screw_r)
+    min_tip_vh = screw_r + tip_clr
+    min_tip_45 = hw_45 + math.sqrt(2.0) * (screw_r + tip_clr)
+    seat_len = min(max(0.02, 0.12 * tw), 0.25 * max(0.04, r_in_chord - min_tip_vh))
+    r_seat_0 = r_in_chord - seat_len
+    min_inner_len = min(0.20, 0.35 * max(0.04, r_seat_0 - min_tip_vh))
+    tip_start = max(min_tip_vh, min(r_in - screw_pen, r_seat_0 - min_inner_len))
+    inner_tuner_len = max(0.02, r_seat_0 - tip_start)
+    eff_screw_depth = round(r_in - tip_start, 4)
+    outer_tuner_len = round(min(1.2, max(0.18, 0.48 * r_in)), 4) if r_in < 2.5 else 1.2
 
     for idx in range(n + 1):
         d_ap = float(params.iris_diameters_mm[idx])
@@ -1129,7 +1306,7 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
                     ],
                 )
             )
-            # Top radial frequency tuning screw (+Z) penetrating into TE111 cavity
+            # Split radial tuning screws terminating cleanly at r_in_chord (zero penetration into [r_in, r_out]!)
             parts.append(
                 _make_part(
                     part_id=f"wg_circ_cav_{idx + 1}_tuner_v",
@@ -1137,11 +1314,42 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
                     category="tuning_screw",
                     material="brass",
                     color="#eab308",
+                    cutaway_hide=False,
                     primitives=[
                         CylinderPrimitive3D(
-                            center_start=(cx_mid, 0.0, r_in - screw_pen),
+                            center_start=(cx_mid, 0.0, tip_start),
                             axis="z",
-                            length=screw_pen + tw + 1.2,
+                            length=inner_tuner_len,
+                            radius=screw_r,
+                            segments=14,
+                            dxf_layer="TUNING_SCREWS",
+                            dxf_emit=False,
+                        ),
+                        CylinderPrimitive3D(
+                            center_start=(cx_mid, 0.0, r_out),
+                            axis="z",
+                            length=outer_tuner_len,
+                            radius=screw_r,
+                            segments=14,
+                            dxf_layer="TUNING_SCREWS",
+                            dxf_emit=False,
+                        ),
+                    ],
+                )
+            )
+            parts.append(
+                _make_part(
+                    part_id=f"wg_circ_cav_{idx + 1}_tuner_v_seat",
+                    name=f"Cavity {idx + 1} Vertical TE11 Grounded Wall Seat",
+                    category="housing",
+                    material="brass",
+                    color="#eab308",
+                    cutaway_hide=False,
+                    primitives=[
+                        CylinderPrimitive3D(
+                            center_start=(cx_mid, 0.0, r_seat_0),
+                            axis="z",
+                            length=seat_len,
                             radius=screw_r,
                             segments=14,
                             dxf_layer="TUNING_SCREWS",
@@ -1151,7 +1359,7 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
                 )
             )
             if params.dual_mode:
-                # Orthogonal horizontal (+Y) polarization tuning screw for dual-mode TE111 operation
+                # Orthogonal horizontal (+Y) polarization tuning screw + grounded barrel-wall seat
                 parts.append(
                     _make_part(
                         part_id=f"wg_circ_cav_{idx + 1}_tuner_h",
@@ -1159,11 +1367,42 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
                         category="tuning_screw",
                         material="brass",
                         color="#38bdf8",
+                        cutaway_hide=False,
                         primitives=[
                             CylinderPrimitive3D(
-                                center_start=(cx_mid, r_in - screw_pen, 0.0),
+                                center_start=(cx_mid, tip_start, 0.0),
                                 axis="y",
-                                length=screw_pen + tw + 1.2,
+                                length=inner_tuner_len,
+                                radius=screw_r,
+                                segments=14,
+                                dxf_layer="TUNING_SCREWS",
+                                dxf_emit=False,
+                            ),
+                            CylinderPrimitive3D(
+                                center_start=(cx_mid, r_out, 0.0),
+                                axis="y",
+                                length=outer_tuner_len,
+                                radius=screw_r,
+                                segments=14,
+                                dxf_layer="TUNING_SCREWS",
+                                dxf_emit=False,
+                            ),
+                        ],
+                    )
+                )
+                parts.append(
+                    _make_part(
+                        part_id=f"wg_circ_cav_{idx + 1}_tuner_h_seat",
+                        name=f"Cavity {idx + 1} Orthogonal TE11 Grounded Wall Seat",
+                        category="housing",
+                        material="brass",
+                        color="#38bdf8",
+                        cutaway_hide=False,
+                        primitives=[
+                            CylinderPrimitive3D(
+                                center_start=(cx_mid, r_seat_0, 0.0),
+                                axis="y",
+                                length=seat_len,
                                 radius=screw_r,
                                 segments=14,
                                 dxf_layer="TUNING_SCREWS",
@@ -1172,11 +1411,63 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
                         ],
                     )
                 )
+                # 45-degree polarization-coupling radial screw along axis_vec = (0, 1/sqrt(2), 1/sqrt(2))
+                inv_rt2 = 1.0 / math.sqrt(2.0)
+                min_len_45 = min(0.16, 0.35 * max(0.04, r_in_chord_45 - min_tip_45))
+                s_in_0 = max(min_tip_45, min(r_in - 0.72 * screw_pen, r_in_chord_45 - min_len_45))
+                s_in_1 = r_in_chord_45
+                s_out_0 = r_out
+                s_out_1 = r_out + outer_tuner_len
+
+                def _rect_45_yz(sa: float, sb: float, hw: float = hw_45) -> tuple[tuple[float, float], ...]:
+                    return (
+                        (sa * inv_rt2 + hw * inv_rt2, sa * inv_rt2 - hw * inv_rt2),
+                        (sb * inv_rt2 + hw * inv_rt2, sb * inv_rt2 - hw * inv_rt2),
+                        (sb * inv_rt2 - hw * inv_rt2, sb * inv_rt2 + hw * inv_rt2),
+                        (sa * inv_rt2 - hw * inv_rt2, sa * inv_rt2 + hw * inv_rt2),
+                    )
+
+                parts.append(
+                    _make_part(
+                        part_id=f"wg_circ_cav_{idx + 1}_tuner_45",
+                        name=f"Cavity {idx + 1} 45° Polarization-Coupling Screw",
+                        category="tuning_screw",
+                        material="brass",
+                        color="#f59e0b",
+                        cutaway_hide=False,
+                        primitives=[
+                            OrientedPrismPrimitive3D(
+                                origin=(0.0, 0.0, 0.0),
+                                axis="x",
+                                points_uv=_rect_45_yz(s_in_0, s_in_1),
+                                w_min=cx_mid - hw_45,
+                                w_max=cx_mid + hw_45,
+                                dxf_layer="TUNING_SCREWS",
+                                dxf_emit=False,
+                            ),
+                            OrientedPrismPrimitive3D(
+                                origin=(0.0, 0.0, 0.0),
+                                axis="x",
+                                points_uv=_rect_45_yz(s_out_0, s_out_1),
+                                w_min=cx_mid - hw_45,
+                                w_max=cx_mid + hw_45,
+                                dxf_layer="TUNING_SCREWS",
+                                dxf_emit=False,
+                            ),
+                        ],
+                    )
+                )
             cursor += l_cav
 
-    # 4. Flat Machined Bench Mounting Cradle under the cylindrical waveguide body (always visible)
-    cradle_h = round(max(1.5, 0.20 * r_out), 3)
-    cradle_w = round(1.1 * r_out, 3)
+    # 4. Concave-Saddle Machined Bench Mounting Cradle conforming to the outer 36-gon waveguide barrel
+    cradle_h = round(max(min(1.5, 0.35 * r_out), 0.20 * r_out), 4)
+    cradle_w = round(1.1 * r_out, 4)
+    cradle_pts_yz = _circular_cradle_saddle_yz(
+        r_out=r_out,
+        half_w=0.5 * cradle_w,
+        z_bot=-(r_out + cradle_h),
+        segments=36,
+    )
     parts.append(
         _make_part(
             part_id="wg_circ_cradle_base",
@@ -1185,8 +1476,13 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
             material=params.housing_material,
             color=metal_color,
             primitives=[
-                BoxPrimitive3D(
-                    x0, -0.5 * cradle_w, -(r_out + cradle_h), x1, 0.5 * cradle_w, -r_out - 0.02, dxf_layer="OUTLINE"
+                OrientedPrismPrimitive3D(
+                    origin=(0.0, 0.0, 0.0),
+                    axis="x",
+                    points_uv=cradle_pts_yz,
+                    w_min=x0,
+                    w_max=x1,
+                    dxf_layer="OUTLINE",
                 )
             ],
         )
@@ -1203,6 +1499,11 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
         metadata={
             "mode": "TE111",
             "dual_mode": bool(params.dual_mode),
+            "coupling_screw_axis_vec": (
+                [0.0, round(1.0 / math.sqrt(2.0), 6), round(1.0 / math.sqrt(2.0), 6)]
+                if params.dual_mode
+                else None
+            ),
             "housing_material": params.housing_material,
             "radius_mm": r_in,
             "diameter_mm": round(2.0 * r_in, 4),
@@ -1213,6 +1514,7 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
             "cavity_lengths_mm": list(params.cavity_lengths_mm),
             "iris_x_centers_mm": iris_x_centers,
             "cavity_x_centers_mm": cav_x_centers,
+            "tuning_screw_depths_mm": [eff_screw_depth] * n,
             "inner_x_min_mm": round(x0, 5),
             "inner_x_max_mm": round(x1, 5),
             "port_x_min_mm": x_port1,

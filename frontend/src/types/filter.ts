@@ -279,6 +279,7 @@ export interface ProjectCachedResults {
   em_tap_sweep?: Record<string, unknown> | null
   em_calibration?: Record<string, unknown> | null
   em_space_mapping?: Record<string, unknown> | null
+  coax_auto_asm_summary?: Record<string, unknown> | null
   planar_asm_converged?: Record<string, unknown> | null
   em_scene_data?: Record<string, unknown> | null
   em_cnc_tol?: Record<string, unknown> | null
@@ -291,6 +292,8 @@ export interface ProjectCachedResults {
   cme_s2p_text?: string | null
   cme_source_label?: string | null
   cme_result?: Record<string, unknown> | null
+  cme_applied_indices?: number[] | null
+  cme_recommended_depths?: Record<number, number> | null
 }
 
 export interface ManagedProjectSummary {
@@ -423,6 +426,9 @@ export interface CmeCouplingError {
   extracted_value: number
   delta_value: number
   error_pct: number | null
+  physical_param?: string | null
+  recommended_delta_mm?: number | null
+  tuning_hint?: string | null
 }
 
 export interface CmeResponseData {

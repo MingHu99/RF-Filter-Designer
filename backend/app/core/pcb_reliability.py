@@ -62,7 +62,7 @@ def estimate_pcb_unloaded_q(
     is_siw = filter_kind == "siw_cavity"
     if is_siw:
         # SIW TE101 conductor Q_c ≈ (pi * eta_d / (2 * Rs)) * (h / (lambda_d / sqrt(2) + 2*h))
-        lambda_d_m = (C0_MM_MHZ * 1e-3) / (max(100.0, float(center_freq_mhz)) * math.sqrt(max(1.0, er)))
+        lambda_d_m = (C0_MM_MHZ * 1e-3) / (max(1.0, float(center_freq_mhz)) * math.sqrt(max(1.0, er)))
         a_eff_m = lambda_d_m / math.sqrt(2.0)
         eta_d = ETA0 / math.sqrt(max(1.0, er))
         q_c = (math.pi * eta_d / max(1e-6, 4.0 * rs)) * (h_m / (0.5 * a_eff_m + h_m)) * 1.6
@@ -75,7 +75,7 @@ def estimate_pcb_unloaded_q(
             50.0,
             max(0.05, float(height_mm)),
             max(1.0, float(er)),
-            max(100.0, float(center_freq_mhz)),
+            max(1.0, float(center_freq_mhz)),
             thickness_mm=max(0.0, float(copper_thickness_mm)),
         )
         w_m = max(1e-5, ms.width_mm * 1e-3)
@@ -510,7 +510,7 @@ def analyze_pcb_process_yield(
     n = cm_base.order
     fbw = max(0.005, float(bandwidth_mhz) / max(1.0, float(center_freq_mhz)))
 
-    lambda_d_mm = C0_MM_MHZ / (max(100.0, center_freq_mhz) * math.sqrt(eff_er))
+    lambda_d_mm = C0_MM_MHZ / (max(1.0, center_freq_mhz) * math.sqrt(eff_er))
     res_dim_mm = max(1.5, (lambda_d_mm / math.sqrt(2.0)) if is_siw else (0.5 * lambda_d_mm))
     # Estimate realistic coupling gap from substrate thickness & FBW when not explicitly given
     eff_gap = max(0.08, float(min_gap_mm) if min_gap_mm is not None else max(0.12, min(0.60, 0.45 * eff_h / math.sqrt(max(0.02, fbw) / 0.08))))
@@ -520,7 +520,7 @@ def analyze_pcb_process_yield(
         from app.core.dimension import microstrip_synthesize_width
 
         w_over_h_50 = microstrip_synthesize_width(
-            50.0, eff_h, eff_er, max(100.0, center_freq_mhz), thickness_mm=eff_cu
+            50.0, eff_h, eff_er, max(1.0, center_freq_mhz), thickness_mm=eff_cu
         ).width_mm / max(0.05, eff_h)
 
     eval_freqs = lowpass_to_bandpass_freq_mhz(
@@ -701,7 +701,7 @@ def analyze_pcb_power_handling(
     p_eff = max(1e-3, float(input_power_w))
     if is_siw:
         # SIW TE101 modal impedance Z_pv ≈ (2 * eta_d * h / a_eff) -> V_pk scales as sqrt(h), E_pk as 1/sqrt(h)
-        lambda_d_mm = C0_MM_MHZ / (max(100.0, float(center_freq_mhz)) * math.sqrt(max(1.0, eff_er)))
+        lambda_d_mm = C0_MM_MHZ / (max(1.0, float(center_freq_mhz)) * math.sqrt(max(1.0, eff_er)))
         a_eff_mm = max(1.0, lambda_d_mm / math.sqrt(2.0))
         eta_d = ETA0 / math.sqrt(max(1.0, eff_er))
         z_modal = max(2.0, min(120.0, 2.0 * eta_d * (eff_h / a_eff_mm)))

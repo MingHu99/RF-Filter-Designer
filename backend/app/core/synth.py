@@ -401,7 +401,32 @@ def transform_topology(
     topo = target_topology.lower()
 
     if topo == "transversal":
-        return transversal, warnings
+        if transversal.topology == "transversal":
+            return transversal, warnings
+        # Canonicalize any arbitrary/folded coupling matrix to exact transversal via eigendecomposition
+        m_in = transversal.matrix.copy()
+        n = transversal.order
+        m_core = 0.5 * (m_in[1 : n + 1, 1 : n + 1] + m_in[1 : n + 1, 1 : n + 1].T)
+        eigvals, eigvecs = np.linalg.eigh(m_core)
+        m_out = np.zeros_like(m_in)
+        m_out[0, n + 1] = m_out[n + 1, 0] = m_in[0, n + 1]
+        m_s = m_in[0, 1 : n + 1] @ eigvecs
+        m_l = m_in[n + 1, 1 : n + 1] @ eigvecs
+        for idx_k in range(n):
+            if m_s[idx_k] < 0.0:
+                m_s[idx_k] = -m_s[idx_k]
+                m_l[idx_k] = -m_l[idx_k]
+            m_out[idx_k + 1, idx_k + 1] = float(eigvals[idx_k])
+        m_out[0, 1 : n + 1] = m_out[1 : n + 1, 0] = m_s
+        m_out[n + 1, 1 : n + 1] = m_out[1 : n + 1, n + 1] = m_l
+        return (
+            CouplingMatrix.from_array(
+                m_out,
+                topology="transversal",
+                provenance=(*transversal.provenance, "eig_transversal"),
+            ),
+            warnings,
+        )
 
     if topo == "arrow":
         return transversal_to_arrow(transversal), warnings

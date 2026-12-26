@@ -1,5 +1,14 @@
 /** Unified ApiEnvelope fetch client with safe JSON parsing, timeout, and AbortSignal composition. */
 
+export class ApiHttpError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiHttpError'
+    this.status = status
+  }
+}
+
 export interface ApiEnvelopeResponse<T = unknown> {
   ok?: boolean
   data?: T
@@ -139,11 +148,15 @@ async function requestJsonEnvelope<T = unknown>(
     if (!parsed) {
       const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 160)
       const fallback = opts?.fallbackError ?? `Request failed (HTTP ${res.status})`
-      throw new Error(snippet ? `${fallback}: ${snippet}` : `${fallback} (HTTP ${res.status})`)
+      throw new ApiHttpError(
+        snippet ? `${fallback}: ${snippet}` : `${fallback} (HTTP ${res.status})`,
+        res.status,
+      )
     }
     if (!res.ok || !parsed.ok) {
-      throw new Error(
+      throw new ApiHttpError(
         extractApiError(parsed, opts?.fallbackError ?? `Request failed (HTTP ${res.status})`),
+        res.status,
       )
     }
     return { data: parsed.data as T, envelope: parsed }

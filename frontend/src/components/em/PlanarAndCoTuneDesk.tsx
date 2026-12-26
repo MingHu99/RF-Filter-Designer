@@ -89,6 +89,7 @@ export function PlanarAndCoTuneDesk() {
     isCulDeSacLayout,
     isMatrixSymmetric,
     isOpenChannel,
+    liveIrisScrewDepthsMap,
     liveTuneState,
     loading,
     matrixTargets,
@@ -893,7 +894,41 @@ export function PlanarAndCoTuneDesk() {
                         className="h-full w-full"
                       />
                     ) : (
-                      <LazyFilter3DViewer sceneData={sceneData} className="h-full w-full" />
+                      <LazyFilter3DViewer
+                        sceneData={sceneData}
+                        className="h-full w-full"
+                        hoveredResonatorIdx={hoveredResonatorIdx}
+                        liveScrewDepthsMm={isCoax ? (liveTuneState?.screwDepths ?? null) : null}
+                        liveIrisScrewDepthsMm={isCoax ? liveIrisScrewDepthsMap : null}
+                        onHoverResonator={setHoveredResonatorIdx}
+                        onPickTarget={(target) => {
+                          if (!target) return
+                          if (isCoax) {
+                            if (target.kind === 'resonator') {
+                              setHoveredResonatorIdx(target.index)
+                              setRackTab('freq')
+                            } else if (target.kind === 'coupling') {
+                              setRackTab('iris')
+                            } else if (target.kind === 'port') {
+                              setRackTab('geom')
+                            }
+                            return
+                          }
+                          if (target.kind === 'resonator') {
+                            setHoveredResonatorIdx(target.index)
+                          }
+                          if (supportsPlanarBlueprint) {
+                            setPlanarViewTab('schedule')
+                          }
+                          const targetLabel =
+                            target.kind === 'resonator'
+                              ? `谐振器 R${target.index}`
+                              : target.kind === 'coupling'
+                                ? `耦合 ${target.pair[0]}-${target.pair[1]}`
+                                : `端口 P${target.index}`
+                          notify('info', `已选中 3D 部件：${targetLabel}`)
+                        }}
+                      />
                     )}
                   </div>
                 </div>

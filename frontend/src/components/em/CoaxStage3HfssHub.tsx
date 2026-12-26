@@ -9,12 +9,15 @@ import {
   ChevronRight,
   Copy,
   Download,
+  FolderSync,
   History,
   Info,
   Play,
   RefreshCw,
   RotateCcw,
+  Send,
   Sparkles,
+  Square,
   Trophy,
   Zap,
 } from 'lucide-react'
@@ -45,10 +48,13 @@ export function CoaxStage3HfssHub() {
     autoAsmMaxIters,
     autoAsmMode,
     autoAsmNominalIrisScrew,
+    autoAsmS2pBusy,
     autoAsmShowGui,
     autoAsmTargetRl,
     autoAsmVerifyFull,
+    autoAsmWritebackBusy,
     buildGeometryPayload,
+    cancelLocalHfssJob,
     cavityConfig,
     cncTolBusy,
     cncTolResult,
@@ -66,6 +72,7 @@ export function CoaxStage3HfssHub() {
     exportTouchstone,
     filterKind,
     generateSolverScript,
+    hfssCancelling,
     hfssHalfSymmetry,
     hfssInstalls,
     hfssJob,
@@ -81,6 +88,8 @@ export function CoaxStage3HfssHub() {
     isFoldedLayout,
     isMatrixSymmetric,
     launchLocalHfss,
+    liveIrisScrewDepthsMap,
+    liveTuneState,
     loading,
     matrixTargets,
     pendingRollbackRefreshRef,
@@ -98,6 +107,7 @@ export function CoaxStage3HfssHub() {
     scriptText,
     scriptTitle,
     selectedHfssVer,
+    sendAutoAsmS2pToCme,
     setActiveStage,
     setActiveTab,
     setAutoAsmCoarseToFine,
@@ -116,6 +126,7 @@ export function CoaxStage3HfssHub() {
     setHfssManualPipeOpen,
     setHfssRightView,
     setHfssRunSim,
+    setHoveredResonatorIdx,
     setReliabilitySubMode,
     setScriptText,
     setSelectedHfssVer,
@@ -127,7 +138,9 @@ export function CoaxStage3HfssHub() {
     stopHfssAutoAsm,
     syncHfssVariables,
     tuningTimeline,
+    writebackAutoAsmToWorkspace,
   } = useEmWorkbench()
+  const hoveredResonatorIdx = useFilterStore((s) => s.hoveredResonatorIdx)
 
   const asmAdvice = evaluateAutoAsmAdvice({
     job: autoAsmJob,
@@ -502,18 +515,31 @@ export function CoaxStage3HfssHub() {
                         <span className="rf-tag warn font-sans">历史快照（规格已变更）</span>
                       )}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setHfssJob(null)}
-                      className="rf-btn sm ghost font-sans"
-                      title={
-                        isHfssJobRunning
-                          ? '强制重置前端 HFSS 任务状态（用于后端重启或卡死时恢复）'
-                          : '清除当前 HFSS 作业记录'
-                      }
-                    >
-                      {isHfssJobRunning ? '强制重置' : '清除'}
-                    </button>
+                    <div className="flex items-center gap-1 font-sans">
+                      {isHfssJobRunning && (
+                        <button
+                          type="button"
+                          disabled={hfssCancelling}
+                          onClick={() => void cancelLocalHfssJob()}
+                          className="rf-btn sm danger"
+                          title="向后端发送取消指令中止正在运行的本机 HFSS 任务"
+                        >
+                          <Square className="w-2.5 h-2.5" /> {hfssCancelling ? '取消中…' : '取消任务'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setHfssJob(null)}
+                        className="rf-btn sm ghost"
+                        title={
+                          isHfssJobRunning
+                            ? '强制重置前端 HFSS 任务状态（用于后端重启或卡死时恢复）'
+                            : '清除当前 HFSS 作业记录'
+                        }
+                      >
+                        {isHfssJobRunning ? '强制重置' : '清除'}
+                      </button>
+                    </div>
                   </div>
                   <div className="font-sans text-[10.5px] break-words">{hfssJob.message}</div>
                   {(hfssJobStageLower === 'ready' ||
@@ -837,6 +863,36 @@ export function CoaxStage3HfssHub() {
                           <ArrowLeft className="w-3 h-3" /> 返回 ② 调腔体
                         </button>
                       )}
+                      {autoAsmJob && !isAutoAsmActive && autoAsmHist.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={autoAsmS2pBusy || isAutoAsmStale}
+                            onClick={() => void sendAutoAsmS2pToCme()}
+                            className="rf-btn sm acc"
+                            title={
+                              isAutoAsmStale
+                                ? staleAutoAsmTitle
+                                : '直接读取后台 Auto-ASM 产出的最优 .s2p 送入 Stage ④ CME 诊断（无需前台打开 HFSS 窗口）'
+                            }
+                          >
+                            <Send className="w-3 h-3" /> {autoAsmS2pBusy ? '读取中…' : '最优 S2P → CME'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={autoAsmWritebackBusy || isAutoAsmStale}
+                            onClick={() => void writebackAutoAsmToWorkspace()}
+                            className="rf-btn sm ok"
+                            title={
+                              isAutoAsmStale
+                                ? staleAutoAsmTitle
+                                : '将本次 Auto-ASM 最优尺寸、S2P、STEP/DXF/BOM 与离线验收报告归档写回托管工程工作区'
+                            }
+                          >
+                            <FolderSync className="w-3 h-3" /> {autoAsmWritebackBusy ? '归档中…' : '归档至工作区'}
+                          </button>
+                        </>
+                      )}
                       {autoAsmJob && (
                         <button
                           type="button"
@@ -874,7 +930,14 @@ export function CoaxStage3HfssHub() {
                     </span>
                   </div>
                   <div className="flex-1 min-h-[240px]" style={{ background: 'var(--s0)' }}>
-                    <LazyFilter3DViewer sceneData={sceneData} className="h-full w-full" />
+                    <LazyFilter3DViewer
+                      sceneData={sceneData}
+                      className="h-full w-full"
+                      hoveredResonatorIdx={hoveredResonatorIdx}
+                      liveScrewDepthsMm={liveTuneState?.screwDepths ?? null}
+                      liveIrisScrewDepthsMm={liveIrisScrewDepthsMap}
+                      onHoverResonator={setHoveredResonatorIdx}
+                    />
                   </div>
                 </div>
               ) : (
@@ -1048,7 +1111,7 @@ export function CoaxStage3HfssHub() {
               <div className="rf-panel shrink-0 p-2.5 gap-2">
                 <Stage3DeliveryCards
                   order={spec.order}
-                  dfmLintCount={dfmLintItems.length}
+                  dfmLintCount={dfmLintItems.filter((item) => item.level === 'warn').length}
                   cavityCornerRadiusMm={cavityConfig.cavityCornerRadiusMm}
                   effectiveTuningScrewDiameters={effectiveTuningScrewDiameters}
                   effectiveIrisScrewDiameters={effectiveIrisScrewDiameters}

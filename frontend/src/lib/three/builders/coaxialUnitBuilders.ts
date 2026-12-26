@@ -6,6 +6,7 @@ import {
 import {
   addCadPart,
   addFieldPart,
+  buildPanelWithCircularHole,
   clamp,
   makeBoxZUp,
   makeExtrudedAnnularArcZUp,
@@ -19,10 +20,172 @@ import {
 import type {
   AddCadPartOptions,
   CavityCrossSection,
+  CoaxialPostAssemblyMetrics,
   CrossCouplingStyle,
+  PortMountFace,
+  ResonatorPostStyle,
   ResonatorUnit3DSpec,
   SceneBuilderCtx,
 } from './unitTypes'
+
+interface CoaxialUnitPortHole {
+  face: 'legacy_both_x' | 'side_wall' | 'end_wall' | 'bottom_floor'
+  zPort: number
+  xFloor: number
+  radius: number
+}
+
+function resolveCoaxialUnitPortHole(
+  unit: ResonatorUnit3DSpec,
+  postMetrics: CoaxialPostAssemblyMetrics,
+  rBore: number,
+  zFloorTop: number,
+  cavHeight: number,
+  rodLen: number,
+  smaFlangeHalf: number,
+): CoaxialUnitPortHole {
+  if (!unit.tap_style) {
+    return {
+      face: 'legacy_both_x',
+      zPort: zFloorTop + Math.min(cavHeight * 0.45, rodLen * 0.52),
+      xFloor: 0,
+      radius: clamp(smaFlangeHalf * 0.44, 0.9, 2.1),
+    }
+  }
+
+  const portFace: PortMountFace = unit.port_face ?? 'side_wall'
+  const isBottomFloor = portFace === 'bottom_floor'
+  const ftPinR =
+    unit.feedthroughPinDiameterMm !== undefined && Number.isFinite(unit.feedthroughPinDiameterMm)
+      ? Math.max(0.075, 0.5 * unit.feedthroughPinDiameterMm)
+      : 0.19
+  const ftDielR =
+    unit.feedthroughDielDiameterMm !== undefined && Number.isFinite(unit.feedthroughDielDiameterMm)
+      ? Math.max(ftPinR + 0.12, 0.5 * unit.feedthroughDielDiameterMm)
+      : 1.025
+  const ftSleeveR =
+    unit.feedthroughSleeveDiameterMm !== undefined &&
+    Number.isFinite(unit.feedthroughSleeveDiameterMm)
+      ? Math.max(ftDielR, 0.5 * unit.feedthroughSleeveDiameterMm)
+      : 1.25
+  const ftHoleR = Math.max(ftDielR, ftSleeveR)
+  const isMmWavePort = rBore * 2 < 5.0 || cavHeight < 5.0
+  const portMargin = isMmWavePort
+    ? Math.max(0.15, ftHoleR + 0.12)
+    : Math.max(0.5, ftHoleR + 0.35)
+  const minSafePortH = Math.min(cavHeight * 0.5, portMargin)
+  const maxSafePortH = Math.max(minSafePortH, cavHeight - portMargin)
+
+  if (unit.tap_style === 'direct_tap') {
+    const minTapZ = isMmWavePort ? 0.1 : 0.5
+    const tapTopClr = isMmWavePort ? 0.1 : 0.3
+    const hTap = clamp(
+      unit.tap_height_mm ?? rodLen * 0.28,
+      minTapZ,
+      Math.max(minTapZ, rodLen - tapTopClr),
+    )
+    if (!isBottomFloor) {
+      const hPort = clamp(unit.port_height_mm ?? hTap, minSafePortH, maxSafePortH)
+      return {
+        face: portFace,
+        zPort: zFloorTop + hPort,
+        xFloor: 0,
+        radius: ftHoleR,
+      }
+    }
+    const zTap = zFloorTop + hTap
+    const rTarget = postMetrics.radiusAtZ(zTap)
+    const postStyle: ResonatorPostStyle = unit.post_style ?? 'straight_rod'
+    const hasOverhang = postStyle === 'top_hat_disk' || postStyle === 'stepped_sir'
+    const rPostOuterMax = hasOverhang ? Math.max(rTarget, postMetrics.rCapTop) : rTarget
+    const isIntegral = (unit.tapConnectionStyle ?? 'integral_arm') === 'integral_arm'
+    const xFloor = isIntegral
+      ? clamp(
+          rTarget + (rBore - rTarget) * 0.58,
+          Math.max(rTarget + 0.9, rPostOuterMax + 0.55),
+          Math.max(rTarget + 1.0, rBore - ftHoleR - 0.38),
+        )
+      : clamp(
+          rTarget + (rBore - rTarget) * 0.58,
+          rTarget + 1.0,
+          Math.max(rTarget + 1.1, rBore - ftHoleR - 0.38),
+        )
+    return {
+      face: 'bottom_floor',
+      zPort: zTap,
+      xFloor,
+      radius: ftHoleR,
+    }
+  }
+
+  if (unit.tap_style === 'capacitive_probe') {
+    const hasCustomPortH = !isBottomFloor && unit.port_height_mm !== undefined
+    const tapH = clamp(
+      unit.tap_height_mm ?? rodLen * 0.78,
+      hasCustomPortH ? 0.5 : Math.max(1.2, rodLen * 0.16),
+      hasCustomPortH
+        ? Math.max(0.5, Math.min(cavHeight - 0.6, rodLen * 1.02))
+        : Math.min(cavHeight - smaFlangeHalf * 0.9, rodLen * 1.02),
+    )
+    const zProbe = zFloorTop + tapH
+    if (!isBottomFloor) {
+      const hPort = hasCustomPortH
+        ? clamp(unit.port_height_mm!, minSafePortH, maxSafePortH)
+        : clamp(tapH, minSafePortH, maxSafePortH)
+      return {
+        face: portFace,
+        zPort: zFloorTop + hPort,
+        xFloor: 0,
+        radius: ftHoleR,
+      }
+    }
+    const rTarget = postMetrics.radiusAtZ(Math.min(zProbe, postMetrics.zPostTop))
+    const radialClear = Math.max(1.0, rBore - rTarget)
+    const probeGap = clamp(unit.probe_gap_mm ?? radialClear * 0.28, 0.06, radialClear * 0.82)
+    const tDisk = clamp(radialClear * 0.1, 0.45, 1.25)
+    const xDiskCenter = rTarget + probeGap + tDisk * 0.5
+    const xFloor = clamp(
+      Math.max(xDiskCenter + tDisk * 1.15, rTarget + radialClear * 0.68),
+      xDiskCenter + tDisk * 0.6,
+      Math.max(xDiskCenter + tDisk * 0.7, rBore - smaFlangeHalf * 0.8),
+    )
+    return {
+      face: 'bottom_floor',
+      zPort: zProbe,
+      xFloor,
+      radius: ftHoleR,
+    }
+  }
+
+  // 'inductive_loop'
+  if (!isBottomFloor) {
+    const hPort = clamp(
+      unit.port_height_mm ?? clamp(cavHeight * 0.32, minSafePortH, maxSafePortH),
+      minSafePortH,
+      maxSafePortH,
+    )
+    return {
+      face: portFace,
+      zPort: zFloorTop + hPort,
+      xFloor: 0,
+      radius: ftHoleR,
+    }
+  }
+  const isMmwLoop = rBore * 2 < 5.0 || cavHeight < 5.0
+  const rClear = postMetrics.rPostBase + (isMmwLoop ? 0.15 : 0.55)
+  const availRad = Math.max(isMmwLoop ? 0.35 : 1.2, rBore - rClear)
+  const xFloor = clamp(
+    rBore - availRad * 0.16,
+    rClear + 1.4,
+    Math.max(rClear + 1.5, rBore - Math.max(ftHoleR + 0.4, smaFlangeHalf * 0.75)),
+  )
+  return {
+    face: 'bottom_floor',
+    zPort: zFloorTop,
+    xFloor,
+    radius: ftHoleR,
+  }
+}
 
 export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec): void {
   const palette = resolveConductorPalette(unit.material, false, unit.resonator_material)
@@ -95,19 +258,41 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
   })
 
   const { rScrewClear, bossRadius, bossHeight } = postMetrics
+  const portHole = resolveCoaxialUnitPortHole(
+    unit,
+    postMetrics,
+    rBore,
+    zFloorTop,
+    cavHeight,
+    rodLen,
+    smaFlangeHalf,
+  )
 
   // 2) Cavity Baseplate, Housing Wall & Top Lid ('square' vs 'circular' with 90° front-right cutaway)
   if (isCircular) {
-    // Turned circular baseplate with slight machined rim
-    addCadPart(
-      ctx,
-      makeVerticalCylinder(halfOut * 1.03, halfOut * 1.03, floorThick, 0, 0, floorThick * 0.5, 64),
-      {
+    // Turned circular baseplate with slight machined rim (perforated when port mounts on bottom_floor)
+    if (portHole.face === 'bottom_floor') {
+      const circFloor = new THREE.Shape()
+      circFloor.absarc(0, 0, halfOut * 1.03, 0, Math.PI * 2, false)
+      const floorPortHole = new THREE.Path()
+      floorPortHole.absarc(portHole.xFloor, 0, portHole.radius, 0, Math.PI * 2, true)
+      circFloor.holes.push(floorPortHole)
+      addCadPart(ctx, makeExtrudedShapeZUp(circFloor, floorThick, 0, 64), {
         color: palette.housingColor,
         metalness: palette.metalness,
         roughness: palette.roughness + 0.04,
-      },
-    )
+      })
+    } else {
+      addCadPart(
+        ctx,
+        makeVerticalCylinder(halfOut * 1.03, halfOut * 1.03, floorThick, 0, 0, floorThick * 0.5, 64),
+        {
+          color: palette.housingColor,
+          metalness: palette.metalness,
+          roughness: palette.roughness + 0.04,
+        },
+      )
+    }
 
     // Clean 90° front-right cylindrical cutaway (inset slightly below +X only if +X carries an SMA bulkhead)
     const thetaCutStart = hasPlusXPort
@@ -231,14 +416,28 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
       )
     }
   } else {
-    // Machined square cavity housing with 1/4 front-right cutaway.
-    // Default cavity_corner_radius_mm = 0 -> sharp 90° right-angle inner pocket (matches Step 3 & Step 4 full assembly).
-    // Optional inner corner arc fillet (rCorner > 0) when user explicitly enables corner rounding.
+    // Machined square cavity housing with 1/4 front-right cutaway and real circular port bores
+    // eliminating SMA glass-bead / PTFE z-fighting on side_wall (+X), end_wall (+Y), and bottom_floor (-Z).
     const spanOutX = xMaxOut - xMinOut
     const spanOutY = yMaxOut - yMinOut
     const midOutX = 0.5 * (xMinOut + xMaxOut)
     const midOutY = 0.5 * (yMinOut + yMaxOut)
-    addCadPart(ctx, makeBoxZUp(spanOutX, spanOutY, floorThick, midOutX, midOutY, floorThick * 0.5), {
+    const floorGeom =
+      portHole.face === 'bottom_floor'
+        ? buildPanelWithCircularHole({
+            axis: 'z',
+            xMin: xMinOut,
+            xMax: xMaxOut,
+            yMin: yMinOut,
+            yMax: yMaxOut,
+            zMin: 0,
+            zMax: floorThick,
+            holeU: portHole.xFloor,
+            holeV: 0,
+            holeRadius: portHole.radius,
+          })
+        : makeBoxZUp(spanOutX, spanOutY, floorThick, midOutX, midOutY, floorThick * 0.5)
+    addCadPart(ctx, floorGeom, {
       color: palette.housingColor,
       metalness: palette.metalness,
       roughness: palette.roughness + 0.04,
@@ -255,70 +454,160 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
         )
       : 0
 
-    const cutHousingShape = new THREE.Shape()
-    cutHousingShape.moveTo(rBore, yCutRight)
-    cutHousingShape.lineTo(xMaxOut, yCutRight)
-    cutHousingShape.lineTo(xMaxOut, yMaxOut)
-    cutHousingShape.lineTo(xMinOut, yMaxOut)
-    cutHousingShape.lineTo(xMinOut, yMinOut)
-    cutHousingShape.lineTo(0, yMinOut)
-    cutHousingShape.lineTo(0, -rBore)
-    if (hasCornerFillet) {
-      cutHousingShape.lineTo(-rBore + rCorner, -rBore)
-      cutHousingShape.absarc(-rBore + rCorner, -rBore + rCorner, rCorner, 1.5 * Math.PI, Math.PI, true)
-      cutHousingShape.lineTo(-rBore, rBore - rCorner)
-      cutHousingShape.absarc(-rBore + rCorner, rBore - rCorner, rCorner, Math.PI, 0.5 * Math.PI, true)
-      cutHousingShape.lineTo(rBore - rCorner, rBore)
-      cutHousingShape.absarc(rBore - rCorner, rBore - rCorner, rCorner, 0.5 * Math.PI, 0, true)
-      cutHousingShape.lineTo(rBore, yCutRight)
-    } else {
-      cutHousingShape.lineTo(-rBore, -rBore)
-      cutHousingShape.lineTo(-rBore, rBore)
-      cutHousingShape.lineTo(rBore, rBore)
-      cutHousingShape.lineTo(rBore, yCutRight)
-    }
-    cutHousingShape.closePath()
-
-    addCadPart(ctx, makeExtrudedShapeZUp(cutHousingShape, cavHeight, zFloorTop, hasCornerFillet ? 36 : 8), {
+    const cutWallOpts: AddCadPartOptions = {
       color: palette.housingColor,
       metalness: palette.metalness,
       roughness: palette.roughness,
       visibilityMode: 'cutaway_only',
-    })
-
-    const fullHousingShape = new THREE.Shape()
-    fullHousingShape.moveTo(xMinOut, yMinOut)
-    fullHousingShape.lineTo(xMaxOut, yMinOut)
-    fullHousingShape.lineTo(xMaxOut, yMaxOut)
-    fullHousingShape.lineTo(xMinOut, yMaxOut)
-    fullHousingShape.closePath()
-    const boreHole = new THREE.Path()
-    if (hasCornerFillet) {
-      boreHole.moveTo(-rBore + rCorner, -rBore)
-      boreHole.absarc(-rBore + rCorner, -rBore + rCorner, rCorner, 1.5 * Math.PI, Math.PI, true)
-      boreHole.lineTo(-rBore, rBore - rCorner)
-      boreHole.absarc(-rBore + rCorner, rBore - rCorner, rCorner, Math.PI, 0.5 * Math.PI, true)
-      boreHole.lineTo(rBore - rCorner, rBore)
-      boreHole.absarc(rBore - rCorner, rBore - rCorner, rCorner, 0.5 * Math.PI, 0, true)
-      boreHole.lineTo(rBore, -rBore + rCorner)
-      boreHole.absarc(rBore - rCorner, -rBore + rCorner, rCorner, 0, -0.5 * Math.PI, true)
-    } else {
-      boreHole.moveTo(-rBore, -rBore)
-      boreHole.lineTo(-rBore, rBore)
-      boreHole.lineTo(rBore, rBore)
-      boreHole.lineTo(rBore, -rBore)
     }
-    boreHole.closePath()
-    fullHousingShape.holes.push(boreHole)
-
-    addCadPart(ctx, makeExtrudedShapeZUp(fullHousingShape, cavHeight, zFloorTop, hasCornerFillet ? 36 : 8), {
+    const closedWallOpts: AddCadPartOptions = {
       color: palette.housingColor,
       metalness: palette.metalness,
       roughness: palette.roughness,
       opacity: 0.34,
       visibilityMode: 'closed_only',
       renderOrder: 2,
-    })
+    }
+
+    const makeBackYWall = () =>
+      portHole.face === 'end_wall'
+        ? buildPanelWithCircularHole({
+            axis: 'y',
+            xMin: xMinOut,
+            xMax: xMaxOut,
+            yMin: rBore,
+            yMax: yMaxOut,
+            zMin: zFloorTop,
+            zMax: zLidBot,
+            holeU: 0,
+            holeV: portHole.zPort,
+            holeRadius: portHole.radius,
+          })
+        : makeBoxZUp(
+            spanOutX,
+            yMaxOut - rBore,
+            cavHeight,
+            midOutX,
+            0.5 * (rBore + yMaxOut),
+            zFloorTop + 0.5 * cavHeight,
+          )
+
+    const makeLeftXWall = () =>
+      portHole.face === 'legacy_both_x'
+        ? buildPanelWithCircularHole({
+            axis: 'x',
+            xMin: xMinOut,
+            xMax: -rBore,
+            yMin: -rBore,
+            yMax: rBore,
+            zMin: zFloorTop,
+            zMax: zLidBot,
+            holeU: 0,
+            holeV: portHole.zPort,
+            holeRadius: portHole.radius,
+          })
+        : makeBoxZUp(
+            -rBore - xMinOut,
+            2 * rBore,
+            cavHeight,
+            0.5 * (xMinOut - rBore),
+            0,
+            zFloorTop + 0.5 * cavHeight,
+          )
+
+    const makeRightXWall = (y0: number) =>
+      portHole.face === 'side_wall' || portHole.face === 'legacy_both_x'
+        ? buildPanelWithCircularHole({
+            axis: 'x',
+            xMin: rBore,
+            xMax: xMaxOut,
+            yMin: y0,
+            yMax: rBore,
+            zMin: zFloorTop,
+            zMax: zLidBot,
+            holeU: 0,
+            holeV: portHole.zPort,
+            holeRadius: portHole.radius,
+          })
+        : makeBoxZUp(
+            xMaxOut - rBore,
+            rBore - y0,
+            cavHeight,
+            0.5 * (rBore + xMaxOut),
+            0.5 * (y0 + rBore),
+            zFloorTop + 0.5 * cavHeight,
+          )
+
+    // Cutaway 3/4 opaque walls (+Y back, -X left, -Y left-half front, +X back-to-yCutRight)
+    addCadPart(ctx, makeBackYWall(), cutWallOpts)
+    addCadPart(ctx, makeLeftXWall(), cutWallOpts)
+    addCadPart(
+      ctx,
+      makeBoxZUp(
+        -xMinOut,
+        -rBore - yMinOut,
+        cavHeight,
+        0.5 * xMinOut,
+        0.5 * (yMinOut - rBore),
+        zFloorTop + 0.5 * cavHeight,
+      ),
+      cutWallOpts,
+    )
+    addCadPart(ctx, makeRightXWall(yCutRight), cutWallOpts)
+
+    // Closed semi-transparent 4-wall housing with identical circular port bore
+    addCadPart(ctx, makeBackYWall(), closedWallOpts)
+    addCadPart(ctx, makeLeftXWall(), closedWallOpts)
+    addCadPart(
+      ctx,
+      makeBoxZUp(
+        spanOutX,
+        -rBore - yMinOut,
+        cavHeight,
+        midOutX,
+        0.5 * (yMinOut - rBore),
+        zFloorTop + 0.5 * cavHeight,
+      ),
+      closedWallOpts,
+    )
+    addCadPart(ctx, makeRightXWall(-rBore), closedWallOpts)
+
+    if (hasCornerFillet) {
+      const filletSpecs: Array<{ sx: -1 | 1; sy: -1 | 1; includeCutaway: boolean }> = [
+        { sx: -1, sy: 1, includeCutaway: true },
+        { sx: 1, sy: 1, includeCutaway: true },
+        { sx: -1, sy: -1, includeCutaway: true },
+        { sx: 1, sy: -1, includeCutaway: false },
+      ]
+      for (const { sx, sy, includeCutaway } of filletSpecs) {
+        const buildCornerGeom = () => {
+          const cornerShape = new THREE.Shape()
+          if (sx === -1 && sy === 1) {
+            cornerShape.moveTo(-rBore, rBore)
+            cornerShape.lineTo(-rBore, rBore - rCorner)
+            cornerShape.absarc(-rBore + rCorner, rBore - rCorner, rCorner, Math.PI, 0.5 * Math.PI, true)
+          } else if (sx === 1 && sy === 1) {
+            cornerShape.moveTo(rBore, rBore)
+            cornerShape.lineTo(rBore - rCorner, rBore)
+            cornerShape.absarc(rBore - rCorner, rBore - rCorner, rCorner, 0.5 * Math.PI, 0, true)
+          } else if (sx === -1 && sy === -1) {
+            cornerShape.moveTo(-rBore, -rBore)
+            cornerShape.lineTo(-rBore + rCorner, -rBore)
+            cornerShape.absarc(-rBore + rCorner, -rBore + rCorner, rCorner, 1.5 * Math.PI, Math.PI, true)
+          } else {
+            cornerShape.moveTo(rBore, -rBore)
+            cornerShape.lineTo(rBore, -rBore + rCorner)
+            cornerShape.absarc(rBore - rCorner, -rBore + rCorner, rCorner, 0, -0.5 * Math.PI, true)
+          }
+          cornerShape.closePath()
+          return makeExtrudedShapeZUp(cornerShape, cavHeight, zFloorTop, 24)
+        }
+        if (includeCutaway) {
+          addCadPart(ctx, buildCornerGeom(), cutWallOpts)
+        }
+        addCadPart(ctx, buildCornerGeom(), closedWallOpts)
+      }
+    }
 
     const cutLidShape = new THREE.Shape()
     if (postMetrics.hasScrew) {
@@ -415,19 +704,20 @@ export function resolveDualIrisCouplingScrewDepth(
   cavHeight: number,
   irisCouplingScrewDepthMm: number | undefined,
 ): number {
-  const botClr = cavHeight < 5 ? 0.25 : 1.5
-  const defCrossD = cavHeight < 5 ? 0.45 : 2.5
+  const botClr = cavHeight < 5 ? Math.min(0.25, cavHeight * 0.18) : 1.5
+  const defCrossD = cavHeight < 5 ? Math.min(0.45, cavHeight * 0.24) : 2.5
+  const minActive = cavHeight < 5 ? Math.min(0.05, cavHeight * 0.03) : 0.05
   if (irisCouplingScrewDepthMm !== undefined && Number.isFinite(irisCouplingScrewDepthMm)) {
-    if (irisCouplingScrewDepthMm > 0.05) {
-      return Math.max(0, Math.min(cavHeight - botClr, irisCouplingScrewDepthMm))
+    if (irisCouplingScrewDepthMm > minActive) {
+      return Math.max(0, Math.min(Math.max(0, cavHeight - botClr), irisCouplingScrewDepthMm))
     }
     if (crossCoupling === 'coupling_screw_window') {
-      return Math.max(0, Math.min(cavHeight - botClr, Math.max(defCrossD, cavHeight * 0.12)))
+      return Math.max(0, Math.min(Math.max(0, cavHeight - botClr), Math.max(defCrossD, cavHeight * 0.12)))
     }
     return 0
   }
   if (crossCoupling === 'coupling_screw_window') {
-    return Math.max(0, Math.min(cavHeight - botClr, Math.max(defCrossD, cavHeight * 0.12)))
+    return Math.max(0, Math.min(Math.max(0, cavHeight - botClr), Math.max(defCrossD, cavHeight * 0.12)))
   }
   return 0
 }
@@ -439,13 +729,22 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
   const isReversedPost = crossCoupling === 'reversed_post' || crossCoupling === 'interdigital_inline'
   const isCircular = (unit.cross_section ?? 'square') === 'circular'
 
-  const cavW = clamp(unit.cavity_width_mm ?? unit.outer_diameter_mm ?? 24.0, 1.0, 240)
-  const dIn = clamp(unit.inner_diameter_mm ?? cavW / 3.59, 0.2, cavW * 0.85)
+  const cavW = clamp(unit.cavity_width_mm ?? unit.outer_diameter_mm ?? 24.0, 0.5, 240)
+  const minPostD = Math.min(0.2, cavW * 0.12)
+  const dIn = clamp(unit.inner_diameter_mm ?? cavW / 3.59, minPostD, cavW * 0.85)
   const rBore = cavW * 0.5
 
-  const rodLen = clamp(unit.rod_length_mm ?? 25.0, 0.25, 320)
-  const nomGap = clamp(unit.tuning_gap_mm ?? Math.max(0.25, rodLen * 0.12), 0.12, 80)
-  const cavHeight = clamp(unit.cavity_height_mm ?? rodLen + nomGap + 2.5, rodLen + 0.12, 380)
+  const minRodLen = Math.min(0.25, cavW * 0.15)
+  const rodLen = clamp(unit.rod_length_mm ?? 25.0, minRodLen, 320)
+  const nomGap = clamp(unit.tuning_gap_mm ?? Math.max(Math.min(0.25, rodLen * 0.12), rodLen * 0.12), 0.04, 80)
+  const minTopClr = Math.min(0.12, rodLen * 0.15)
+  const cavHeight = clamp(
+    unit.cavity_height_mm ?? rodLen + nomGap + Math.min(2.5, rodLen * 0.15),
+    rodLen + minTopClr,
+    380,
+  )
+  const isMmW = cavW < 5 || cavHeight < 5
+  const minCavDim = Math.min(cavW, cavHeight)
 
   const isOpenChannel =
     unit.channel_mode === 'open_channel' && crossCoupling === 'interdigital_inline'
@@ -456,38 +755,46 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
         cavHeight,
         unit.iris_coupling_screw_depth_mm,
       )
-  const hasCouplingScrew = effCouplingScrewDepth > 0.05
+  const hasCouplingScrew = effCouplingScrewDepth > (isMmW ? Math.min(0.05, cavHeight * 0.03) : 0.05)
 
-  const tSeptum = isOpenChannel ? 0 : clamp(unit.iris_thickness_mm ?? 3.0, 0.25, 24.0)
+  const tSeptum = isOpenChannel
+    ? 0
+    : clamp(
+        unit.iris_thickness_mm ?? (isMmW ? cavW * 0.14 : 3.0),
+        isMmW ? Math.min(0.25, cavW * 0.06) : 0.25,
+        24.0,
+      )
   const rawIrisW =
     unit.iris_width_mm !== undefined
       ? unit.iris_width_mm
       : isCapCrossProbe
         ? cavW * 0.3
         : cavW * 0.48
+  const irisZeroThresh = isMmW ? Math.min(0.15, cavW * 0.04) : 0.15
   const wIris = isOpenChannel
     ? cavW
-    : rawIrisW <= 0.15
+    : rawIrisW <= irisZeroThresh
       ? 0
       : clamp(rawIrisW, cavW * 0.06, cavW * 0.94)
 
+  const minWallT = isMmW ? Math.min(0.4, cavW * 0.12) : 0.4
   const baseWallThick =
     unit.wallThicknessMm !== undefined && Number.isFinite(unit.wallThicknessMm)
-      ? clamp(unit.wallThicknessMm, 0.4, 30.0)
-      : clamp(cavW * 0.12, cavW < 5 ? 0.8 : 2.4, 5.0)
+      ? clamp(unit.wallThicknessMm, minWallT, 30.0)
+      : clamp(cavW * 0.12, isMmW ? Math.min(0.8, cavW * 0.14) : 2.4, 5.0)
   const wallThick =
     unit.sideWallThicknessMm !== undefined && Number.isFinite(unit.sideWallThicknessMm)
-      ? clamp(unit.sideWallThicknessMm, 0.4, 30.0)
+      ? clamp(unit.sideWallThicknessMm, minWallT, 30.0)
       : baseWallThick
   const floorThick = baseWallThick
   const lidThick =
     unit.coverThicknessMm !== undefined && Number.isFinite(unit.coverThicknessMm)
-      ? clamp(unit.coverThicknessMm, 0.4, 30.0)
-      : clamp(baseWallThick * 0.78, cavW < 5 ? 0.6 : 1.8, 6.0)
+      ? clamp(unit.coverThicknessMm, minWallT, 30.0)
+      : clamp(baseWallThick * 0.78, isMmW ? Math.min(0.6, cavW * 0.11) : 1.8, 6.0)
 
   const rightRodLen =
     unit.right_rod_length_mm !== undefined && Number.isFinite(unit.right_rod_length_mm)
-      ? clamp(unit.right_rod_length_mm, 0.25, Math.max(0.25, cavHeight - 0.12))
+      ? clamp(unit.right_rod_length_mm, minRodLen, Math.max(minRodLen, cavHeight - minTopClr))
       : rodLen
   const rightUnit: ResonatorUnit3DSpec =
     unit.right_tuning_screw_depth_mm !== undefined && Number.isFinite(unit.right_tuning_screw_depth_mm)
@@ -501,7 +808,11 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
   const zLidTop = zLidBot + lidThick
 
   const openPitch = isOpenChannel
-    ? clamp(unit.post_spacing_mm ?? cavW * 1.05, Math.max(dIn + 0.2, cavW * 0.4), cavW * 2.5)
+    ? clamp(
+        unit.post_spacing_mm ?? cavW * 1.05,
+        Math.max(dIn + Math.min(0.2, cavW * 0.08), cavW * 0.4),
+        cavW * 2.5,
+      )
     : cavW + tSeptum
   const xLeft = -0.5 * openPitch
   const xRight = 0.5 * openPitch
@@ -546,22 +857,52 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
     fieldIntensityScale: 0.92,
   })
 
-  // 2) Solid CNC Dual-Cavity Baseplate + Back (+Y) & End (-X/+X) Housing Walls
+  // 2) Solid CNC Dual-Cavity Baseplate + Back (+Y) & Perforated End (-X/+X) Housing Walls
+  const dualBeadOnly =
+    unit.feedthroughPreset === 'conn_185_ptfe_030' || unit.feedthroughPreset === 'bead_020_mmwave'
+  const smaFlangeHalf = clamp(
+    cavW * 0.15,
+    dualBeadOnly
+      ? Math.min(0.5, minCavDim * 0.16)
+      : isMmW
+        ? Math.min(1.9, minCavDim * 0.22)
+        : 1.9,
+    4.2,
+  )
+  const zTestOffset = Math.min(cavHeight * 0.42, rodLen * 0.48)
+  const maxSafeHoleR = Math.max(0.04, 0.34 * minCavDim)
+  const rTeflon = Math.min(
+    maxSafeHoleR,
+    dualBeadOnly
+      ? Math.max(
+          isMmW ? Math.min(0.25, minCavDim * 0.08) : 0.25,
+          0.5 * (unit.feedthroughDielDiameterMm ?? (isMmW ? minCavDim * 0.28 : 0.99)),
+        )
+      : clamp(smaFlangeHalf * 0.42, isMmW ? Math.min(0.85, minCavDim * 0.14) : 0.85, 1.9),
+  )
+
   if (isReversedPost && rightPost.hasScrew) {
-    const floorShape = new THREE.Shape()
-    floorShape.moveTo(-halfOuterX, -halfOuterY)
-    floorShape.lineTo(halfOuterX, -halfOuterY)
-    floorShape.lineTo(halfOuterX, halfOuterY)
-    floorShape.lineTo(-halfOuterX, halfOuterY)
-    floorShape.closePath()
-    const botScrewHole = new THREE.Path()
-    botScrewHole.absarc(xRight, 0, rightPost.rScrewClear, 0, Math.PI * 2, true)
-    floorShape.holes.push(botScrewHole)
-    addCadPart(ctx, makeExtrudedShapeZUp(floorShape, floorThick, 0, 48), {
-      color: palette.housingColor,
-      metalness: palette.metalness,
-      roughness: palette.roughness + 0.04,
-    })
+    addCadPart(
+      ctx,
+      buildPanelWithCircularHole({
+        axis: 'z',
+        xMin: -halfOuterX,
+        xMax: halfOuterX,
+        yMin: -halfOuterY,
+        yMax: halfOuterY,
+        zMin: 0,
+        zMax: floorThick,
+        holeU: xRight,
+        holeV: 0,
+        holeRadius: rightPost.rScrewClear,
+        curveSegments: 48,
+      }),
+      {
+        color: palette.housingColor,
+        metalness: palette.metalness,
+        roughness: palette.roughness + 0.04,
+      },
+    )
   } else {
     addCadPart(ctx, makeBoxZUp(totalOuterX, totalOuterY, floorThick, 0, 0, floorThick * 0.5), {
       color: palette.housingColor,
@@ -588,18 +929,26 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
     },
   )
 
-  // Left (-X) & Right (+X) outer end walls
+  // Left (-X) & Right (+X) outer end walls with circular test-port bores (eliminating PTFE/glass-bead z-fighting)
   for (const signX of [-1, 1] as const) {
+    const zTestPort =
+      signX === 1 && isReversedPost ? zLidBot - zTestOffset : zFloorTop + zTestOffset
+    const x0 = signX < 0 ? -halfOuterX : halfOuterX - wallThick
+    const x1 = signX < 0 ? -halfOuterX + wallThick : halfOuterX
     addCadPart(
       ctx,
-      makeBoxZUp(
-        wallThick,
-        totalOuterY,
-        cavHeight,
-        signX * (halfOuterX - 0.5 * wallThick),
-        0,
-        zFloorTop + 0.5 * cavHeight,
-      ),
+      buildPanelWithCircularHole({
+        axis: 'x',
+        xMin: x0,
+        xMax: x1,
+        yMin: -halfOuterY,
+        yMax: halfOuterY,
+        zMin: zFloorTop,
+        zMax: zLidBot,
+        holeU: 0,
+        holeV: zTestPort,
+        holeRadius: rTeflon,
+      }),
       {
         color: palette.housingColor,
         metalness: palette.metalness,
@@ -733,27 +1082,42 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
     },
   )
 
-  // Coupling screw sizing (centered at x = 0, y = 0; supports M1.2..M4 overrides)
-  const rCScrew = clamp(
-    (unit.iris_screw_diameter_mm ?? unit.tuning_screw_diameter_mm ?? 3.0) * 0.5,
-    0.55,
-    wIris > 0.6 ? Math.min(2.1, Math.max(0.6, wIris * 0.38)) : 1.5,
-  )
+  // Coupling screw sizing (centered at x = 0, y = 0; supports mmWave & M1.2..M4 overrides)
+  const defCScrewDia =
+    unit.iris_screw_diameter_mm ?? unit.tuning_screw_diameter_mm ?? (isMmW ? cavW * 0.18 : 3.0)
+  const minCScrewR = isMmW ? Math.min(0.55, cavW * 0.06) : 0.55
+  const maxCScrewR =
+    wIris > (isMmW ? cavW * 0.12 : 0.6)
+      ? Math.min(2.1, Math.max(minCScrewR, wIris * 0.38))
+      : Math.min(1.5, cavW * 0.22)
+  const rCScrew = clamp(defCScrewDia * 0.5, minCScrewR, Math.max(minCScrewR, maxCScrewR))
   const rCScrewClear = rCScrew * 1.12
-  const cBossRadius = clamp(rCScrew * 2.05, rCScrew + 1.0, Math.max(rCScrew + 1.1, cavW * 0.24))
-  const cBossHeight = clamp(lidThick * 0.85, 1.4, 3.2)
+  const cBossPad = isMmW ? Math.min(1.0, cavW * 0.08) : 1.0
+  const cBossRadius = clamp(
+    rCScrew * 2.05,
+    rCScrew + cBossPad,
+    Math.max(rCScrew + cBossPad * 1.1, cavW * 0.24),
+  )
+  const cBossHeight = clamp(lidThick * 0.85, isMmW ? Math.min(1.4, lidThick * 0.6) : 1.4, 3.2)
 
   // 3) Central Machined Metallic Septum Wall:
   //    - V5.1 Main/Cross Iris Windows: ALWAYS full-height 3-axis CNC slots (0 .. cav_h), no upper lintel!
   //    - V5.1 Capacitive Flying Probe: Top-Open U-Slot milled from z_probe - r_bush up to cav_h!
-  const zFlyProbe = clamp(
-    zFloorTop + rodLen * 0.88,
-    zFloorTop + cavHeight * 0.55,
-    zLidBot - Math.max(2.0, cavHeight * 0.1),
+  const rBush = clamp(
+    cavW * 0.095,
+    isMmW ? Math.min(1.45, minCavDim * 0.095) : 1.45,
+    Math.max(0.05, Math.min(3.2, 0.30 * minCavDim)),
   )
-  const rBush = clamp(cavW * 0.095, 1.45, 3.2)
-  const zSlotBot = Math.max(zFloorTop + cavHeight * 0.25, zFlyProbe - rBush)
-  const uSlotHeight = Math.max(1.2, zLidBot - zSlotBot)
+  const topProbeMargin = Math.max(
+    rBush + (isMmW ? cavHeight * 0.06 : 0.5),
+    isMmW ? cavHeight * 0.14 : 2.0,
+  )
+  const zProbeLo =
+    zFloorTop + Math.min(cavHeight * 0.55, Math.max(rBush + cavHeight * 0.08, cavHeight - topProbeMargin))
+  const zProbeHi = Math.max(zProbeLo, zLidBot - topProbeMargin)
+  const zFlyProbe = clamp(zFloorTop + rodLen * 0.88, zProbeLo, zProbeHi)
+  const zSlotBot = Math.max(zFloorTop + cavHeight * 0.22, zFlyProbe - rBush)
+  const uSlotHeight = Math.max(isMmW ? Math.min(1.2, cavHeight * 0.16) : 1.2, zLidBot - zSlotBot)
 
   const septumMat: AddCadPartOptions = {
     color: palette.housingColor,
@@ -762,19 +1126,24 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
     edgeColor: '#1e293b',
     edgeOpacity: 0.56,
   }
+  const effIrisHeight =
+    unit.iris_height_mm !== undefined && Number.isFinite(unit.iris_height_mm)
+      ? clamp(unit.iris_height_mm, Math.min(0.5, cavHeight * 0.2), cavHeight)
+      : cavHeight
+  const lintelH = Math.max(0, cavHeight - effIrisHeight)
 
   if (isOpenChannel) {
     // Wall-less open-channel interdigital: zero central septum wall!
   } else if (isCapCrossProbe) {
     // Solid lower septum below Top-Open U-Slot (zFloorTop .. zSlotBot)
-    const lowerH = Math.max(0.5, zSlotBot - zFloorTop)
+    const lowerH = Math.max(isMmW ? Math.min(0.5, cavHeight * 0.12) : 0.5, zSlotBot - zFloorTop)
     addCadPart(
       ctx,
       makeBoxZUp(tSeptum, cavW, lowerH, 0, 0, zFloorTop + 0.5 * lowerH),
       septumMat,
     )
     // Symmetric -Y and +Y septum cheeks flanking Top-Open U-Slot (zSlotBot .. zLidBot)
-    const cheekWidY = Math.max(0.35, 0.5 * cavW - rBush)
+    const cheekWidY = Math.max(isMmW ? Math.min(0.35, cavW * 0.06) : 0.35, 0.5 * cavW - rBush)
     for (const signY of [-1, 1] as const) {
       addCadPart(
         ctx,
@@ -792,7 +1161,7 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
   } else if (wIris <= 0.01) {
     if (hasCouplingScrew) {
       // Split around central M3 coupling screw bore so screw shaft remains cleanly visible
-      const sideSpanY = Math.max(0.25, 0.5 * cavW - rCScrewClear * 1.15)
+      const sideSpanY = Math.max(isMmW ? Math.min(0.25, cavW * 0.05) : 0.25, 0.5 * cavW - rCScrewClear * 1.15)
       for (const signY of [-1, 1] as const) {
         addCadPart(
           ctx,
@@ -815,8 +1184,8 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
       )
     }
   } else {
-    // Full-height (0 .. cav_h) symmetric -Y and +Y 3-axis CNC inductive iris septum vanes
-    const vaneWidY = Math.max(0.25, 0.5 * (cavW - wIris))
+    // Symmetric -Y and +Y 3-axis CNC inductive iris septum vanes + optional partial-height upper lintel
+    const vaneWidY = Math.max(isMmW ? Math.min(0.25, cavW * 0.03) : 0.25, 0.5 * (cavW - wIris))
     for (const signY of [-1, 1] as const) {
       const yVaneCenter = signY * (0.5 * wIris + 0.5 * vaneWidY)
       addCadPart(
@@ -824,6 +1193,33 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
         makeBoxZUp(tSeptum, vaneWidY, cavHeight, 0, yVaneCenter, zFloorTop + 0.5 * cavHeight),
         septumMat,
       )
+    }
+    if (lintelH > 0.02) {
+      const zLintelBot = zFloorTop + effIrisHeight
+      if (hasCouplingScrew && wIris > 2.2 * rCScrewClear + 0.2) {
+        addCadPart(
+          ctx,
+          buildPanelWithCircularHole({
+            axis: 'z',
+            xMin: -0.5 * tSeptum,
+            xMax: 0.5 * tSeptum,
+            yMin: -0.5 * wIris,
+            yMax: 0.5 * wIris,
+            zMin: zLintelBot,
+            zMax: zLidBot,
+            holeU: 0,
+            holeV: 0,
+            holeRadius: Math.min(rCScrewClear, 0.44 * Math.min(tSeptum, wIris)),
+          }),
+          septumMat,
+        )
+      } else {
+        addCadPart(
+          ctx,
+          makeBoxZUp(tSeptum, wIris, lintelH, 0, 0, zLintelBot + 0.5 * lintelH),
+          septumMat,
+        )
+      }
     }
   }
 
@@ -908,16 +1304,19 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
   // 4b) Brass M3 Iris Coupling Tuning Screw at (x = 0, y = 0) descending into septum iris window
   const zCScrewTip = zLidBot - effCouplingScrewDepth
   if (hasCouplingScrew) {
-    const cNutH = clamp(cBossHeight * 0.58, 1.0, 2.2)
-    const cExtAboveNut = clamp(cavHeight * 0.13, 2.0, 5.2)
+    const cNutH = clamp(cBossHeight * 0.58, isMmW ? Math.min(1.0, cBossHeight * 0.45) : 1.0, 2.2)
+    const cExtAboveNut = clamp(cavHeight * 0.13, isMmW ? Math.min(2.0, cavHeight * 0.13) : 2.0, 5.2)
     const zCHeadBot =
       zLidTop +
       cBossHeight +
       cNutH +
-      Math.max(0.5, cExtAboveNut - Math.min(effCouplingScrewDepth, cavHeight * 0.45) * 0.18)
+      Math.max(
+        isMmW ? Math.min(0.5, cavHeight * 0.06) : 0.5,
+        cExtAboveNut - Math.min(effCouplingScrewDepth, cavHeight * 0.45) * 0.18,
+      )
     const cTipChamfer = Math.min(0.45, effCouplingScrewDepth * 0.16, rCScrew * 0.35)
     const zShaftBot = zCScrewTip + cTipChamfer
-    const cShaftLen = Math.max(1.0, zCHeadBot - zShaftBot)
+    const cShaftLen = Math.max(isMmW ? Math.min(1.0, cavHeight * 0.18) : 1.0, zCHeadBot - zShaftBot)
 
     // Main M3 coupling screw shaft (material-matched, always visible in cutaway & closed modes)
     const cScrewPal = resolveScrewPalette(unit.screw_material)
@@ -967,7 +1366,7 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
             color: cScrewPal.nutColor,
             metalness: Math.max(0.8, cScrewPal.metalness - 0.02),
             roughness: Math.min(0.35, cScrewPal.roughness + 0.05),
-            edgeOpacity: 0.22,
+            edgeOpacity: 0,
             visibilityMode: 'always',
           },
         )
@@ -997,7 +1396,7 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
 
     // Slotted screw head protruding above hex locknut (base disk + split slotted crown halves)
     const cHeadR = rCScrew * 1.48
-    const cHeadH = clamp(lidThick * 0.68, 1.3, 2.6)
+    const cHeadH = clamp(lidThick * 0.68, isMmW ? Math.min(1.3, lidThick * 0.55) : 1.3, 2.6)
     const slotDepth = cHeadH * 0.46
     const baseHeadH = cHeadH - slotDepth
     addCadPart(
@@ -1010,7 +1409,7 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
         visibilityMode: 'always',
       },
     )
-    const halfSlotGap = Math.max(0.18, cHeadR * 0.16)
+    const halfSlotGap = Math.max(isMmW ? Math.min(0.18, cHeadR * 0.14) : 0.18, cHeadR * 0.16)
     const thetaSlot = Math.asin(clamp(halfSlotGap / cHeadR, 0.08, 0.42))
     for (const [a0, a1] of [
       [thetaSlot, Math.PI - thetaSlot],
@@ -1042,18 +1441,25 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
   }
 
   // Outer weak-coupling test SMA connectors on far -X and +X walls
-  const dualBeadOnly =
-    unit.feedthroughPreset === 'conn_185_ptfe_030' || unit.feedthroughPreset === 'bead_020_mmwave'
-  const smaFlangeHalf = clamp(cavW * 0.15, dualBeadOnly ? 0.5 : 1.9, 4.2)
-  const zTestOffset = Math.min(cavHeight * 0.42, rodLen * 0.48)
-  const barrelLen = dualBeadOnly ? 0 : clamp(wallThick * 1.25, 3.0, 5.8)
-  const flangeThick = dualBeadOnly ? 0 : clamp(wallThick * 0.4, 0.9, 1.8)
-  const rTeflon = dualBeadOnly
-    ? Math.max(0.25, 0.5 * (unit.feedthroughDielDiameterMm ?? 0.99))
-    : clamp(smaFlangeHalf * 0.42, 0.85, 1.9)
+  const barrelLen = dualBeadOnly
+    ? 0
+    : clamp(wallThick * 1.25, isMmW ? Math.min(3.0, cavW * 0.35) : 3.0, 5.8)
+  const flangeThick = dualBeadOnly
+    ? 0
+    : clamp(wallThick * 0.4, isMmW ? Math.min(0.9, wallThick * 0.35) : 0.9, 1.8)
   const rPin = dualBeadOnly
-    ? Math.max(0.08, 0.5 * (unit.feedthroughPinDiameterMm ?? 0.3))
-    : clamp(rTeflon * 0.32, 0.28, 0.65)
+    ? Math.min(
+        rTeflon * 0.65,
+        Math.max(
+          isMmW ? 0.02 : 0.08,
+          0.5 * (unit.feedthroughPinDiameterMm ?? (isMmW ? rTeflon * 0.6 : 0.3)),
+        ),
+      )
+    : clamp(
+        rTeflon * 0.32,
+        isMmW ? Math.min(0.28, rTeflon * 0.28) : 0.28,
+        Math.max(0.03, Math.min(0.65, rTeflon * 0.65)),
+      )
   for (const dir of [-1, 1] as const) {
     const zTestPort =
       dir === 1 && isReversedPost ? zLidBot - zTestOffset : zFloorTop + zTestOffset
@@ -1102,7 +1508,12 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
         roughness: 0.45,
       },
     )
-    const intrusion = clamp((rBore - leftPost.rPostBase) * 0.26, dualBeadOnly ? 0.15 : 0.5, 2.8)
+    const radialCorridor = Math.max(0.05, rBore - leftPost.rPostBase)
+    const intrusion = clamp(
+      radialCorridor * 0.26,
+      isMmW ? Math.min(0.15, radialCorridor * 0.18) : dualBeadOnly ? 0.15 : 0.5,
+      Math.max(0.04, Math.min(2.8, radialCorridor * 0.72)),
+    )
     const pinLen = intrusion + tefLen + barrelLen * 0.35
     addCadPart(
       ctx,
@@ -1127,21 +1538,79 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
     // Wall-less open-channel interdigital: zero central septum wall!
   } else if (isCapCrossProbe) {
     const rCapCrown = leftPost.radiusAtZ(Math.min(zFlyProbe, leftPost.zPostTop))
-    const innerClear = Math.max(1.2, rBore - rCapCrown)
-    const flyGap = clamp(unit.probe_gap_mm ?? innerClear * 0.26, 0.35, innerClear * 0.68)
-    const tFlyDisk = clamp(innerClear * 0.1, 0.45, 1.15)
-    const rFlyDisk = clamp(Math.min(rCapCrown * 0.82, cavHeight * 0.1), 1.0, 4.8)
-    const rFlyRod = clamp(rFlyDisk * 0.28, 0.45, 0.98)
+    const rawClear = Math.max(0.04, rBore - rCapCrown)
+    const innerClear = Math.max(isMmW ? Math.min(1.2, rawClear * 0.85) : 1.2, rawClear)
+    const flyGapFloor = isMmW ? Math.min(0.35, innerClear * 0.18) : 0.35
+    const flyGap = clamp(
+      unit.probe_gap_mm ?? innerClear * 0.26,
+      flyGapFloor,
+      Math.max(flyGapFloor, innerClear * 0.68),
+    )
+    const rawFlyDiskT = clamp(
+      innerClear * 0.1,
+      isMmW ? Math.min(0.45, innerClear * 0.08) : 0.45,
+      1.15,
+    )
+    const rFlyDiskFloor = isMmW
+      ? Math.min(1.0, Math.max(0.025, Math.min(rCapCrown * 0.55, rBush * 0.75)))
+      : 1.0
+    const rFlyDisk = clamp(
+      Math.min(rCapCrown * 0.82, cavHeight * 0.1),
+      rFlyDiskFloor,
+      Math.max(rFlyDiskFloor, 4.8),
+    )
+    const rFlyRodFloor = isMmW
+      ? Math.min(0.45, Math.max(0.012, Math.min(rFlyDisk * 0.28, rBush * 0.38)))
+      : 0.45
+    const rFlyRod = clamp(rFlyDisk * 0.28, rFlyRodFloor, Math.max(rFlyRodFloor, 0.98))
 
     const xLeftCrownEdge = xLeft + rCapCrown
     const xRightCrownEdge = xRight - rCapCrown
-    const xDiskLeft = xLeftCrownEdge + flyGap + tFlyDisk * 0.5
-    const xDiskRight = xRightCrownEdge - flyGap - tFlyDisk * 0.5
+    const minPostClr = isMmW ? Math.min(0.12, innerClear * 0.15) : 0.3
+    const maxSafeCrossPen = Math.max(
+      isMmW ? Math.min(0.18, innerClear * 0.22) : 0.18,
+      Math.min(
+        -0.5 * tSeptum - xLeftCrownEdge - minPostClr,
+        xRightCrownEdge - 0.5 * tSeptum - minPostClr,
+      ),
+    )
+    const hasExplicitCrossPen =
+      unit.cross_pen_mm !== undefined && Number.isFinite(unit.cross_pen_mm)
+    const crossPenFloor = isMmW ? Math.min(0.15, maxSafeCrossPen * 0.5) : 0.15
+    const effCrossPen = hasExplicitCrossPen
+      ? clamp(unit.cross_pen_mm!, crossPenFloor, Math.max(crossPenFloor, maxSafeCrossPen))
+      : null
+    const tFlyDisk =
+      effCrossPen !== null
+        ? Math.min(
+            rawFlyDiskT,
+            Math.max(isMmW ? Math.min(0.16, effCrossPen * 0.4) : 0.16, effCrossPen * 0.65),
+          )
+        : rawFlyDiskT
+    let xDiskLeft =
+      effCrossPen !== null
+        ? -0.5 * tSeptum - effCrossPen + tFlyDisk * 0.5
+        : xLeftCrownEdge + flyGap + tFlyDisk * 0.5
+    let xDiskRight =
+      effCrossPen !== null
+        ? 0.5 * tSeptum + effCrossPen - tFlyDisk * 0.5
+        : xRightCrownEdge - flyGap - tFlyDisk * 0.5
+    if (xDiskRight <= xDiskLeft + tFlyDisk) {
+      const safePen = Math.max(tFlyDisk * 0.75, maxSafeCrossPen * 0.6)
+      xDiskLeft = -0.5 * tSeptum - safePen + tFlyDisk * 0.5
+      xDiskRight = 0.5 * tSeptum + safePen - tFlyDisk * 0.5
+    }
 
     // Square/rectangular drop-in PTFE insulator block seated in Top-Open U-Slot (z_probe - r_bush .. cav_h)
-    const ptfeLenX = tSeptum + 1.3
-    const ptfeWidY = Math.max(1.0, 2.0 * rBush - 0.04)
-    const ptfeHeightZ = Math.max(1.0, uSlotHeight - 0.02)
+    const ptfeLenX = tSeptum + (isMmW ? Math.min(1.3, cavW * 0.16) : 1.3)
+    const ptfeWidY = Math.max(
+      isMmW ? Math.min(1.0, 2.0 * rBush * 0.9) : 1.0,
+      2.0 * rBush - (isMmW ? Math.min(0.04, rBush * 0.1) : 0.04),
+    )
+    const ptfeHeightZ = Math.max(
+      isMmW ? Math.min(1.0, uSlotHeight * 0.9) : 1.0,
+      uSlotHeight - (isMmW ? Math.min(0.02, uSlotHeight * 0.05) : 0.02),
+    )
     addCadPart(
       ctx,
       makeBoxZUp(ptfeLenX, ptfeWidY, ptfeHeightZ, 0, 0, zSlotBot + 0.5 * ptfeHeightZ),
@@ -1156,7 +1625,10 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
     )
 
     // Copper cross-coupling flying probe rod spanning between both cavities through the PTFE block
-    const flyRodLen = Math.max(1.0, xDiskRight - xDiskLeft)
+    const flyRodLen = Math.max(
+      isMmW ? Math.min(1.0, tSeptum * 1.05) : 1.0,
+      xDiskRight - xDiskLeft,
+    )
     addCadPart(
       ctx,
       makeHorizontalXCylinder(rFlyRod, flyRodLen, 0, 0, zFlyProbe, 28),
@@ -1187,7 +1659,10 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
       [xLeftCrownEdge, xDiskLeft - tFlyDisk * 0.5],
       [xDiskRight + tFlyDisk * 0.5, xRightCrownEdge],
     ] as const) {
-      const span = Math.max(0.2, Math.abs(xDiskFace - xEdge))
+      const span = Math.max(
+        isMmW ? Math.min(0.2, innerClear * 0.12) : 0.2,
+        Math.abs(xDiskFace - xEdge),
+      )
       const xMid = 0.5 * (xEdge + xDiskFace)
       addFieldPart(ctx, makeHorizontalXCylinder(rFlyDisk * 1.08, span, 0, 0, 0, 32), {
         color: '#fb7185',
@@ -1216,19 +1691,29 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
   }
 
   // 6) Coupled Magnetic H-Field Figure-8 Flux Loops Threading Through the Full-Height Inductive Iris Window
-  if (!isCapCrossProbe && wIris > 0.15) {
+  if (!isCapCrossProbe && wIris > irisZeroThresh) {
     const xc = Math.abs(xRight)
     const rPost = leftPost.rPostBase
     const ry = clamp(rPost + 0.48 * (rBore - rPost), rPost * 1.32, rBore * 0.86)
-    const xFar = Math.min(xc + ry, halfOuterX - wallThick - 0.6)
+    const xFar = Math.max(
+      0.5 * tSeptum + cavW * 0.15,
+      Math.min(xc + ry, halfOuterX - wallThick - (isMmW ? cavW * 0.05 : 0.6)),
+    )
     const xShoulder = 0.5 * tSeptum + 0.24 * cavW
     const yPinch = Math.min(0.28 * wIris, ry * 0.46)
     const irisStrength = clamp(wIris / (cavW * 0.52), 0.55, 1.25)
-    const rFluxTube = clamp(cavW * 0.022, 0.22, 0.72)
+    const rFluxTube = clamp(cavW * 0.022, isMmW ? Math.min(0.22, cavW * 0.02) : 0.22, 0.72)
+    const irisWindowCeiling = zFloorTop + effIrisHeight * 0.88
     const effFluxCeiling = hasCouplingScrew
-      ? Math.max(zFloorTop + cavHeight * 0.35, zCScrewTip - rFluxTube * 1.8)
-      : zFloorTop + cavHeight * 0.88
-    const effFluxSpan = Math.max(1.5, effFluxCeiling - zFloorTop)
+      ? Math.min(
+          irisWindowCeiling,
+          Math.max(zFloorTop + effIrisHeight * 0.35, zCScrewTip - rFluxTube * 1.8),
+        )
+      : irisWindowCeiling
+    const effFluxSpan = Math.max(
+      isMmW ? Math.min(1.5, cavHeight * 0.22) : 1.5,
+      effFluxCeiling - zFloorTop,
+    )
 
     const fig8Levels = isReversedPost
       ? [
@@ -1272,7 +1757,7 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
 
     // Glowing magnetic aperture lens right inside the inductive iris window
     const irisLens = makeBoxZUp(
-      Math.max(0.4, tSeptum * 0.88),
+      Math.max(isMmW ? Math.min(0.4, tSeptum * 0.8) : 0.4, tSeptum * 0.88),
       wIris * 0.88,
       effFluxSpan * 0.74,
       0,

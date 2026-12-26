@@ -81,6 +81,10 @@ def _extract_planar_spec(
     vias: list[dict[str, float]] = []
 
     for part in model.parts:
+        # Exclude 3D/Gerber CPWG connector-launch pads & stitching vias from the uniform
+        # microstrip WavePort HFSS template (preserves clean single quasi-TEM microstrip port mode)
+        if str(part.id).startswith("cpwg_"):
+            continue
         if part.category in ("copper_trace", "port"):
             for prim in part.primitives:
                 if isinstance(prim, PolygonPrismPrimitive3D):
@@ -917,10 +921,10 @@ def build_native_planar_siw(oDesktop, oProject):
             _create_cyl(oEditor, pin_n, "%.5fmm" % cx_p, "%.5fmm" % cy_p, "%.5fmm" % (-stub_len), "%.5fmm" % rp, "%.5fmm" % (stub_len + sub_h), "copper", "(245 158 11)", num_sides=16, solve_inside=False)
             _create_cyl(oEditor, diel_n, "%.5fmm" % cx_p, "%.5fmm" % cy_p, "%.5fmm" % (-stub_len), "%.5fmm" % ra, "%.5fmm" % stub_len, coax_diel_mat, "(226 232 240)", num_sides=24, solve_inside=True)
             _create_cyl(oEditor, outer_n, "%.5fmm" % cx_p, "%.5fmm" % cy_p, "%.5fmm" % (-stub_len), "%.5fmm" % (ra + 0.30), "%.5fmm" % stub_len, "copper", "(180 180 195)", num_sides=24, solve_inside=False)
-            # Cleanly void coax pin from Substrate & CoaxDiel, and CoaxDiel from CoaxOuter
+            # Cleanly void coax pin from Substrate, full CoaxDiel from CoaxOuter BEFORE voiding pin from CoaxDiel
             oEditor.Subtract(["NAME:Selections", "Blank Parts:=", "Substrate", "Tool Parts:=", pin_n], ["NAME:SubtractParameters", "KeepOriginals:=", True])
-            oEditor.Subtract(["NAME:Selections", "Blank Parts:=", diel_n, "Tool Parts:=", pin_n], ["NAME:SubtractParameters", "KeepOriginals:=", True])
             oEditor.Subtract(["NAME:Selections", "Blank Parts:=", outer_n, "Tool Parts:=", diel_n], ["NAME:SubtractParameters", "KeepOriginals:=", True])
+            oEditor.Subtract(["NAME:Selections", "Blank Parts:=", diel_n, "Tool Parts:=", pin_n], ["NAME:SubtractParameters", "KeepOriginals:=", True])
 
             pname = "Port%d" % idx_p
             pface = "PortFace_%d" % idx_p

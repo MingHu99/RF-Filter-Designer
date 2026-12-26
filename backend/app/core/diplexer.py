@@ -359,17 +359,19 @@ def synthesize_diplexer(
 
         def _cost_vec(x: np.ndarray) -> np.ndarray:
             c1, c2, bj = _apply_vars(x)
-            sim = simulate_diplexer(
+            s3 = _simulate_diplexer_nodal_s3(
                 c1,
                 ch1.center_freq_mhz,
                 ch1.bandwidth_mhz,
                 c2,
                 ch2.center_freq_mhz,
                 ch2.bandwidth_mhz,
+                f_opt,
                 junction_susceptance=bj,
-                freq_mhz=f_opt,
+                ch1_unloaded_q=ch1.unloaded_q,
+                ch2_unloaded_q=ch2.unloaded_q,
             )
-            mag_s11 = np.abs(sim.s11)
+            mag_s11 = np.abs(s3[:, 0, 0])
             # Penalize excess reflection above target RL + mild penalty for deep ripple
             n_half = len(f_pb1)
             exc1 = np.maximum(0.0, mag_s11[:n_half] - 0.85 * target_s11_1) * 10.0

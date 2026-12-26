@@ -46,6 +46,8 @@ def build_universal_aedt_script(
     ceramic_tan_d: float | None = None,
     top_diel_er: float | None = None,
     top_diel_tan_d: float | None = None,
+    substrate_er: float | None = None,
+    substrate_tan_d: float | None = None,
 ) -> str:
     """Build a version-independent native AEDT Python script (Python 2.7 IronPython & Python 3.x safe).
 
@@ -54,9 +56,9 @@ def build_universal_aedt_script(
     """
     f0_ghz = center_freq_mhz / 1000.0
     bw_ghz = bandwidth_mhz / 1000.0
-    f_start_ghz = max(0.05, f0_ghz - 2.0 * bw_ghz)
-    f_stop_ghz = f0_ghz + 2.0 * bw_ghz
-    step_ghz = max(0.002, bw_ghz / 40.0)
+    f_start_ghz = max(min(0.05, 0.5 * f0_ghz), f0_ghz - 2.0 * bw_ghz)
+    f_stop_ghz = max(f_start_ghz + max(0.001, 0.05 * bw_ghz), f0_ghz + 2.0 * bw_ghz)
+    step_ghz = max(0.0005, bw_ghz / 40.0)
     solution = "Eigenmode" if study_type == "eigenmode" else "DrivenModal"
     _aedt_map = {
         "silver": "silver",
@@ -147,6 +149,8 @@ def build_universal_aedt_script(
                 else 0.0002
             )
         ),
+        "substrate_er": float(substrate_er) if substrate_er is not None else 3.66,
+        "substrate_tan_d": float(substrate_tan_d) if substrate_tan_d is not None else 0.0037,
         "waveport_deembed": eff_deembed,
         "f0_ghz": round(f0_ghz, 5),
         "f_start_ghz": round(f_start_ghz, 5),
@@ -1520,11 +1524,31 @@ def build_universal_aedt_script(
         "                        'permeability:=', '1',\n"
         "                        'dielectric_loss_tangent:=', '0.0004',\n"
         "                    ])\n"
+        "    sub_er = float(CFG.get('substrate_er', 3.66))\n"
+        "    sub_td = float(CFG.get('substrate_tan_d', 0.0037))\n"
+        "    sub_diel_mat = ('RF_Substrate_er%.2f_td%.6f' % (sub_er, sub_td)).replace('.', 'p')\n"
+        "    if any('substrate' in str(n).lower() for n in solids):\n"
+        "        try:\n"
+        "            oDefMgr = oProject.GetDefinitionManager()\n"
+        "            if not oDefMgr.DoesMaterialExist(sub_diel_mat):\n"
+        "                oDefMgr.AddMaterial([\n"
+        "                    'NAME:' + sub_diel_mat,\n"
+        "                    'CoordinateSystemType:=', 'Cartesian',\n"
+        "                    'BulkOrSurfaceType:=', 1,\n"
+        "                    'permittivity:=', str(sub_er),\n"
+        "                    'permeability:=', '1',\n"
+        "                    'dielectric_loss_tangent:=', str(sub_td),\n"
+        "                ])\n"
+        "        except Exception:\n"
+        "            pass\n"
         "    housing_kw = ('wall', 'floor', 'lid', 'cover', 'iris', 'housing', 'loop_bracket')\n"
         "    for name in solids:\n"
         "        low = str(name).lower()\n"
         "        if 'siw_cross_slot' in low or 'air_slot' in low or low == 'air' or low.endswith('_air'):\n"
         "            mat = 'vacuum'\n"
+        "            solve_inside = True\n"
+        "        elif 'substrate' in low:\n"
+        "            mat = sub_diel_mat\n"
         "            solve_inside = True\n"
         "        elif 'top_load_ceramic' in low or 'topload_ceramic' in low or 'topload_diel' in low:\n"
         "            mat = top_diel_mat\n"
@@ -1613,13 +1637,13 @@ def build_universal_aedt_script(
         "        if n not in resonator_solids\n"
         "        and 'sleeve' not in str(n).lower()\n"
         "        and 'pin' not in str(n).lower()\n"
-        "        and any(k in str(n).lower() for k in ('teflon', 'ptfe', 'insulator', 'bushing', 'glass', 'bead', 'dr_puck', 'ceramic', 'dr_support', 'quartz', 'pedestal'))\n"
+        "        and any(k in str(n).lower() for k in ('substrate', 'teflon', 'ptfe', 'insulator', 'bushing', 'glass', 'bead', 'dr_puck', 'ceramic', 'dr_support', 'quartz', 'pedestal'))\n"
         "    ]\n"
         "    sleeve_solids = [\n"
         "        n for n in solids\n"
         "        if n not in resonator_solids and n not in ptfe_solids and 'sleeve' in str(n).lower()\n"
         "    ]\n"
-        "    screw_solids = [n for n in solids if n not in resonator_solids and n not in ptfe_solids and n not in sleeve_solids and 'screw' in str(n).lower()]\n"
+        "    screw_solids = [n for n in solids if n not in resonator_solids and n not in ptfe_solids and n not in sleeve_solids and ('screw' in str(n).lower() or 'tuner_' in str(n).lower())]\n"
         "    feed_solids = [\n"
         "        n for n in solids\n"
         "        if n not in resonator_solids\n"
@@ -1735,22 +1759,44 @@ def build_universal_aedt_script(
         "            )\n"
         "            pec_caps.append(cap_name)\n"
         "            step_deembed = bool(CFG.get('waveport_deembed', True)) and float(pinfo.get('deembed_mm', 0.0)) > 0.01\n"
+        "            is_circ_wg_port = str(pinfo.get('port_kind', '')) == 'waveguide_circular'\n"
+        "            n_modes_step = int(pinfo.get('num_modes', 1)) if is_circ_wg_port else 1\n"
         "            wp_step_args = [\n"
         "                'NAME:' + pname,\n"
         "                'Objects:=', [sheet_name],\n"
-        "                'NumModes:=', 1,\n"
-        "                'RenormalizeAllTerminals:=', True,\n"
+        "                'NumModes:=', n_modes_step,\n"
+        "                'RenormalizeAllTerminals:=', (not is_circ_wg_port),\n"
         "                'UseLineModeAlignment:=', False,\n"
         "                'DoDeembed:=', step_deembed,\n"
         "            ]\n"
         "            if step_deembed:\n"
         "                wp_step_args.extend(['DeembedDist:=', mm(float(pinfo['deembed_mm']))])\n"
-        "            wp_step_args.extend([\n"
-        "                ['NAME:Modes', ['NAME:Mode1', 'ModeNum:=', 1, 'UseIntLine:=', False, 'CharImp:=', 'Zpi']],\n"
-        "                'ShowReporterFilter:=', False,\n"
-        "                'ReporterFilter:=', [True],\n"
-        "                'UseAnalyticAlignment:=', False,\n"
-        "            ])\n"
+        "            if is_circ_wg_port:\n"
+        "                modes_step = ['NAME:Modes']\n"
+        "                modes_step.append([\n"
+        "                    'NAME:Mode1', 'ModeNum:=', 1, 'UseIntLine:=', True,\n"
+        "                    ['NAME:IntLine', 'Start:=', [mm(cx), mm(cy), mm(cz - rad)], 'End:=', [mm(cx), mm(cy), mm(cz + rad)]],\n"
+        "                    'AlignmentGroup:=', 0, 'CharImp:=', 'Zpi',\n"
+        "                ])\n"
+        "                if n_modes_step >= 2:\n"
+        "                    modes_step.append([\n"
+        "                        'NAME:Mode2', 'ModeNum:=', 2, 'UseIntLine:=', True,\n"
+        "                        ['NAME:IntLine', 'Start:=', [mm(cx), mm(cy - rad), mm(cz)], 'End:=', [mm(cx), mm(cy + rad), mm(cz)]],\n"
+        "                        'AlignmentGroup:=', 0, 'CharImp:=', 'Zpi',\n"
+        "                    ])\n"
+        "                wp_step_args.extend([\n"
+        "                    modes_step,\n"
+        "                    'ShowReporterFilter:=', False,\n"
+        "                    'ReporterFilter:=', [True] * n_modes_step,\n"
+        "                    'UseAnalyticAlignment:=', False,\n"
+        "                ])\n"
+        "            else:\n"
+        "                wp_step_args.extend([\n"
+        "                    ['NAME:Modes', ['NAME:Mode1', 'ModeNum:=', 1, 'UseIntLine:=', False, 'CharImp:=', 'Zpi']],\n"
+        "                    'ShowReporterFilter:=', False,\n"
+        "                    'ReporterFilter:=', [True],\n"
+        "                    'UseAnalyticAlignment:=', False,\n"
+        "                ])\n"
         "            oBoundary.AssignWavePort(wp_step_args)\n"
         "            created_ports.append(pname)\n"
         "\n"

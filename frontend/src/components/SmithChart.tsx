@@ -22,10 +22,12 @@ export function SmithChart({ response }: SmithChartProps) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
   const [lockedIdx, setLockedIdx] = useState<number | null>(null)
 
+  const freqGridSig = `${response.freq_mhz.length}:${response.freq_mhz[0] ?? ''}:${response.freq_mhz[response.freq_mhz.length - 1] ?? ''}`
+
   useEffect(() => {
     setLockedIdx(null)
     setHoverIdx(null)
-  }, [response])
+  }, [freqGridSig])
 
   const points = useMemo(() => {
     const n = Math.min(response.s11_re.length, response.s11_im.length, response.freq_mhz.length)

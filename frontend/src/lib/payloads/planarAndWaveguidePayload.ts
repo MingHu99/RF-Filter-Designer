@@ -23,6 +23,10 @@ export interface PlanarSpecInput {
   topology?: string
 }
 
+export function isPcbOrSiwFilterKind(filterKind: string): boolean {
+  return filterKind === 'siw_cavity' || filterKind.startsWith('microstrip_')
+}
+
 export function buildCircularWaveguidePayload(
   spec: PlanarSpecInput,
   matrix: number[][] | null,

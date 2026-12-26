@@ -335,20 +335,32 @@ def build_model_from_payload(payload: dict[str, Any]) -> Filter3DModel:
         raise ValueError(f"Unsupported filter_kind: {kind!r}")
 
     feed_w = float(payload.get("feed_width_mm", 1.08))
-    widths = tuple(float(v) for v in (payload.get("strip_widths_mm") or [feed_w] * n))
-    lengths = tuple(float(v) for v in (payload.get("strip_lengths_mm") or [12.0] * n))
-    gaps = (
-        tuple(float(v) for v in (payload.get("gaps_mm") or ()))
-        if style in ("stepped_lpf", "radial_stub", "spiral_lc")
-        else tuple(float(v) for v in (payload.get("gaps_mm") or [0.45] * max(1, n - 1)))
-    )
+    raw_widths = payload.get("strip_widths_mm")
     raw_feed_mode = str(payload.get("feed_mode") or "").lower()
     if raw_feed_mode in ("tapped", "coupled"):
         eff_feed_mode = raw_feed_mode
     elif style == "coupled_line":
-        eff_feed_mode = "tapped" if (len(widths) == n - 1 and n >= 2) else "coupled"
+        eff_feed_mode = "tapped" if (raw_widths is not None and len(raw_widths) == n - 1 and n >= 2) else "coupled"
     else:
         eff_feed_mode = "tapped"
+
+    if style == "coupled_line" and eff_feed_mode == "coupled":
+        n_sec_default = n + 1
+        n_gap_default = n + 1
+    elif style == "coupled_line" and eff_feed_mode == "tapped":
+        n_sec_default = max(1, n - 1)
+        n_gap_default = max(1, n - 1)
+    else:
+        n_sec_default = n
+        n_gap_default = max(1, n - 1)
+
+    widths = tuple(float(v) for v in (raw_widths or [feed_w] * n_sec_default))
+    lengths = tuple(float(v) for v in (payload.get("strip_lengths_mm") or [12.0] * n_sec_default))
+    gaps = (
+        tuple(float(v) for v in (payload.get("gaps_mm") or ()))
+        if style in ("stepped_lpf", "radial_stub", "spiral_lc")
+        else tuple(float(v) for v in (payload.get("gaps_mm") or [0.45] * n_gap_default))
+    )
     ms_params = Microstrip3DParams(
         order=n,
         style=style,  # type: ignore[arg-type]
@@ -372,6 +384,11 @@ def build_model_from_payload(payload: dict[str, Any]) -> Filter3DModel:
         io_coupled_gap_mm=(
             float(payload["io_coupled_gap_mm"])
             if eff_feed_mode == "coupled" and payload.get("io_coupled_gap_mm") is not None
+            else None
+        ),
+        io_coupled_gap_out_mm=(
+            float(payload["io_coupled_gap_out_mm"])
+            if eff_feed_mode == "coupled" and payload.get("io_coupled_gap_out_mm") is not None
             else None
         ),
         ground_via_diameter_mm=float(payload.get("ground_via_diameter_mm", 0.30)),

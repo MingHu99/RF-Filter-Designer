@@ -21,11 +21,13 @@ from typing import Any
 
 import numpy as np
 
+from app.core.asm_math import solve_trust_region_lm_step
 from app.core.matrix import CouplingMatrix
 from app.core.planar_synth import synthesize_microstrip_filter
 from app.core.response import bandpass_to_lowpass_omega
 from app.core.siw_synth import synthesize_siw_filter
 from app.core.substrate_catalog import resolve_substrate
+from app.core.waveguide_synth import synthesize_waveguide_iris_filter
 from app.services.planar_asm import (
     PLANAR_SIW_KINDS,
     apply_planar_asm_vector,
@@ -44,6 +46,38 @@ def _synthesize_canonical_planar_payload(
     bandwidth_mhz: float,
 ) -> dict[str, Any]:
     """Build a 100% lossless canonical planar/SIW geometry payload directly from synthesis config."""
+    if kind == "waveguide_iris":
+        wg_res = synthesize_waveguide_iris_filter(
+            cm_tgt,
+            center_freq_mhz=center_freq_mhz,
+            bandwidth_mhz=bandwidth_mhz,
+            band_name=cfg_payload.get("band_name"),
+            iris_thickness_mm=cfg_payload.get("iris_thickness_mm"),
+            material=str(cfg_payload.get("housing_material") or cfg_payload.get("material") or "silver"),
+        )
+        wg_payload: dict[str, Any] = {
+            "filter_kind": "waveguide_iris",
+            "order": cm_tgt.order,
+            "band_name": str(wg_res["band"]),
+            "a_mm": float(wg_res["a_mm"]),
+            "b_mm": float(wg_res["b_mm"]),
+            "cavity_lengths_mm": [float(v) for v in wg_res["cavity_lengths_mm"]],
+            "iris_widths_mm": [float(v) for v in wg_res["iris_widths_mm"]],
+            "iris_thickness_mm": float(wg_res["iris_thickness_mm"]),
+            "wall_thickness_mm": float(cfg_payload.get("wall_thickness_mm") or wg_res["wall_thickness_mm"]),
+            "port_stub_length_mm": float(cfg_payload.get("port_stub_length_mm") or wg_res["port_stub_length_mm"]),
+            "housing_material": str(cfg_payload.get("housing_material") or cfg_payload.get("material") or "silver"),
+        }
+        if wg_res.get("cross_iris"):
+            wg_payload["cross_iris"] = [
+                [int(ci), int(cj), float(cw)] for ci, cj, cw in wg_res["cross_iris"]
+            ]
+        if wg_res.get("negative_cross_pairs"):
+            wg_payload["negative_cross_pairs"] = [
+                [int(ci), int(cj)] for ci, cj in wg_res["negative_cross_pairs"]
+            ]
+        return wg_payload
+
     sub = resolve_substrate(
         str(cfg_payload.get("substrate_preset") or "rogers_5880"),
         er=cfg_payload.get("substrate_er"),
@@ -199,6 +233,14 @@ def _validate_base_payload(kind: str, order: int, base_payload: dict[str, Any]) 
         raise ValueError(
             f"微带低通拓扑 ({kind}) 属于非谐振低通结构，不适用带通耦合矩阵 CME 改版修寸；请使用 Stage ③ 宽带 ASM 自动优化。"
         )
+    if kind == "waveguide_iris":
+        cavs_wg = base_payload.get("cavity_lengths_mm")
+        irises_wg = base_payload.get("iris_widths_mm")
+        if not isinstance(cavs_wg, list) or len(cavs_wg) < order:
+            raise ValueError(f"cavity_lengths_mm must contain at least {order} numeric cavity lengths.")
+        if not isinstance(irises_wg, list) or len(irises_wg) < order + 1:
+            raise ValueError(f"iris_widths_mm must contain at least {order + 1} numeric iris widths.")
+        return
     if kind == "siw_cavity":
         cavs = base_payload.get("siw_cavities")
         if not isinstance(cavs, list) or len(cavs) < order:
@@ -248,7 +290,11 @@ def generate_planar_revision_guidance(
     # If caller supplies high-level config without explicit geometry arrays, synthesize canonical lossless payload
     needs_auto = (
         (kind == "siw_cavity" and "siw_cavities" not in base_payload)
-        or (kind != "siw_cavity" and "strip_lengths_mm" not in base_payload)
+        or (
+            kind == "waveguide_iris"
+            and ("cavity_lengths_mm" not in base_payload or "iris_widths_mm" not in base_payload)
+        )
+        or (kind not in ("siw_cavity", "waveguide_iris") and "strip_lengths_mm" not in base_payload)
     )
     resolved_payload = (
         _synthesize_canonical_planar_payload(kind, cm_tgt, base_payload, center_freq_mhz, bandwidth_mhz)
@@ -259,33 +305,43 @@ def generate_planar_revision_guidance(
 
     var_specs = build_planar_asm_var_plan(resolved_payload, cm_tgt.matrix, symmetric=False)
     if not var_specs:
-        raise ValueError("No tunable planar/SIW geometric variables found in base_payload.")
+        raise ValueError("No tunable planar/SIW/waveguide geometric variables found in base_payload.")
 
-    t_tgt = extract_coarse_target_vector(cm_tgt.matrix, var_specs)
-    t_ext = extract_coarse_target_vector(cm_ext.matrix, var_specs)
+    t_tgt = extract_coarse_target_vector(cm_tgt.matrix, var_specs, ref_mat=cm_tgt.matrix)
+    t_ext = extract_coarse_target_vector(cm_ext.matrix, var_specs, ref_mat=cm_tgt.matrix)
     delta_t = t_ext - t_tgt  # Measured error = extracted - target; correction solves J * dx = -delta_t
 
     fbw = max(0.005, float(bandwidth_mhz) / max(1.0, float(center_freq_mhz)))
-    jac = build_initial_jacobian(var_specs, t_tgt, fbw=fbw)
-    diag_j = np.diag(jac)
+    jac = build_initial_jacobian(var_specs, t_tgt, fbw=fbw, filter_kind=kind)
     damp = max(0.1, min(1.2, float(damping_factor)))
 
     x0 = np.array([v.init_val for v in var_specs], dtype=np.float64)
+    lo_arr = np.array([v.lo for v in var_specs], dtype=np.float64)
+    hi_arr = np.array([v.hi for v in var_specs], dtype=np.float64)
+    max_step_arr = np.array(
+        [max(0.02, 0.25 * max(abs(v.init_val), 0.5)) for v in var_specs],
+        dtype=np.float64,
+    )
+    # Full coupled Tikhonov-damped linear solve pre-compensates iris/gap frequency loading!
+    dx_coupled = damp * solve_trust_region_lm_step(
+        jac,
+        delta_t,
+        max_step_arr,
+        lam=0.06,
+        trust_radius=1.0,
+    )
     dx_raw = np.zeros_like(x0)
     for k, spec in enumerate(var_specs):
-        slope = float(diag_j[k])
-        if abs(slope) < 1e-8 or not spec.cm_pairs:
+        if not spec.cm_pairs:
             continue
-        raw_step = -damp * float(delta_t[k]) / slope
-        # Clamp single-revision trim conservatively to physical bounds
-        lo_step = max(-0.25 * max(abs(spec.init_val), 0.5), spec.lo - spec.init_val)
-        hi_step = min(+0.25 * max(abs(spec.init_val), 0.5), spec.hi - spec.init_val)
-        step = max(lo_step, min(hi_step, raw_step))
+        lo_step = max(-float(max_step_arr[k]), spec.lo - spec.init_val)
+        hi_step = min(+float(max_step_arr[k]), spec.hi - spec.init_val)
+        step = max(lo_step, min(hi_step, float(dx_coupled[k])))
         if snap_grid_mm > 0.0:
             step = round(step / float(snap_grid_mm)) * float(snap_grid_mm)
         dx_raw[k] = step
 
-    x_rev2 = np.clip(x0 + dx_raw, [v.lo for v in var_specs], [v.hi for v in var_specs])
+    x_rev2 = np.clip(x0 + dx_raw, lo_arr, hi_arr)
     rev2_payload, _ = apply_planar_asm_vector(resolved_payload, var_specs, x_rev2)
 
     actions: list[dict[str, Any]] = []
@@ -294,7 +350,11 @@ def generate_planar_revision_guidance(
         dv = float(x_rev2[k] - x0[k])
         rev2_vars[spec.name] = round(float(x_rev2[k]), 4)
         direction = "增大/加长" if dv > 1e-4 else ("减小/缩短" if dv < -1e-4 else "保持不变")
-        if spec.kind == "cav_dim":
+        if kind == "waveguide_iris" and spec.kind == "cav_dim":
+            zh_desc = f"波导腔长 {spec.name} {'加长(降频)' if dv > 0 else '缩短(升频)'} {abs(dv)*1000:.0f} µm"
+        elif kind == "waveguide_iris" and spec.kind in ("iris_w", "io_iris_w", "cross_iris_w"):
+            zh_desc = f"波导膜片窗口 {spec.name} {'加宽(增耦)' if dv > 0 else '收窄(减耦)'} {abs(dv)*1000:.0f} µm"
+        elif spec.kind == "cav_dim":
             zh_desc = f"SIW 腔体 {spec.name} 尺寸{'加大' if dv > 0 else '缩小'} {abs(dv)*1000:.0f} µm (调谐 f0)"
         elif spec.kind == "iris_w":
             zh_desc = f"SIW 耦合窗 {spec.name} 窗口{'加宽' if dv > 0 else '收窄'} {abs(dv)*1000:.0f} µm (调耦合)"

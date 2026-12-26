@@ -33,12 +33,52 @@ from bridge_em.coax_subassemblies_3d import (
     _append_circular_cavity_corner_wedges,
     _append_square_cavity_corner_fillets,
     _resolve_cross_coupling_screw_depth,
+    _resolve_mmwave_cross_probe_dims,
     _append_top_coupling_screw,
     _append_resonator_and_screw,
     _append_coaxial_port_assembly,
     _append_flyover_capacitive_cross_probe,
     _dedupe_holes_uvr,
 )
+
+
+def _new_quadrant_openings(n: int) -> list[dict[str, list[float]]]:
+    """Initialize per-cavity per-quadrant [horiz_y_ext, vert_x_ext] opening trackers."""
+    return [{"ne": [0.0, 0.0], "nw": [0.0, 0.0], "sw": [0.0, 0.0], "se": [0.0, 0.0]} for _ in range(n)]
+
+
+def _record_quadrant_wall_opening(
+    corners: dict[str, list[float]],
+    cx: float,
+    cy: float,
+    side: str,
+    u0: float,
+    u1: float,
+) -> None:
+    """Record an opening interval [u0, u1] on wall ``side`` ('e'|'w'|'n'|'s') ONLY into overlapped quadrants."""
+    lo, hi = (u0, u1) if u0 <= u1 else (u1, u0)
+    if hi - lo <= 1e-6:
+        return
+    if side == "e":
+        if hi > cy + 1e-6:
+            corners["ne"][0] = max(corners["ne"][0], hi - cy)
+        if lo < cy - 1e-6:
+            corners["se"][0] = max(corners["se"][0], cy - lo)
+    elif side == "w":
+        if hi > cy + 1e-6:
+            corners["nw"][0] = max(corners["nw"][0], hi - cy)
+        if lo < cy - 1e-6:
+            corners["sw"][0] = max(corners["sw"][0], cy - lo)
+    elif side == "n":
+        if hi > cx + 1e-6:
+            corners["ne"][1] = max(corners["ne"][1], hi - cx)
+        if lo < cx - 1e-6:
+            corners["nw"][1] = max(corners["nw"][1], cx - lo)
+    elif side == "s":
+        if hi > cx + 1e-6:
+            corners["se"][1] = max(corners["se"][1], hi - cx)
+        if lo < cx - 1e-6:
+            corners["sw"][1] = max(corners["sw"][1], cx - lo)
 
 
 def _build_box_grid_coaxial_parts(
@@ -83,15 +123,17 @@ def _build_box_grid_coaxial_parts(
     raw_tap_in, raw_tap_out = params.tap_heights_mm
     in_inverted = 0 in inverted_posts
     out_inverted = (n - 1) in inverted_posts
+    tap_z_min = 0.10 if h < 5.0 else 0.25
+    tap_top_clr = 0.08 if h < 5.0 else 0.12
     tap_in = (
-        _clamp(h - raw_tap_in, max(0.25, h - params.rod_lengths_mm[0] + 0.12), h - 0.25)
+        _clamp(h - raw_tap_in, max(tap_z_min, h - params.rod_lengths_mm[0] + tap_top_clr), h - tap_z_min)
         if in_inverted
-        else raw_tap_in
+        else _clamp(raw_tap_in, tap_z_min, max(tap_z_min, params.rod_lengths_mm[0] - tap_top_clr))
     )
     tap_out = (
-        _clamp(h - raw_tap_out, max(0.25, h - params.rod_lengths_mm[-1] + 0.12), h - 0.25)
+        _clamp(h - raw_tap_out, max(tap_z_min, h - params.rod_lengths_mm[-1] + tap_top_clr), h - tap_z_min)
         if out_inverted
-        else raw_tap_out
+        else _clamp(raw_tap_out, tap_z_min, max(tap_z_min, params.rod_lengths_mm[-1] - tap_top_clr))
     )
 
     ft = resolve_feedthrough_dims(params)
@@ -291,14 +333,9 @@ def _build_box_grid_coaxial_parts(
         t_wall_x = ix1 - ix0
         if is_neg and params.cross_coupling_style == "capacitive_probe":
             # Top-open U-slot + X-oriented capacitive flying E-probe across inter-column septum
-            d_bore_wall = min(4.2, 0.35 * w, 0.5 * h)
-            r_bore_wall = 0.5 * d_bore_wall
-            z_probe = _clamp(
-                0.76 * min(params.rod_lengths_mm[pair_a], params.rod_lengths_mm[pair_b]),
-                r_bore_wall + 0.5,
-                h - r_bore_wall - 0.5,
+            r_bore_wall, r_probe, r_probe_hole, z_probe, z_slot_bot = _resolve_mmwave_cross_probe_dims(
+                w, h, params.rod_lengths_mm[pair_a], params.rod_lengths_mm[pair_b]
             )
-            z_slot_bot = max(0.5, z_probe - r_bore_wall)
             parts.append(
                 _make_part(
                     part_id=f"box_rail_wall_{tag}_outer",
@@ -338,7 +375,6 @@ def _build_box_grid_coaxial_parts(
                     ],
                 )
             )
-            r_probe = min(0.95, max(0.35, 0.44 * r_bore_wall), max(0.2, r_bore_wall - 0.15))
             z_samples = (max(0.0, z_probe - r_probe), z_probe, min(h, z_probe + r_probe))
             r_post_max = max(
                 max(
@@ -363,7 +399,6 @@ def _build_box_grid_coaxial_parts(
             pen = resolve_cross_probe_pen(params, pair_a, pair_b, r_post_max=r_post_max)
             x_probe_start = ix0 - pen
             probe_len = t_wall_x + 2.0 * pen
-            r_probe_hole = min(r_bore_wall - 0.06, r_probe / math.cos(math.pi / 16.0) + 0.01)
             _append_panel_with_circular_holes(
                 parts=parts,
                 part_id_prefix=f"cross_bushing_{pair_a + 1}_{pair_b + 1}",
@@ -506,14 +541,9 @@ def _build_box_grid_coaxial_parts(
                 )
             )
         elif is_neg_rung and params.cross_coupling_style == "capacitive_probe":
-            d_bore_wall = min(4.2, 0.35 * w, 0.5 * h)
-            r_bore_wall = 0.5 * d_bore_wall
-            z_probe = _clamp(
-                0.76 * min(params.rod_lengths_mm[rung_idx], params.rod_lengths_mm[rung_idx + 1]),
-                r_bore_wall + 0.5,
-                h - r_bore_wall - 0.5,
+            r_bore_wall, _r_p_rung, _r_ph_rung, z_probe, z_slot_bot = _resolve_mmwave_cross_probe_dims(
+                w, h, params.rod_lengths_mm[rung_idx], params.rod_lengths_mm[rung_idx + 1]
             )
-            z_slot_bot = max(0.5, z_probe - r_bore_wall)
             central_openings[c] = (r_bore_wall, h)
             parts.append(
                 _make_part(
@@ -969,11 +999,12 @@ def _build_cul_de_sac_coaxial_parts(
     )
     parts.append(
         _make_part(
-            part_id="housing_wall_front_mid",
+            part_id="housing_wall_front",
             name=f"Housing Front (-Y) Bottom Pocket Wall (t={t_y_neg:.2f} mm)",
             category="housing",
             material=palette.housing_material,
             color=palette.housing_color,
+            cutaway_hide=True,
             primitives=[BoxPrimitive3D(-0.5 * w, y_outer_lo, 0.0, 0.5 * w, y_min_in, h, dxf_layer="OUTLINE")],
         )
     )
@@ -1014,6 +1045,7 @@ def _build_cul_de_sac_coaxial_parts(
         w_min=y_outer_lo,
         w_max=-0.5 * w,
         holes_uvr=((port_in, cx_p1, r_bore_clr),) if params.port_face == "side_wall" else (),
+        cutaway_hide=True,
         dxf_layer="CAVITY_WALLS",
     )
     _append_panel_with_circular_holes(
@@ -1031,6 +1063,7 @@ def _build_cul_de_sac_coaxial_parts(
         w_min=y_outer_lo,
         w_max=-0.5 * w,
         holes_uvr=((port_out, cx_p2, r_bore_clr),) if params.port_face == "side_wall" else (),
+        cutaway_hide=True,
         dxf_layer="CAVITY_WALLS",
     )
     # Center pillar stubs at x in [-0.5*t_sep, +0.5*t_sep] separating the left & right staggered Y-walls
@@ -1064,13 +1097,19 @@ def _build_cul_de_sac_coaxial_parts(
     iw_margin = 0.15 if w < 5.0 else 0.4
 
     # 4. Center-Row X-Septum Walls (c = 0 .. n_center - 2)
-    cds_open: list[dict[str, float]] = [{"e": 0.0, "n": 0.0, "w": 0.0, "s": 0.0} for _ in range(n)]
+    cds_corners = _new_quadrant_openings(n)
     if params.port_face == "end_wall":
-        cds_open[0]["w"] = max(cds_open[0]["w"], r_hole)
-        cds_open[n - 1]["e"] = max(cds_open[n - 1]["e"], r_hole)
+        _record_quadrant_wall_opening(cds_corners[0], centers_xy[0][0], centers_xy[0][1], "w", -r_hole, r_hole)
+        _record_quadrant_wall_opening(
+            cds_corners[n - 1], centers_xy[n - 1][0], centers_xy[n - 1][1], "e", -r_hole, r_hole
+        )
     elif params.port_face == "side_wall":
-        cds_open[0]["s"] = max(cds_open[0]["s"], r_hole)
-        cds_open[n - 1]["s"] = max(cds_open[n - 1]["s"], r_hole)
+        _record_quadrant_wall_opening(
+            cds_corners[0], centers_xy[0][0], centers_xy[0][1], "s", cx_p1 - r_hole, cx_p1 + r_hole
+        )
+        _record_quadrant_wall_opening(
+            cds_corners[n - 1], centers_xy[n - 1][0], centers_xy[n - 1][1], "s", cx_p2 - r_hole, cx_p2 + r_hole
+        )
 
     for col_i in range(n_center - 1):
         res_a = center_order[col_i]
@@ -1098,12 +1137,15 @@ def _build_cul_de_sac_coaxial_parts(
             continue
 
         if is_neg and params.cross_coupling_style == "capacitive_probe":
-            r_bore_wall = 0.5 * min(4.2, 0.35 * w, 0.5 * h)
-            cds_open[res_a]["e"] = max(cds_open[res_a]["e"], r_bore_wall)
-            cds_open[res_b]["w"] = max(cds_open[res_b]["w"], r_bore_wall)
-            r_probe = min(0.95, max(0.35, 0.44 * r_bore_wall), max(0.2, r_bore_wall - 0.15))
-            z_probe = min(h - r_bore_wall - 0.5, max(r_bore_wall + 0.5, 0.76 * min(params.rod_lengths_mm[lo_p], params.rod_lengths_mm[hi_p])))
-            z_slot_bot = max(0.5, z_probe - r_bore_wall)
+            r_bore_wall, r_probe, r_probe_hole, z_probe, z_slot_bot = _resolve_mmwave_cross_probe_dims(
+                w, h, params.rod_lengths_mm[lo_p], params.rod_lengths_mm[hi_p]
+            )
+            _record_quadrant_wall_opening(
+                cds_corners[res_a], centers_xy[res_a][0], centers_xy[res_a][1], "e", -r_bore_wall, r_bore_wall
+            )
+            _record_quadrant_wall_opening(
+                cds_corners[res_b], centers_xy[res_b][0], centers_xy[res_b][1], "w", -r_bore_wall, r_bore_wall
+            )
             parts.append(
                 _make_part(
                     part_id=f"cds_wall_x_{tag}_hi",
@@ -1144,7 +1186,6 @@ def _build_cul_de_sac_coaxial_parts(
                 max(_post_radius_at_z(params, params.rod_lengths_mm[hi_p], (h - zs) if (hi_p in inverted_posts) else zs, axis="x") for zs in z_samples),
             )
             pen = resolve_cross_probe_pen(params, lo_p, hi_p, r_post_max=r_post_max)
-            r_probe_hole = min(r_bore_wall - 0.06, r_probe / math.cos(math.pi / 16.0) + 0.01)
             _append_panel_with_circular_holes(
                 parts=parts,
                 part_id_prefix=f"cross_bushing_{tag}",
@@ -1187,8 +1228,12 @@ def _build_cul_de_sac_coaxial_parts(
             continue
 
         iw = _clamp(raw_iw, iw_min, max(iw_min, w - iw_margin))
-        cds_open[res_a]["e"] = max(cds_open[res_a]["e"], 0.5 * iw)
-        cds_open[res_b]["w"] = max(cds_open[res_b]["w"], 0.5 * iw)
+        _record_quadrant_wall_opening(
+            cds_corners[res_a], centers_xy[res_a][0], centers_xy[res_a][1], "e", -0.5 * iw, 0.5 * iw
+        )
+        _record_quadrant_wall_opening(
+            cds_corners[res_b], centers_xy[res_b][0], centers_xy[res_b][1], "w", -0.5 * iw, 0.5 * iw
+        )
         fin_color = "#38bdf8" if is_neg else palette.iris_color
         parts.append(
             _make_part(
@@ -1263,21 +1308,16 @@ def _build_cul_de_sac_coaxial_parts(
             continue
 
         if is_neg and params.cross_coupling_style == "capacitive_probe":
-            r_bore_wall = 0.5 * min(4.2, 0.35 * max(2.0, l_ov), 0.5 * h)
+            r_bore_wall, r_probe, r_probe_hole, z_probe, z_slot_bot = _resolve_mmwave_cross_probe_dims(
+                l_ov, h, params.rod_lengths_mm[lo_p], params.rod_lengths_mm[hi_p]
+            )
             lo_y_cav, hi_y_cav = (ra, rb) if centers_xy[ra][1] < centers_xy[rb][1] else (rb, ra)
-            cds_open[lo_y_cav]["n"] = max(
-                cds_open[lo_y_cav]["n"],
-                abs((xm - r_bore_wall) - centers_xy[lo_y_cav][0]),
-                abs((xm + r_bore_wall) - centers_xy[lo_y_cav][0]),
+            _record_quadrant_wall_opening(
+                cds_corners[lo_y_cav], centers_xy[lo_y_cav][0], centers_xy[lo_y_cav][1], "n", xm - r_bore_wall, xm + r_bore_wall
             )
-            cds_open[hi_y_cav]["s"] = max(
-                cds_open[hi_y_cav]["s"],
-                abs((xm - r_bore_wall) - centers_xy[hi_y_cav][0]),
-                abs((xm + r_bore_wall) - centers_xy[hi_y_cav][0]),
+            _record_quadrant_wall_opening(
+                cds_corners[hi_y_cav], centers_xy[hi_y_cav][0], centers_xy[hi_y_cav][1], "s", xm - r_bore_wall, xm + r_bore_wall
             )
-            r_probe = min(0.95, max(0.35, 0.44 * r_bore_wall), max(0.2, r_bore_wall - 0.15))
-            z_probe = min(h - r_bore_wall - 0.5, max(r_bore_wall + 0.5, 0.76 * min(params.rod_lengths_mm[lo_p], params.rod_lengths_mm[hi_p])))
-            z_slot_bot = max(0.5, z_probe - r_bore_wall)
             parts.append(
                 _make_part(
                     part_id=f"cds_wall_y_{tag}_left",
@@ -1313,8 +1353,22 @@ def _build_cul_de_sac_coaxial_parts(
                     ],
                 )
             )
-            pen = resolve_cross_probe_pen(params, lo_p, hi_p, r_post_max=0.5 * params.rod_diameter_mm)
-            r_probe_hole = min(r_bore_wall - 0.06, r_probe / math.cos(math.pi / 16.0) + 0.01)
+            z_samples_q = (max(0.0, z_probe - r_probe), z_probe, min(h, z_probe + r_probe))
+            r_post_max_q = max(
+                max(
+                    _post_radius_at_z(
+                        params, params.rod_lengths_mm[lo_p], (h - zs) if (lo_p in inverted_posts) else zs, axis="y"
+                    )
+                    for zs in z_samples_q
+                ),
+                max(
+                    _post_radius_at_z(
+                        params, params.rod_lengths_mm[hi_p], (h - zs) if (hi_p in inverted_posts) else zs, axis="y"
+                    )
+                    for zs in z_samples_q
+                ),
+            )
+            pen = resolve_cross_probe_pen(params, lo_p, hi_p, r_post_max=r_post_max_q)
             _append_panel_with_circular_holes(
                 parts=parts,
                 part_id_prefix=f"cross_bushing_{tag}",
@@ -1358,15 +1412,11 @@ def _build_cul_de_sac_coaxial_parts(
 
         iw_y = _clamp(raw_iw, iw_min, cds_y_max_w)
         lo_y_cav, hi_y_cav = (ra, rb) if centers_xy[ra][1] < centers_xy[rb][1] else (rb, ra)
-        cds_open[lo_y_cav]["n"] = max(
-            cds_open[lo_y_cav]["n"],
-            abs((xm - 0.5 * iw_y) - centers_xy[lo_y_cav][0]),
-            abs((xm + 0.5 * iw_y) - centers_xy[lo_y_cav][0]),
+        _record_quadrant_wall_opening(
+            cds_corners[lo_y_cav], centers_xy[lo_y_cav][0], centers_xy[lo_y_cav][1], "n", xm - 0.5 * iw_y, xm + 0.5 * iw_y
         )
-        cds_open[hi_y_cav]["s"] = max(
-            cds_open[hi_y_cav]["s"],
-            abs((xm - 0.5 * iw_y) - centers_xy[hi_y_cav][0]),
-            abs((xm + 0.5 * iw_y) - centers_xy[hi_y_cav][0]),
+        _record_quadrant_wall_opening(
+            cds_corners[hi_y_cav], centers_xy[hi_y_cav][0], centers_xy[hi_y_cav][1], "s", xm - 0.5 * iw_y, xm + 0.5 * iw_y
         )
         fin_color = "#38bdf8" if is_neg else palette.iris_color
         if xm - 0.5 * iw_y > wx0 + 1e-4:
@@ -1417,7 +1467,7 @@ def _build_cul_de_sac_coaxial_parts(
         params.cross_section == "square" and params.cavity_corner_radius_mm > 1e-4
     ):
         for i, (cx, cy) in enumerate(centers_xy):
-            op = cds_open[i]
+            c_map = {k: (v[0], v[1]) for k, v in cds_corners[i].items()}
             if params.cross_section == "circular":
                 _append_circular_cavity_corner_wedges(
                     parts=parts,
@@ -1426,11 +1476,12 @@ def _build_cul_de_sac_coaxial_parts(
                     cy=cy,
                     cavity_w=w,
                     cavity_h=h,
-                    open_east=op["e"],
-                    open_north=op["n"],
-                    open_west=op["w"],
-                    open_south=op["s"],
+                    open_east=0.0,
+                    open_north=0.0,
+                    open_west=0.0,
+                    open_south=0.0,
                     palette=palette,
+                    corner_openings=c_map,
                 )
             else:
                 _append_square_cavity_corner_fillets(
@@ -1441,11 +1492,12 @@ def _build_cul_de_sac_coaxial_parts(
                     cavity_w=w,
                     cavity_h=h,
                     corner_radius_mm=params.cavity_corner_radius_mm,
-                    open_east=op["e"],
-                    open_north=op["n"],
-                    open_west=op["w"],
-                    open_south=op["s"],
+                    open_east=0.0,
+                    open_north=0.0,
+                    open_west=0.0,
+                    open_south=0.0,
                     palette=palette,
+                    corner_openings=c_map,
                 )
 
     # 6. Resonator Posts & Tuning Screws
@@ -1735,6 +1787,7 @@ def _build_cascaded_triplet_coaxial_parts(
             if params.port_face == "side_wall"
             else ()
         ),
+        cutaway_hide=True,
         dxf_layer="OUTLINE",
     )
     parts.append(
@@ -1812,13 +1865,21 @@ def _build_cascaded_triplet_coaxial_parts(
 
     # 4. Base-Row Vertical X-Septum Walls (c = 0 .. n_base - 2)
     #    Handles both direct sequential links (k, k+1) AND triplet cross-couplings (a, a+2)!
-    ct_open: list[dict[str, float]] = [{"e": 0.0, "n": 0.0, "w": 0.0, "s": 0.0} for _ in range(n)]
+    ct_corners = _new_quadrant_openings(n)
     if params.port_face == "end_wall":
-        ct_open[0]["w"] = max(ct_open[0]["w"], r_hole)
-        ct_open[n - 1]["e"] = max(ct_open[n - 1]["e"], r_hole)
+        _record_quadrant_wall_opening(
+            ct_corners[0], centers_xy[0][0], centers_xy[0][1], "w", cy_base - r_hole, cy_base + r_hole
+        )
+        _record_quadrant_wall_opening(
+            ct_corners[n - 1], centers_xy[n - 1][0], centers_xy[n - 1][1], "e", cy_base - r_hole, cy_base + r_hole
+        )
     elif params.port_face == "side_wall":
-        ct_open[0]["s"] = max(ct_open[0]["s"], r_hole)
-        ct_open[n - 1]["s"] = max(ct_open[n - 1]["s"], r_hole)
+        _record_quadrant_wall_opening(
+            ct_corners[0], centers_xy[0][0], centers_xy[0][1], "s", cx_p1 - r_hole, cx_p1 + r_hole
+        )
+        _record_quadrant_wall_opening(
+            ct_corners[n - 1], centers_xy[n - 1][0], centers_xy[n - 1][1], "s", cx_p2 - r_hole, cx_p2 + r_hole
+        )
 
     for col_i in range(n_base - 1):
         res_a = base_order[col_i]
@@ -1846,15 +1907,15 @@ def _build_cascaded_triplet_coaxial_parts(
             continue
 
         if is_neg and params.cross_coupling_style == "capacitive_probe":
-            r_bore_wall = 0.5 * min(4.2, 0.35 * w, 0.5 * h)
-            ct_open[res_a]["e"] = max(ct_open[res_a]["e"], r_bore_wall)
-            ct_open[res_b]["w"] = max(ct_open[res_b]["w"], r_bore_wall)
-            r_probe = min(0.95, max(0.35, 0.44 * r_bore_wall), max(0.2, r_bore_wall - 0.15))
-            z_probe = min(
-                h - r_bore_wall - 0.5,
-                max(r_bore_wall + 0.5, 0.76 * min(params.rod_lengths_mm[lo_p], params.rod_lengths_mm[hi_p])),
+            r_bore_wall, r_probe, r_probe_hole, z_probe, z_slot_bot = _resolve_mmwave_cross_probe_dims(
+                w, h, params.rod_lengths_mm[lo_p], params.rod_lengths_mm[hi_p]
             )
-            z_slot_bot = max(0.5, z_probe - r_bore_wall)
+            _record_quadrant_wall_opening(
+                ct_corners[res_a], centers_xy[res_a][0], centers_xy[res_a][1], "e", cy_base - r_bore_wall, cy_base + r_bore_wall
+            )
+            _record_quadrant_wall_opening(
+                ct_corners[res_b], centers_xy[res_b][0], centers_xy[res_b][1], "w", cy_base - r_bore_wall, cy_base + r_bore_wall
+            )
             parts.append(
                 _make_part(
                     part_id=f"ct_wall_x_{tag}_hi",
@@ -1916,7 +1977,6 @@ def _build_cascaded_triplet_coaxial_parts(
                 ),
             )
             pen = resolve_cross_probe_pen(params, lo_p, hi_p, r_post_max=r_post_max)
-            r_probe_hole = min(r_bore_wall - 0.06, r_probe / math.cos(math.pi / 16.0) + 0.01)
             _append_panel_with_circular_holes(
                 parts=parts,
                 part_id_prefix=f"cross_bushing_{tag}",
@@ -1959,9 +2019,13 @@ def _build_cascaded_triplet_coaxial_parts(
             continue
 
         iw = _clamp(raw_iw, iw_min, max(iw_min, w - iw_margin))
-        ct_open[res_a]["e"] = max(ct_open[res_a]["e"], 0.5 * iw)
-        ct_open[res_b]["w"] = max(ct_open[res_b]["w"], 0.5 * iw)
-        fin_color = "#38bdf8" if (not is_seq and is_neg) else palette.iris_color
+        _record_quadrant_wall_opening(
+            ct_corners[res_a], centers_xy[res_a][0], centers_xy[res_a][1], "e", cy_base - 0.5 * iw, cy_base + 0.5 * iw
+        )
+        _record_quadrant_wall_opening(
+            ct_corners[res_b], centers_xy[res_b][0], centers_xy[res_b][1], "w", cy_base - 0.5 * iw, cy_base + 0.5 * iw
+        )
+        fin_color = "#38bdf8" if is_neg else palette.iris_color
         parts.append(
             _make_part(
                 part_id=f"ct_iris_x_{tag}_hi",
@@ -2017,7 +2081,9 @@ def _build_cascaded_triplet_coaxial_parts(
         ]
         for ra, rb, wx0, wx1 in triplet_y_walls:
             lo_p, hi_p = (ra, rb) if ra < rb else (rb, ra)
-            raw_iw = float(params.iris_widths_mm[lo_p])
+            is_seq = hi_p == lo_p + 1
+            raw_iw = float(params.iris_widths_mm[lo_p]) if is_seq else float(cross_width_map.get((lo_p, hi_p), 0.0))
+            is_neg = (lo_p, hi_p) in neg_pairs
             xm = 0.5 * (wx0 + wx1)
             ym = 0.0
             tag = f"{lo_p + 1}_{hi_p + 1}"
@@ -2035,18 +2101,153 @@ def _build_cascaded_triplet_coaxial_parts(
                     )
                 )
                 continue
-            iw_y = _clamp(raw_iw, iw_min, ct_y_max_w)
             lo_y_cav, hi_y_cav = (ra, rb) if centers_xy[ra][1] < centers_xy[rb][1] else (rb, ra)
-            ct_open[lo_y_cav]["n"] = max(
-                ct_open[lo_y_cav]["n"],
-                abs((xm - 0.5 * iw_y) - centers_xy[lo_y_cav][0]),
-                abs((xm + 0.5 * iw_y) - centers_xy[lo_y_cav][0]),
+            if is_neg and params.cross_coupling_style == "capacitive_probe":
+                r_bore_wall, r_probe, r_probe_hole, z_probe, z_slot_bot = _resolve_mmwave_cross_probe_dims(
+                    l_ov, h, params.rod_lengths_mm[lo_p], params.rod_lengths_mm[hi_p]
+                )
+                _record_quadrant_wall_opening(
+                    ct_corners[lo_y_cav],
+                    centers_xy[lo_y_cav][0],
+                    centers_xy[lo_y_cav][1],
+                    "n",
+                    xm - r_bore_wall,
+                    xm + r_bore_wall,
+                )
+                _record_quadrant_wall_opening(
+                    ct_corners[hi_y_cav],
+                    centers_xy[hi_y_cav][0],
+                    centers_xy[hi_y_cav][1],
+                    "s",
+                    xm - r_bore_wall,
+                    xm + r_bore_wall,
+                )
+                if xm - r_bore_wall > wx0 + 1e-4:
+                    parts.append(
+                        _make_part(
+                            part_id=f"ct_wall_y_{tag}_left",
+                            name=f"CT Y-Wall {lo_p + 1}-{hi_p + 1} Left Side",
+                            category="iris_wall",
+                            material=palette.housing_material,
+                            color=palette.iris_color,
+                            primitives=[
+                                BoxPrimitive3D(
+                                    wx0, -0.5 * t_sep, 0.0, xm - r_bore_wall, 0.5 * t_sep, h, dxf_layer="CAVITY_WALLS"
+                                )
+                            ],
+                        )
+                    )
+                if wx1 > xm + r_bore_wall + 1e-4:
+                    parts.append(
+                        _make_part(
+                            part_id=f"ct_wall_y_{tag}_right",
+                            name=f"CT Y-Wall {lo_p + 1}-{hi_p + 1} Right Side",
+                            category="iris_wall",
+                            material=palette.housing_material,
+                            color=palette.iris_color,
+                            primitives=[
+                                BoxPrimitive3D(
+                                    xm + r_bore_wall, -0.5 * t_sep, 0.0, wx1, 0.5 * t_sep, h, dxf_layer="CAVITY_WALLS"
+                                )
+                            ],
+                        )
+                    )
+                parts.append(
+                    _make_part(
+                        part_id=f"ct_wall_y_{tag}_sill",
+                        name=f"CT Y-Wall {lo_p + 1}-{hi_p + 1} U-Slot Sill",
+                        category="iris_wall",
+                        material=palette.housing_material,
+                        color=palette.iris_color,
+                        primitives=[
+                            BoxPrimitive3D(
+                                xm - r_bore_wall,
+                                -0.5 * t_sep,
+                                0.0,
+                                xm + r_bore_wall,
+                                0.5 * t_sep,
+                                z_slot_bot,
+                                dxf_layer="CAVITY_WALLS",
+                                dxf_emit=False,
+                            )
+                        ],
+                    )
+                )
+                z_samples_cty = (max(0.0, z_probe - r_probe), z_probe, min(h, z_probe + r_probe))
+                r_post_max_cty = max(
+                    max(
+                        _post_radius_at_z(
+                            params, params.rod_lengths_mm[lo_p], (h - zs) if (lo_p in inverted_posts) else zs, axis="y"
+                        )
+                        for zs in z_samples_cty
+                    ),
+                    max(
+                        _post_radius_at_z(
+                            params, params.rod_lengths_mm[hi_p], (h - zs) if (hi_p in inverted_posts) else zs, axis="y"
+                        )
+                        for zs in z_samples_cty
+                    ),
+                )
+                pen = resolve_cross_probe_pen(params, lo_p, hi_p, r_post_max=r_post_max_cty)
+                _append_panel_with_circular_holes(
+                    parts=parts,
+                    part_id_prefix=f"cross_bushing_{tag}",
+                    name_prefix=f"CT Cross {lo_p + 1}-{hi_p + 1} Drop-In PTFE Insulator Block",
+                    category="iris_wall",
+                    material="ptfe",
+                    color="#f1f5f9",
+                    axis="y",
+                    u_min=z_slot_bot,
+                    u_max=h,
+                    v_min=xm - r_bore_wall,
+                    v_max=xm + r_bore_wall,
+                    w_min=-0.5 * t_sep,
+                    w_max=0.5 * t_sep,
+                    holes_uvr=((z_probe, xm, r_probe_hole),),
+                    opacity=0.88,
+                    dxf_layer="PORTS",
+                    dxf_emit=True,
+                )
+                parts.append(
+                    _make_part(
+                        part_id=f"cross_probe_{tag}",
+                        name=f"CT Cross {lo_p + 1}-{hi_p + 1} Capacitive E-Probe (pen={pen:.2f} mm)",
+                        category="iris_wall",
+                        material="brass",
+                        color="#fbbf24",
+                        primitives=[
+                            CylinderPrimitive3D(
+                                center_start=(xm, -0.5 * t_sep - pen, z_probe),
+                                axis="y",
+                                length=t_sep + 2.0 * pen,
+                                radius=r_probe,
+                                segments=16,
+                                dxf_layer="PORTS",
+                                dxf_emit=True,
+                            )
+                        ],
+                    )
+                )
+                continue
+
+            iw_y = _clamp(raw_iw, iw_min, ct_y_max_w)
+            _record_quadrant_wall_opening(
+                ct_corners[lo_y_cav],
+                centers_xy[lo_y_cav][0],
+                centers_xy[lo_y_cav][1],
+                "n",
+                xm - 0.5 * iw_y,
+                xm + 0.5 * iw_y,
             )
-            ct_open[hi_y_cav]["s"] = max(
-                ct_open[hi_y_cav]["s"],
-                abs((xm - 0.5 * iw_y) - centers_xy[hi_y_cav][0]),
-                abs((xm + 0.5 * iw_y) - centers_xy[hi_y_cav][0]),
+            _record_quadrant_wall_opening(
+                ct_corners[hi_y_cav],
+                centers_xy[hi_y_cav][0],
+                centers_xy[hi_y_cav][1],
+                "s",
+                xm - 0.5 * iw_y,
+                xm + 0.5 * iw_y,
             )
+            fin_color_y = "#38bdf8" if is_neg else palette.iris_color
             if xm - 0.5 * iw_y > wx0 + 1e-4:
                 parts.append(
                     _make_part(
@@ -2054,7 +2255,7 @@ def _build_cascaded_triplet_coaxial_parts(
                         name=f"CT Y-Iris {lo_p + 1}-{hi_p + 1} Left Fin (w={iw_y:.2f} mm)",
                         category="iris_wall",
                         material=palette.housing_material,
-                        color=palette.iris_color,
+                        color=fin_color_y,
                         primitives=[
                             BoxPrimitive3D(
                                 wx0, -0.5 * t_sep, 0.0, xm - 0.5 * iw_y, 0.5 * t_sep, h, dxf_layer="CAVITY_WALLS"
@@ -2069,7 +2270,7 @@ def _build_cascaded_triplet_coaxial_parts(
                         name=f"CT Y-Iris {lo_p + 1}-{hi_p + 1} Right Fin (w={iw_y:.2f} mm)",
                         category="iris_wall",
                         material=palette.housing_material,
-                        color=palette.iris_color,
+                        color=fin_color_y,
                         primitives=[
                             BoxPrimitive3D(
                                 xm + 0.5 * iw_y, -0.5 * t_sep, 0.0, wx1, 0.5 * t_sep, h, dxf_layer="CAVITY_WALLS"
@@ -2077,9 +2278,11 @@ def _build_cascaded_triplet_coaxial_parts(
                         ],
                     )
                 )
-            sc_d = iris_screw_ds[lo_p]
+            sc_d = iris_screw_ds[lo_p] if is_seq else params.iris_coupling_screw_depth_mm
+            if is_neg and params.cross_coupling_style == "coupling_screw_window":
+                sc_d = max(sc_d, cross_screw_depth)
             if sc_d > 0.05:
-                sc_diam = iris_screw_diams[lo_p]
+                sc_diam = iris_screw_diams[lo_p] if is_seq else cross_screw_default_d
                 sc_x, sc_y, sc_r = _append_top_coupling_screw(
                     parts=parts,
                     part_id=f"ct_coupling_screw_{tag}",
@@ -2101,7 +2304,7 @@ def _build_cascaded_triplet_coaxial_parts(
         params.cross_section == "square" and params.cavity_corner_radius_mm > 1e-4
     ):
         for i, (cx, cy) in enumerate(centers_xy):
-            op = ct_open[i]
+            c_map = {k: (v[0], v[1]) for k, v in ct_corners[i].items()}
             if params.cross_section == "circular":
                 _append_circular_cavity_corner_wedges(
                     parts=parts,
@@ -2110,11 +2313,12 @@ def _build_cascaded_triplet_coaxial_parts(
                     cy=cy,
                     cavity_w=w,
                     cavity_h=h,
-                    open_east=op["e"],
-                    open_north=op["n"],
-                    open_west=op["w"],
-                    open_south=op["s"],
+                    open_east=0.0,
+                    open_north=0.0,
+                    open_west=0.0,
+                    open_south=0.0,
                     palette=palette,
+                    corner_openings=c_map,
                 )
             else:
                 _append_square_cavity_corner_fillets(
@@ -2125,11 +2329,12 @@ def _build_cascaded_triplet_coaxial_parts(
                     cavity_w=w,
                     cavity_h=h,
                     corner_radius_mm=params.cavity_corner_radius_mm,
-                    open_east=op["e"],
-                    open_north=op["n"],
-                    open_west=op["w"],
-                    open_south=op["s"],
+                    open_east=0.0,
+                    open_north=0.0,
+                    open_west=0.0,
+                    open_south=0.0,
                     palette=palette,
+                    corner_openings=c_map,
                 )
 
     # 6. Resonator Posts & Tuning Screws

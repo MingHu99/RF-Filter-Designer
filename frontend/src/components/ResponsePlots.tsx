@@ -71,9 +71,10 @@ function sanitizeCssColor(raw: unknown, fallback = 'var(--ac)'): string {
 
 function interpolateAtFreq(freqs: number[], values: number[], targetMhz: number): number | null {
   const n = Math.min(freqs.length, values.length)
-  if (n === 0) return null
-  if (targetMhz <= freqs[0]) return values[0]
-  if (targetMhz >= freqs[n - 1]) return values[n - 1]
+  if (n === 0 || !Number.isFinite(targetMhz)) return null
+  if (targetMhz < freqs[0] || targetMhz > freqs[n - 1]) return null
+  if (targetMhz === freqs[0]) return Number.isFinite(values[0]) ? values[0] : null
+  if (targetMhz === freqs[n - 1]) return Number.isFinite(values[n - 1]) ? values[n - 1] : null
   let lo = 0
   let hi = n - 1
   while (hi - lo > 1) {
@@ -84,9 +85,10 @@ function interpolateAtFreq(freqs: number[], values: number[], targetMhz: number)
   const f0 = freqs[lo]
   const f1 = freqs[hi]
   const span = f1 - f0
-  if (span <= 1e-12) return values[lo]
+  if (span <= 1e-12) return Number.isFinite(values[lo]) ? values[lo] : null
   const t = (targetMhz - f0) / span
-  return values[lo] + t * (values[hi] - values[lo])
+  const interp = values[lo] + t * (values[hi] - values[lo])
+  return Number.isFinite(interp) ? interp : null
 }
 
 const KEEP_ALIVE_TABS: ActivePlotTab[] = [
@@ -372,6 +374,7 @@ export function ResponsePlots() {
     const fMin = response.freq_mhz[0] ?? 0
     const fMax = response.freq_mhz[response.freq_mhz.length - 1] ?? 0
     const visibleTzs = tzMhzList.filter((f) => f >= fMin && f <= fMax)
+    const visibleMarkers = markerReadouts.filter((mk) => mk.freqMhz >= fMin && mk.freqMhz <= fMax)
 
     const sparamMarkLines = [
       ...visibleTzs.map((f) => ({
@@ -385,7 +388,7 @@ export function ResponsePlots() {
           formatter: () => `TZ ${f.toFixed(1)}`,
         },
       })),
-      ...markerReadouts.map((mk) => ({
+      ...visibleMarkers.map((mk) => ({
         xAxis: mk.freqMhz,
         lineStyle: { color: mk.color, type: 'dashed' as const, width: 1.5 },
         label: {
@@ -402,7 +405,7 @@ export function ResponsePlots() {
       })),
     ]
 
-    const s11MarkerPoints = markerReadouts
+    const s11MarkerPoints = visibleMarkers
       .filter((mk) => mk.s11Db !== null)
       .map((mk) => ({
         name: mk.label,
@@ -413,7 +416,7 @@ export function ResponsePlots() {
         label: { show: false },
       }))
 
-    const s21MarkerPoints = markerReadouts
+    const s21MarkerPoints = visibleMarkers
       .filter((mk) => mk.s21Db !== null)
       .map((mk) => ({
         name: mk.label,
@@ -493,21 +496,44 @@ export function ResponsePlots() {
       })
     }
 
+    if (!traceVis.s11 && !traceVis.s21 && (passbandZone.length > 0 || sparamMarkLines.length > 0)) {
+      series.push({
+        name: '__overlay_anchors__',
+        type: 'line',
+        silent: true,
+        showSymbol: false,
+        lineStyle: { opacity: 0, width: 0 },
+        data: [],
+        markArea: passbandZone.length > 0 ? { silent: true, data: passbandZone as never } : undefined,
+        markLine: sparamMarkLines.length > 0 ? { silent: true, symbol: 'none', data: sparamMarkLines as never } : undefined,
+      })
+    }
+
     if (traceVis.snapshots) {
       for (const snap of snapshots) {
+        const safeZip = (xs: number[], ys: number[]) => {
+          const n = Math.min(xs.length, ys.length)
+          const pts: [number, number][] = []
+          for (let i = 0; i < n; i += 1) {
+            if (Number.isFinite(xs[i]) && Number.isFinite(ys[i])) {
+              pts.push([xs[i], Number(ys[i].toFixed(3))])
+            }
+          }
+          return pts
+        }
         series.push(
           {
             name: `${snap.label} S11`,
             type: 'line',
             showSymbol: false,
-            data: snap.freq_mhz.map((f, i) => [f, Number(snap.s11_db[i].toFixed(3))]),
+            data: safeZip(snap.freq_mhz, snap.s11_db),
             lineStyle: { color: snap.color, width: 1.2, type: 'dashed', opacity: 0.75 },
           },
           {
             name: `${snap.label} S21`,
             type: 'line',
             showSymbol: false,
-            data: snap.freq_mhz.map((f, i) => [f, Number(snap.s21_db[i].toFixed(3))]),
+            data: safeZip(snap.freq_mhz, snap.s21_db),
             lineStyle: { color: snap.color, width: 1.2, type: 'dotted', opacity: 0.75 },
           },
         )
@@ -598,8 +624,20 @@ export function ResponsePlots() {
 
   const gdPhaseOption = useMemo<EChartsOption>(() => {
     if (!response) return {}
-    const zip = (y: number[]) => response.freq_mhz.map((f, i) => [f, Number(y[i].toFixed(3))])
-    const gdMarkLines = markerReadouts.map((mk) => ({
+    const fMin = response.freq_mhz[0] ?? 0
+    const fMax = response.freq_mhz[response.freq_mhz.length - 1] ?? 0
+    const visibleMarkers = markerReadouts.filter((mk) => mk.freqMhz >= fMin && mk.freqMhz <= fMax)
+    const zip = (y: number[]) => {
+      const n = Math.min(response.freq_mhz.length, y.length)
+      const pts: [number, number][] = []
+      for (let i = 0; i < n; i += 1) {
+        if (Number.isFinite(response.freq_mhz[i]) && Number.isFinite(y[i])) {
+          pts.push([response.freq_mhz[i], Number(y[i].toFixed(3))])
+        }
+      }
+      return pts
+    }
+    const gdMarkLines = visibleMarkers.map((mk) => ({
       xAxis: mk.freqMhz,
       lineStyle: { color: mk.color, type: 'dashed' as const, width: 1.5 },
       label: {
@@ -614,7 +652,7 @@ export function ResponsePlots() {
         formatter: () => `${mk.label} ${mk.freqMhz.toFixed(1)}`,
       },
     }))
-    const gdMarkerPoints = markerReadouts
+    const gdMarkerPoints = visibleMarkers
       .filter((mk) => mk.gdNs !== null)
       .map((mk) => ({
         name: mk.label,
@@ -632,7 +670,7 @@ export function ResponsePlots() {
           fontFamily: 'monospace',
         },
       }))
-    const phaseMarkerPoints = markerReadouts
+    const phaseMarkerPoints = visibleMarkers
       .filter((mk) => mk.phaseDeg !== null)
       .map((mk) => ({
         name: mk.label,

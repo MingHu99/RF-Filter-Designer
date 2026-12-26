@@ -62,6 +62,39 @@ _NON_METAL_MATERIALS = frozenset(
     {"ptfe", "teflon", "ceramic", "alumina", "glass", "air", "vacuum", "top_load_ceramic"}
 )
 
+_NON_COAX_3D_CAVITY_KINDS = frozenset(
+    {
+        "waveguide_iris",
+        "waveguide_circular",
+        "dielectric_resonator",
+        "diplexer_manifold",
+        "bandstop_notch",
+    }
+)
+
+_NON_COAX_COAXIAL_PORT_KINDS = frozenset(
+    {
+        "dielectric_resonator",
+        "diplexer_manifold",
+        "bandstop_notch",
+    }
+)
+
+
+def _is_external_hex_locknut_prim(part: PartMesh3D, prim: SolidPrimitive3D) -> bool:
+    """Return True for external 6-sided hex locknut polygons on purchased tuning/coupling screws."""
+    if not isinstance(prim, PolygonPrismPrimitive3D) or len(prim.points_xy) != 6:
+        return False
+    return part.category == "tuning_screw" or str(getattr(prim, "dxf_layer", "")) in (
+        "TUNING_SCREWS",
+        "RESONATORS",
+    )
+
+
+def _is_planar_or_siw_filter(model: Filter3DModel) -> bool:
+    """Return True if ``model`` is a planar microstrip, SIW, or microstrip-stub bandstop PCB filter."""
+    return is_planar_pcb_model(model)
+
 
 def _yz_x(x_left_mid: float, y_world: float) -> float:
     """GB/T 4458.1 First-Angle Left View horizontal coordinate (+Y rear on left, -Y front on right)."""
@@ -165,8 +198,8 @@ def _collect_inverted_indices(model: Filter3DModel) -> set[int]:
         return set()
     meta = model.metadata
     cav_h = float(meta.get("cavity_height_mm", 0.0))
-    inv_meta = meta.get("inverted_post_indices")
-    if isinstance(inv_meta, (list, tuple)):
+    inv_meta = meta.get("inverted_posts") if meta.get("inverted_posts") is not None else meta.get("inverted_post_indices")
+    if isinstance(inv_meta, (list, tuple, set)):
         return {int(i) for i in inv_meta}
     inv: set[int] = set()
     res_re = re.compile(r"^resonator_(\d+)$")
@@ -186,18 +219,34 @@ def _collect_inverted_indices(model: Filter3DModel) -> set[int]:
 
 def _collect_threaded_holes(model: Filter3DModel) -> list[dict[str, float | str]]:
     """Extract vertical internal threaded hole specs (x, y, d_nom, z_lo, z_hi, face) from tuning/coupling screws."""
-    if model.filter_kind != "coaxial_cavity":
+    if _is_planar_or_siw_filter(model):
+        return []
+    if model.filter_kind != "coaxial_cavity" and model.filter_kind not in _NON_COAX_3D_CAVITY_KINDS:
         return []
     meta = model.metadata
-    cav_h = float(meta.get("cavity_height_mm", 0.0))
-    wall_t = float(meta.get("wall_thickness_mm", 2.0))
-    wmap = meta.get("wall_thicknesses_mm") if isinstance(meta.get("wall_thicknesses_mm"), dict) else {}
-    t_z_bot = float(wmap.get("t_z_bot", wall_t))
-    t_z_top = float(wmap.get("t_z_top", wall_t))
+    if model.filter_kind == "waveguide_circular":
+        r_in_wg = float(meta.get("radius_mm", 10.0))
+        wall_t = float(meta.get("wall_thickness_mm", 2.0))
+        cav_h = r_in_wg
+        t_z_bot = wall_t
+        t_z_top = wall_t
+    elif model.filter_kind == "waveguide_iris":
+        cav_h = float(meta.get("b_mm", 10.16))
+        wall_t = float(meta.get("wall_thickness_mm", 1.6))
+        t_z_bot = wall_t
+        t_z_top = wall_t
+    else:
+        cav_h = float(meta.get("cavity_height_mm", model.bounding_box_mm[1][2]))
+        wall_t = float(meta.get("wall_thickness_mm", 2.0))
+        wmap = meta.get("wall_thicknesses_mm") if isinstance(meta.get("wall_thicknesses_mm"), dict) else {}
+        t_z_bot = float(wmap.get("t_z_bot", wall_t))
+        t_z_top = float(wmap.get("t_z_top", wall_t))
+
     holes: list[dict[str, float | str]] = []
     seen_xy_face: set[tuple[float, float, str]] = set()
+    v_radius_by_x: dict[float, float] = {}
     for part in model.parts:
-        if part.category != "tuning_screw":
+        if part.category != "tuning_screw" or part.id.startswith("dr_tuner_disc_"):
             continue
         for prim in part.primitives:
             if isinstance(prim, CylinderPrimitive3D) and prim.axis == "z" and prim.radius > 1e-4:
@@ -205,7 +254,7 @@ def _collect_threaded_holes(model: Filter3DModel) -> list[dict[str, float | str]
                 sy = float(prim.center_start[1])
                 z0 = float(prim.center_start[2])
                 z1 = z0 + float(prim.length)
-                if z0 < 0.0 and z1 <= cav_h - 1e-3:
+                if model.filter_kind == "coaxial_cavity" and z0 < 0.0 and z1 <= cav_h - 1e-3:
                     face = "bottom"
                     z_lo, z_hi = -t_z_bot, 0.0
                 else:
@@ -215,6 +264,7 @@ def _collect_threaded_holes(model: Filter3DModel) -> list[dict[str, float | str]
                 if key in seen_xy_face:
                     continue
                 seen_xy_face.add(key)
+                v_radius_by_x[round(sx, 3)] = float(prim.radius)
                 holes.append(
                     {
                         "x": sx,
@@ -228,6 +278,97 @@ def _collect_threaded_holes(model: Filter3DModel) -> list[dict[str, float | str]
                     }
                 )
                 break
+            if (
+                model.filter_kind == "waveguide_circular"
+                and isinstance(prim, CylinderPrimitive3D)
+                and prim.axis == "y"
+                and prim.radius > 1e-4
+            ):
+                sx = float(prim.center_start[0])
+                r_maj = float(prim.radius)
+                r_lo = cav_h
+                r_hi = cav_h + wall_t
+                y_mid = 0.5 * (r_lo + r_hi)
+                key = (round(sx, 4), round(y_mid, 4), "radial_y")
+                if key in seen_xy_face:
+                    continue
+                seen_xy_face.add(key)
+                holes.append(
+                    {
+                        "x": sx,
+                        "y": y_mid,
+                        "d_nom": round(2.0 * r_maj, 4),
+                        "r_major": r_maj,
+                        "r_minor": 0.85 * r_maj,
+                        "z_lo": -r_maj,
+                        "z_hi": r_maj,
+                        "r_wall_lo": r_lo,
+                        "r_wall_hi": r_hi,
+                        "face": "radial_y",
+                    }
+                )
+                break
+            if (
+                model.filter_kind == "waveguide_circular"
+                and isinstance(prim, OrientedPrismPrimitive3D)
+                and prim.axis == "x"
+                and part.id.endswith("_tuner_45")
+            ):
+                sx = 0.5 * (float(prim.w_min) + float(prim.w_max))
+                hw_45 = max(1e-4, 0.5 * (float(prim.w_max) - float(prim.w_min)))
+                r_maj = v_radius_by_x.get(round(sx, 3), round(hw_45 / 0.82, 4))
+                r_lo = cav_h
+                r_hi = cav_h + wall_t
+                inv_rt2 = 1.0 / math.sqrt(2.0)
+                r_mid = 0.5 * (r_lo + r_hi)
+                key = (round(sx, 4), round(r_mid * inv_rt2, 4), "radial_45")
+                if key in seen_xy_face:
+                    continue
+                seen_xy_face.add(key)
+                holes.append(
+                    {
+                        "x": sx,
+                        "y": r_mid * inv_rt2,
+                        "d_nom": round(2.0 * r_maj, 4),
+                        "r_major": r_maj,
+                        "r_minor": 0.85 * r_maj,
+                        "z_lo": r_lo * inv_rt2,
+                        "z_hi": r_hi * inv_rt2,
+                        "r_wall_lo": r_lo,
+                        "r_wall_hi": r_hi,
+                        "face": "radial_45",
+                    }
+                )
+                break
+
+    # Rectangular waveguide broadwall cavity tuning tap positions when model carries cavity centers without screw solids
+    if model.filter_kind == "waveguide_iris" and not any(
+        not p.id.startswith("wg_cross_cap_probe_") and p.category == "tuning_screw" for p in model.parts
+    ):
+        a_wg = float(meta.get("a_mm", 22.86))
+        r_wg_tuner = round(min(1.5, max(0.25, 0.07 * a_wg)), 4)
+        wg_centers_xy = list(meta.get("cavity_centers_xy_mm") or ())
+        if not wg_centers_xy:
+            wg_centers_xy = [[float(xc), 0.0] for xc in (meta.get("cavity_x_centers_mm") or ())]
+        for c_xy in wg_centers_xy:
+            sx = float(c_xy[0])
+            sy = float(c_xy[1])
+            key = (round(sx, 4), round(sy, 4), "top")
+            if key in seen_xy_face:
+                continue
+            seen_xy_face.add(key)
+            holes.append(
+                {
+                    "x": sx,
+                    "y": sy,
+                    "d_nom": round(2.0 * r_wg_tuner, 4),
+                    "r_major": r_wg_tuner,
+                    "r_minor": 0.85 * r_wg_tuner,
+                    "z_lo": cav_h,
+                    "z_hi": cav_h + t_z_top,
+                    "face": "top",
+                }
+            )
     return holes
 
 
@@ -238,8 +379,98 @@ def _collect_port_bores(
     walls: dict[str, float],
 ) -> list[dict[str, float | str]]:
     """Extract machined housing wall mounting bores clipped strictly to the metal wall thickness."""
-    if model.filter_kind != "coaxial_cavity":
+    if _is_planar_or_siw_filter(model):
         return []
+    if model.filter_kind != "coaxial_cavity":
+        non_coax_bores: list[dict[str, float | str]] = []
+        meta = model.metadata
+        if model.filter_kind in _NON_COAX_COAXIAL_PORT_KINDS and meta.get("coax_feedthroughs"):
+            for ft in meta.get("coax_feedthroughs") or ():
+                if not isinstance(ft, dict):
+                    continue
+                xw = ft.get("x_wall") or [hbox_min[0], hbox_min[0] + float(meta.get("wall_thickness_mm", 2.0))]
+                r_b = float(ft.get("r_ptfe_mm", 1.0))
+                p_num = int(ft.get("port", len(non_coax_bores) + 1))
+                x0_b, x1_b = float(min(xw)), float(max(xw))
+                cy_b = float(ft.get("y_mm", 0.0))
+                cz_b = float(ft.get("z_mm", 0.0))
+                non_coax_bores.append(
+                    {
+                        "port": f"port{p_num}",
+                        "axis": "x",
+                        "wall_side": "-x" if 0.5 * (x0_b + x1_b) <= 0.5 * (hbox_min[0] + hbox_max[0]) else "+x",
+                        "cx": 0.5 * (x0_b + x1_b),
+                        "cy": cy_b,
+                        "cz": cz_b,
+                        "r_bore": r_b,
+                        "d_bore": round(2.0 * r_b, 4),
+                        "x0": x0_b,
+                        "x1": x1_b,
+                        "y0": cy_b - r_b,
+                        "y1": cy_b + r_b,
+                        "z0": cz_b - r_b,
+                        "z1": cz_b + r_b,
+                    }
+                )
+            if non_coax_bores:
+                return non_coax_bores
+        for part in model.parts:
+            pid_l = part.id.lower()
+            if not any(k in pid_l for k in ("ptfe", "insulator")) or "cross" in pid_l:
+                continue
+            for prim in part.primitives:
+                if isinstance(prim, AnnularCylinderPrimitive3D) and prim.r_outer > 1e-4:
+                    pmin, pmax = prim.bounds_mm
+                    r_b = float(prim.r_outer)
+                    non_coax_bores.append(
+                        {
+                            "port": part.id,
+                            "axis": str(prim.axis),
+                            "wall_side": "-x" if float(prim.center_start[0]) <= 0.5 * (hbox_min[0] + hbox_max[0]) else "+x",
+                            "cx": float(prim.center_start[0]),
+                            "cy": float(prim.center_start[1]),
+                            "cz": float(prim.center_start[2]),
+                            "r_bore": r_b,
+                            "d_bore": round(2.0 * r_b, 4),
+                            "x0": float(pmin[0]),
+                            "x1": float(pmax[0]),
+                            "y0": float(pmin[1]),
+                            "y1": float(pmax[1]),
+                            "z0": float(pmin[2]),
+                            "z1": float(pmax[2]),
+                        }
+                    )
+                    break
+        if non_coax_bores:
+            return non_coax_bores
+        for pspec in meta.get("port_specs") or ():
+            if not isinstance(pspec, dict):
+                continue
+            c_mm = pspec.get("center_mm")
+            if not isinstance(c_mm, (list, tuple)) or len(c_mm) < 3:
+                continue
+            r_b = float(pspec.get("diel_radius_mm") or pspec.get("radius_mm") or (0.5 * float(pspec.get("height_mm", 2.0))))
+            ax_p = str(pspec.get("axis", "x"))
+            sgn_p = float(pspec.get("sign", -1.0))
+            non_coax_bores.append(
+                {
+                    "port": str(pspec.get("name") or f"port{len(non_coax_bores) + 1}").lower(),
+                    "axis": ax_p,
+                    "wall_side": f"{'-' if sgn_p < 0 else '+'}{ax_p}",
+                    "cx": float(c_mm[0]),
+                    "cy": float(c_mm[1]),
+                    "cz": float(c_mm[2]),
+                    "r_bore": r_b,
+                    "d_bore": round(2.0 * r_b, 4),
+                    "x0": float(c_mm[0]),
+                    "x1": float(c_mm[0]),
+                    "y0": float(c_mm[1]) - r_b,
+                    "y1": float(c_mm[1]) + r_b,
+                    "z0": float(c_mm[2]) - r_b,
+                    "z1": float(c_mm[2]) + r_b,
+                }
+            )
+        return non_coax_bores
     ox0, oy0, oz0 = hbox_min
     ox1, oy1, oz1 = hbox_max
     ix0, ix1 = walls["ix0"], walls["ix1"]
@@ -370,6 +601,7 @@ def _emit_gb_threaded_holes_top(
     face_filter: str | None = None,
 ) -> None:
     """Draw GB/T 4459.1 internal threaded holes in end-on (XY) view, optionally filtered by top/bottom face."""
+    inv_rt2 = 1.0 / math.sqrt(2.0)
     for h in holes:
         face = str(h["face"])
         if face_filter is not None and face != face_filter:
@@ -378,6 +610,28 @@ def _emit_gb_threaded_holes_top(
         cy = float(h["y"]) + y_shift
         r_maj = float(h["r_major"])
         r_min = float(h["r_minor"])
+        if face == "radial_y":
+            y0 = float(h.get("r_wall_lo", cy - y_shift - r_maj)) + y_shift
+            y1 = float(h.get("r_wall_hi", cy - y_shift + r_maj)) + y_shift
+            ext = max(0.25, 0.35 * r_maj)
+            canvas.line("TUNING_SCREWS", cx - r_min, y0, cx - r_min, y1)
+            canvas.line("TUNING_SCREWS", cx + r_min, y0, cx + r_min, y1)
+            canvas.line("TUNING_SCREWS", cx - r_min, y0, cx + r_min, y0)
+            canvas.line("TUNING_SCREWS", cx - r_min, y1, cx + r_min, y1)
+            canvas.line("THREAD_MINOR", cx - r_maj, y0, cx - r_maj, y1)
+            canvas.line("THREAD_MINOR", cx + r_maj, y0, cx + r_maj, y1)
+            canvas.line("CENTERLINES", cx, y0 - ext, cx, y1 + ext)
+            continue
+        if face == "radial_45":
+            y0 = float(h.get("r_wall_lo", 0.0)) * inv_rt2 + y_shift
+            y1 = float(h.get("r_wall_hi", 0.0)) * inv_rt2 + y_shift
+            ext = max(0.20, 0.30 * r_maj)
+            canvas.line("TUNING_SCREWS", cx - r_min, y0, cx - r_min, y1)
+            canvas.line("TUNING_SCREWS", cx + r_min, y0, cx + r_min, y1)
+            canvas.line("THREAD_MINOR", cx - r_maj, y0, cx - r_maj, y1)
+            canvas.line("THREAD_MINOR", cx + r_maj, y0, cx + r_maj, y1)
+            canvas.line("CENTERLINES", cx, y0 - ext, cx, y1 + ext)
+            continue
         minor_layer = "TUNING_SCREWS" if (face_filter is not None or face == "top") else "HIDDEN"
         canvas.circle(minor_layer, cx, cy, r_min)
         canvas.arc("THREAD_MINOR", cx, cy, r_maj, 90.0, 360.0)
@@ -395,10 +649,20 @@ def _emit_gb_threaded_holes_section(
     x_left_mid: float,
 ) -> None:
     """Draw GB/T 4459.1 internal threaded holes in Front (A-A) and First-Angle Left (B-B) section views."""
+    inv_rt2 = 1.0 / math.sqrt(2.0)
     for h in holes_aa:
         sx = float(h["x"])
         r_maj = float(h["r_major"])
         r_min = float(h["r_minor"])
+        face = str(h["face"])
+        if face == "radial_y":
+            cz_y = y_front_base
+            canvas.circle("TUNING_SCREWS", sx, cz_y, r_min)
+            canvas.arc("THREAD_MINOR", sx, cz_y, r_maj, 90.0, 360.0)
+            ch = 1.35 * r_maj
+            canvas.line("CENTERLINES", sx - ch, cz_y, sx + ch, cz_y)
+            canvas.line("CENTERLINES", sx, cz_y - ch, sx, cz_y + ch)
+            continue
         z0 = y_front_base + float(h["z_lo"])
         z1 = y_front_base + float(h["z_hi"])
         ext = max(0.25, 0.35 * r_maj)
@@ -424,6 +688,64 @@ def _emit_gb_threaded_holes_section(
         if lkey in seen_left:
             continue
         seen_left.add(lkey)
+        if face == "radial_y":
+            r_lo = float(h.get("r_wall_lo", sy - r_maj))
+            r_hi = float(h.get("r_wall_hi", sy + r_maj))
+            xa, xb = sorted((_yz_x(x_left_mid, r_lo), _yz_x(x_left_mid, r_hi)))
+            cz_y = y_front_base
+            canvas.line("TUNING_SCREWS", xa, cz_y - r_min, xb, cz_y - r_min)
+            canvas.line("TUNING_SCREWS", xa, cz_y + r_min, xb, cz_y + r_min)
+            canvas.line("TUNING_SCREWS", xa, cz_y - r_min, xa, cz_y + r_min)
+            canvas.line("TUNING_SCREWS", xb, cz_y - r_min, xb, cz_y + r_min)
+            canvas.line("THREAD_MINOR", xa, cz_y - r_maj, xb, cz_y - r_maj)
+            canvas.line("THREAD_MINOR", xa, cz_y + r_maj, xb, cz_y + r_maj)
+            canvas.line("CENTERLINES", xa - ext, cz_y, xb + ext, cz_y)
+            continue
+        if face == "radial_45":
+            r_lo = float(h.get("r_wall_lo", 0.0))
+            r_hi = float(h.get("r_wall_hi", 0.0))
+            p0_x = x_left_mid - r_lo * inv_rt2
+            p0_y = y_front_base + r_lo * inv_rt2
+            p1_x = x_left_mid - r_hi * inv_rt2
+            p1_y = y_front_base + r_hi * inv_rt2
+            nx, ny = inv_rt2, inv_rt2
+            for sgn in (-1.0, 1.0):
+                canvas.line(
+                    "TUNING_SCREWS",
+                    p0_x + sgn * r_min * nx,
+                    p0_y + sgn * r_min * ny,
+                    p1_x + sgn * r_min * nx,
+                    p1_y + sgn * r_min * ny,
+                )
+                canvas.line(
+                    "THREAD_MINOR",
+                    p0_x + sgn * r_maj * nx,
+                    p0_y + sgn * r_maj * ny,
+                    p1_x + sgn * r_maj * nx,
+                    p1_y + sgn * r_maj * ny,
+                )
+            canvas.line(
+                "TUNING_SCREWS",
+                p0_x - r_min * nx,
+                p0_y - r_min * ny,
+                p0_x + r_min * nx,
+                p0_y + r_min * ny,
+            )
+            canvas.line(
+                "TUNING_SCREWS",
+                p1_x - r_min * nx,
+                p1_y - r_min * ny,
+                p1_x + r_min * nx,
+                p1_y + r_min * ny,
+            )
+            canvas.line(
+                "CENTERLINES",
+                x_left_mid - (r_lo - ext) * inv_rt2,
+                y_front_base + (r_lo - ext) * inv_rt2,
+                x_left_mid - (r_hi + ext) * inv_rt2,
+                y_front_base + (r_hi + ext) * inv_rt2,
+            )
+            continue
         lx = _yz_x(x_left_mid, sy)
         canvas.line("TUNING_SCREWS", lx - r_min, z0, lx - r_min, z1)
         canvas.line("TUNING_SCREWS", lx + r_min, z0, lx + r_min, z1)
@@ -681,6 +1003,16 @@ def _emit_plan_view_xy(
             )
         if machining_only and port_bores:
             _emit_port_bores_top(canvas, port_bores, y_shift=y_shift)
+    elif machining_only and model.filter_kind in _NON_COAX_3D_CAVITY_KINDS:
+        if threaded_holes:
+            _emit_gb_threaded_holes_top(
+                canvas,
+                threaded_holes,
+                y_shift=y_shift,
+                face_filter=hole_face_filter,
+            )
+        if model.filter_kind in _NON_COAX_COAXIAL_PORT_KINDS and port_bores:
+            _emit_port_bores_top(canvas, port_bores, y_shift=y_shift)
 
     n_ord = int(model.order)
     for part in model.parts:
@@ -714,10 +1046,22 @@ def _emit_plan_view_xy(
                 if (post_filter == "upright" and p2_inv) or (post_filter == "inverted" and not p2_inv):
                     continue
 
+        is_non_coax_tuner = (
+            machining_only
+            and model.filter_kind in _NON_COAX_3D_CAVITY_KINDS
+            and part.category == "tuning_screw"
+        )
         for prim in part.primitives:
-            if not prim.dxf_emit:
+            if machining_only and _is_external_hex_locknut_prim(part, prim):
                 continue
-            lyr = prim.dxf_layer
+            is_tuner_prim = is_non_coax_tuner or (
+                machining_only
+                and model.filter_kind in _NON_COAX_3D_CAVITY_KINDS
+                and str(getattr(prim, "dxf_layer", "")) == "TUNING_SCREWS"
+            )
+            if not prim.dxf_emit and not is_tuner_prim:
+                continue
+            lyr = "TUNING_SCREWS" if is_tuner_prim else prim.dxf_layer
             if isinstance(prim, BoxPrimitive3D):
                 canvas.closed_polyline(
                     lyr,
@@ -823,6 +1167,10 @@ def _project_primitive_xz(
                 cx_a = x_shift + float(prim.center_start[0])
                 canvas.line("HIDDEN", cx_a - prim.r_inner, y_base + pmin[2], cx_a - prim.r_inner, y_base + pmax[2])
                 canvas.line("HIDDEN", cx_a + prim.r_inner, y_base + pmin[2], cx_a + prim.r_inner, y_base + pmax[2])
+    elif isinstance(prim, OrientedPrismPrimitive3D) and prim.axis == "y":
+        ox, _oy, oz = prim.origin
+        pts_xz = tuple((x_shift + ox + v, y_base + oz + u) for u, v in prim.points_uv)
+        canvas.closed_polyline(layer, pts_xz)
     elif isinstance(prim, RevolvedProfilePrimitive3D) and prim.axis == "z":
         ox, _oy, oz = prim.origin
         mid_rw = prim.profile_rw[1:-1]
@@ -872,6 +1220,10 @@ def _project_primitive_yz(
                 ly_c = _yz_x(x_left_mid, float(prim.center_start[1]))
                 canvas.line("HIDDEN", ly_c - prim.r_inner, y_base + pmin[2], ly_c - prim.r_inner, y_base + pmax[2])
                 canvas.line("HIDDEN", ly_c + prim.r_inner, y_base + pmin[2], ly_c + prim.r_inner, y_base + pmax[2])
+    elif isinstance(prim, OrientedPrismPrimitive3D) and prim.axis == "x":
+        _ox, oy, oz = prim.origin
+        pts_yz = tuple((_yz_x(x_left_mid, oy + u), y_base + oz + v) for u, v in prim.points_uv)
+        canvas.closed_polyline(layer, pts_yz)
     elif isinstance(prim, RevolvedProfilePrimitive3D) and prim.axis == "z":
         _ox, oy, oz = prim.origin
         mid_rw = prim.profile_rw[1:-1]
@@ -947,11 +1299,35 @@ def _emit_machining_section_views(
     """Emit pure-machining A-A Front Section (XZ) & First-Angle B-B Left Section (YZ) with GB/T 4458.6 hatching."""
     meta = model.metadata
     if model.filter_kind != "coaxial_cavity":
+        if threaded_holes:
+            _emit_gb_threaded_holes_section(
+                canvas,
+                threaded_holes,
+                threaded_holes,
+                y_front_base=y_front_base,
+                x_left_mid=x_left_mid,
+            )
+        if model.filter_kind in _NON_COAX_COAXIAL_PORT_KINDS and port_bores:
+            _emit_port_bores_section(
+                canvas,
+                port_bores,
+                port_bores,
+                y_front_base=y_front_base,
+                x_left_mid=x_left_mid,
+            )
         for part in model.parts:
+            is_non_coax_tuner = part.category == "tuning_screw"
             for prim in part.primitives:
-                if not prim.dxf_emit:
+                if _is_external_hex_locknut_prim(part, prim):
                     continue
-                lyr = str(getattr(prim, "dxf_layer", "") or ("RESONATORS" if part.category == "resonator" else "OUTLINE"))
+                is_tuner_prim = is_non_coax_tuner or str(getattr(prim, "dxf_layer", "")) == "TUNING_SCREWS"
+                if not prim.dxf_emit and not is_tuner_prim:
+                    continue
+                lyr = (
+                    "TUNING_SCREWS"
+                    if is_tuner_prim
+                    else str(getattr(prim, "dxf_layer", "") or ("RESONATORS" if part.category == "resonator" else "OUTLINE"))
+                )
                 _project_primitive_xz(canvas, lyr, prim, y_front_base)
                 _project_primitive_yz(canvas, lyr, prim, x_left_mid, y_front_base)
         return
@@ -1455,6 +1831,198 @@ def _emit_resonator_coordinate_table(
     return y_bot
 
 
+def _emit_non_coax_machining_dimensions(
+    canvas: _DxfCanvas,
+    model: Filter3DModel,
+    *,
+    y_front_base: float,
+    x_left_mid: float,
+    port_bores: Sequence[dict[str, float | str]],
+    hbox_min: tuple[float, float, float],
+    hbox_max: tuple[float, float, float],
+    txt_h: float,
+) -> tuple[float, float, float, float]:
+    """Emit GB/T overall envelope + cavity/iris/port DIMENSIONS entities for _NON_COAX_3D_CAVITY_KINDS."""
+    meta = model.metadata
+    ox0, oy0, oz0 = hbox_min
+    ox1, oy1, oz1 = hbox_max
+    dim_h = max(0.34, 0.72 * txt_h)
+    tier1 = max(1.30, 2.8 * dim_h)
+    tier2 = tier1 + max(1.30, 2.7 * dim_h)
+    top_y = y_front_base + oz1
+    bot_y = y_front_base + oz0
+    bx_outer_l = _yz_x(x_left_mid, oy1)
+    bx_outer_r = _yz_x(x_left_mid, oy0)
+
+    # 1. Overall X, Z (Front XZ) and Y (Left YZ) envelope linear dimensions
+    if meta.get("inner_x_min_mm") is not None and meta.get("inner_x_max_mm") is not None:
+        ix0_nc = float(meta["inner_x_min_mm"])
+        ix1_nc = float(meta["inner_x_max_mm"])
+        if ox0 + 1e-4 < ix0_nc < ix1_nc < ox1 - 1e-4:
+            canvas.dim_horizontal(ix0_nc, ix1_nc, top_y, top_y + tier1, _fmt_mm(ix1_nc - ix0_nc), txt_h=dim_h)
+    canvas.dim_horizontal(ox0, ox1, top_y, top_y + tier2, _fmt_mm(ox1 - ox0), txt_h=dim_h)
+
+    if model.filter_kind == "waveguide_circular":
+        r_in_wg = float(meta.get("radius_mm", 0.0))
+        if r_in_wg > 1e-4:
+            canvas.dim_vertical(
+                y_front_base - r_in_wg,
+                y_front_base + r_in_wg,
+                ox1,
+                ox1 + tier1,
+                f"Ø{_fmt_mm(2.0 * r_in_wg)}",
+                txt_h=dim_h,
+            )
+    else:
+        inner_h = float(
+            meta.get("b_mm")
+            if model.filter_kind == "waveguide_iris"
+            else meta.get("cavity_height_mm", 0.0)
+        )
+        if 1e-4 < inner_h < (oz1 - oz0) - 1e-4:
+            canvas.dim_vertical(
+                y_front_base + 0.0,
+                y_front_base + inner_h,
+                ox1,
+                ox1 + tier1,
+                _fmt_mm(inner_h),
+                txt_h=dim_h,
+            )
+    canvas.dim_vertical(bot_y, top_y, ox1, ox1 + tier2, _fmt_mm(oz1 - oz0), txt_h=dim_h)
+
+    # 2. Inner cavity / waveguide aperture / bus width in YZ Left View
+    x_bb_max = bx_outer_r
+    if model.filter_kind == "waveguide_iris":
+        a_wg = float(meta.get("a_mm", 0.0))
+        if a_wg > 1e-4 and str(meta.get("layout", "")) != "u_folded":
+            canvas.dim_horizontal(
+                _yz_x(x_left_mid, 0.5 * a_wg),
+                _yz_x(x_left_mid, -0.5 * a_wg),
+                top_y,
+                top_y + tier1,
+                _fmt_mm(a_wg),
+                txt_h=dim_h,
+            )
+    elif model.filter_kind == "waveguide_circular":
+        r_in_wg = float(meta.get("radius_mm", 0.0))
+        if r_in_wg > 1e-4:
+            canvas.dim_horizontal(
+                _yz_x(x_left_mid, r_in_wg),
+                _yz_x(x_left_mid, -r_in_wg),
+                top_y,
+                top_y + tier1,
+                f"Ø{_fmt_mm(2.0 * r_in_wg)}",
+                txt_h=dim_h,
+            )
+    elif model.filter_kind == "dielectric_resonator":
+        cw_dr = float(meta.get("cavity_width_mm", 0.0))
+        if cw_dr > 1e-4 and str(meta.get("layout", "")) != "u_folded":
+            canvas.dim_horizontal(
+                _yz_x(x_left_mid, 0.5 * cw_dr),
+                _yz_x(x_left_mid, -0.5 * cw_dr),
+                top_y,
+                top_y + tier1,
+                _fmt_mm(cw_dr),
+                txt_h=dim_h,
+            )
+    elif model.filter_kind == "bandstop_notch":
+        bw_bs = float(meta.get("bus_width_mm", 0.0))
+        if bw_bs > 1e-4:
+            canvas.dim_horizontal(
+                _yz_x(x_left_mid, 0.5 * bw_bs),
+                _yz_x(x_left_mid, -0.5 * bw_bs),
+                top_y,
+                top_y + tier1,
+                _fmt_mm(bw_bs),
+                txt_h=dim_h,
+            )
+    canvas.dim_horizontal(bx_outer_l, bx_outer_r, top_y, top_y + tier2, _fmt_mm(oy1 - oy0), txt_h=dim_h)
+
+    # 3. Port bore / waveport callout leader on left of Front View
+    x_port_bores = [b for b in port_bores if str(b.get("axis", "")) == "x"]
+    if model.filter_kind in _NON_COAX_COAXIAL_PORT_KINDS and x_port_bores:
+        b0 = x_port_bores[0]
+        pz = float(b0["cz"])
+        d_b = float(b0["d_bore"])
+        r_b = float(b0["r_bore"])
+        if pz > 1e-4:
+            canvas.dim_vertical(y_front_base + 0.0, y_front_base + pz, ox0, ox0 - tier1, _fmt_mm(pz), txt_h=dim_h)
+        canvas.leader(
+            float(b0["x0"]),
+            y_front_base + pz + r_b,
+            ox0 - tier2 - 1.5 * dim_h,
+            top_y - 0.35 * dim_h,
+            f"{len(x_port_bores)}x Ø{_fmt_mm(d_b)} 端口馈通孔",
+            txt_h=dim_h,
+        )
+    elif model.filter_kind == "waveguide_iris":
+        a_wg = float(meta.get("a_mm", 0.0))
+        b_wg = float(meta.get("b_mm", 0.0))
+        if a_wg > 1e-4 and b_wg > 1e-4:
+            canvas.leader(
+                ox0,
+                y_front_base + 0.5 * b_wg,
+                ox0 - tier1 - 1.2 * dim_h,
+                top_y - 0.35 * dim_h,
+                f"波导口 {_fmt_mm(a_wg)}x{_fmt_mm(b_wg)}",
+                txt_h=dim_h,
+            )
+    elif model.filter_kind == "waveguide_circular":
+        r_in_wg = float(meta.get("radius_mm", 0.0))
+        if r_in_wg > 1e-4:
+            canvas.leader(
+                ox0,
+                y_front_base + r_in_wg,
+                ox0 - tier1 - 1.2 * dim_h,
+                top_y - 0.35 * dim_h,
+                f"圆波导口 Ø{_fmt_mm(2.0 * r_in_wg)}",
+                txt_h=dim_h,
+            )
+
+    # 4. Iris / cavity feature summary note beneath YZ Left View
+    iris_note = ""
+    if model.filter_kind in ("waveguide_iris", "dielectric_resonator", "bandstop_notch"):
+        iws = [float(v) for v in (meta.get("iris_widths_mm") or ()) if float(v) > 1e-4]
+        if iws:
+            iris_note = f"耦合窗宽 W={ '/'.join(_fmt_mm(v) for v in iws[:5]) } mm"
+    elif model.filter_kind == "waveguide_circular":
+        ids = [float(v) for v in (meta.get("iris_diameters_mm") or ()) if float(v) > 1e-4]
+        if ids:
+            iris_note = f"膜片孔径 Ø={ '/'.join(_fmt_mm(v) for v in ids[:5]) } mm"
+    elif model.filter_kind == "diplexer_manifold":
+        iris_note = f"双通道阶数 N_lo={meta.get('low_order', '')} / N_hi={meta.get('high_order', '')}"
+    y_bb_note = bot_y - 1.85 * dim_h
+    if iris_note:
+        x_note_max = canvas.text("DIMENSIONS", bx_outer_l, y_bb_note, dim_h, iris_note, h_align="left")
+        x_bb_max = max(x_bb_max, x_note_max)
+
+    # 5. Inter-cavity center pitch / cavity length linear dimension below XY Plan View
+    raw_xs: list[float] = []
+    if isinstance(meta.get("cavity_x_centers_mm"), (list, tuple)):
+        raw_xs = [float(v) for v in meta["cavity_x_centers_mm"]]
+    elif isinstance(meta.get("cavity_centers_x_mm"), (list, tuple)):
+        raw_xs = [float(v) for v in meta["cavity_centers_x_mm"]]
+    elif isinstance(meta.get("cavity_centers_xy_mm"), (list, tuple)):
+        raw_xs = [float(c[0]) for c in meta["cavity_centers_xy_mm"] if isinstance(c, (list, tuple)) and len(c) >= 2]
+    xs_unique = sorted({round(v, 4) for v in raw_xs})
+    low_y_plan = oy0 - 1.4 * txt_h
+    if len(xs_unique) >= 2:
+        y_dim_p = oy0 - tier1
+        canvas.dim_horizontal(
+            xs_unique[0],
+            xs_unique[1],
+            oy0,
+            y_dim_p,
+            _fmt_mm(xs_unique[1] - xs_unique[0]),
+            txt_h=dim_h,
+            text_above=False,
+        )
+        low_y_plan = y_dim_p - 1.85 * dim_h
+
+    y_front_title_max = min(bot_y - 2.6 * txt_h, y_bb_note - 1.85 * txt_h)
+    return low_y_plan, y_front_title_max, x_bb_max, oy0 - 1.4 * txt_h
+
+
 def _emit_machining_dimensions(
     canvas: _DxfCanvas,
     model: Filter3DModel,
@@ -1478,6 +2046,17 @@ def _emit_machining_dimensions(
     Returns ``(low_y_after_dims, y_front_title_max, x_bb_max, y_bb_cut_bot)``.
     """
     if model.filter_kind != "coaxial_cavity":
+        if model.filter_kind in _NON_COAX_3D_CAVITY_KINDS:
+            return _emit_non_coax_machining_dimensions(
+                canvas,
+                model,
+                y_front_base=y_front_base,
+                x_left_mid=x_left_mid,
+                port_bores=port_bores,
+                hbox_min=hbox_min,
+                hbox_max=hbox_max,
+                txt_h=txt_h,
+            )
         return (
             hbox_min[1] - 2.0 * txt_h,
             y_front_base + hbox_min[2] - 2.0 * txt_h,
@@ -1998,7 +2577,7 @@ def export_dxf_string(
     if not isinstance(model, Filter3DModel) or not model.parts:
         raise ValueError("model must be a non-empty Filter3DModel.")
 
-    if three_view and is_planar_pcb_model(model):
+    if _is_planar_or_siw_filter(model):
         from bridge_em.dxf_pcb import export_planar_siw_dxf_string
 
         return export_planar_siw_dxf_string(model)
@@ -2011,7 +2590,7 @@ def export_dxf_string(
 
     split_plane, split_side = _resolve_split_plane(model)
     threaded_holes = _collect_threaded_holes(model)
-    port_bores = _collect_port_bores(model, hbox_min, hbox_max, walls) if walls else []
+    port_bores = _collect_port_bores(model, hbox_min, hbox_max, walls)
     inverted_indices = _collect_inverted_indices(model)
     split_upper_lower = bool(three_view and model.filter_kind == "coaxial_cavity" and inverted_indices)
 

@@ -85,7 +85,7 @@ export const Planar2DBlueprintViewer = memo(function Planar2DBlueprintViewer({
   }, [payload])
 
   const closeFullscreen = useCallback(() => setFullscreenOpen(false), [])
-  useDialogFocusTrap(fullscreenOpen, fsModalRef, closeFullscreen)
+  useDialogFocusTrap(Boolean(fullscreenOpen && svgBlobUrl), fsModalRef, closeFullscreen)
 
   const openFullscreen = () => {
     setFsFitMode(true)

@@ -208,9 +208,6 @@ export const SpecPanel = memo(function SpecPanel({
   const [newTzImag, setNewTzImag] = useState(1.5)
   const [tzHint, setTzHint] = useState<string | null>(null)
 
-  const closePeekDrawer = useCallback(() => setSpecPeekOpen(false), [setSpecPeekOpen])
-  useDialogFocusTrap(specCollapsed && specPeekOpen, peekDrawerRef, closePeekDrawer)
-
   useEffect(() => {
     let scrollTimer: number | null = null
     const handleFocusMasks = () => {
@@ -252,6 +249,23 @@ export const SpecPanel = memo(function SpecPanel({
   const [editStop, setEditStop] = useState('')
   const [editLimit, setEditLimit] = useState('')
   const [editErr, setEditErr] = useState<string | null>(null)
+
+  const closePeekDrawer = useCallback(() => {
+    if (editingMaskId !== null) {
+      setEditingMaskId(null)
+      setEditErr(null)
+      return
+    }
+    setSpecPeekOpen(false)
+  }, [editingMaskId, setSpecPeekOpen])
+  useDialogFocusTrap(specCollapsed && specPeekOpen, peekDrawerRef, closePeekDrawer)
+
+  useEffect(() => {
+    if (!specPeekOpen && editingMaskId !== null) {
+      setEditingMaskId(null)
+      setEditErr(null)
+    }
+  }, [specPeekOpen, editingMaskId])
 
   useEffect(() => {
     setMaskStart(String(Math.round(mapNormalizedOmegaToMhz(spec, 1.45))))
@@ -681,6 +695,9 @@ export const SpecPanel = memo(function SpecPanel({
                   <option value="box">Box 盒型 (偶阶 N≥4)</option>
                   <option value="extended_box">Ext. Box (偶阶 N≥6)</option>
                   <option value="cul_de_sac">Cul-de-Sac (偶阶 N≥4)</option>
+                  {spec.topology === 'custom' && (
+                    <option value="custom">Custom 自定义稀疏拓扑</option>
+                  )}
                 </select>
               </div>
               {topoConstraint && (
@@ -1024,6 +1041,8 @@ export const SpecPanel = memo(function SpecPanel({
                           e.preventDefault()
                           commitEditMask()
                         } else if (e.key === 'Escape') {
+                          e.preventDefault()
+                          e.stopPropagation()
                           setEditingMaskId(null)
                           setEditErr(null)
                         }

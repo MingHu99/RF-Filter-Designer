@@ -21,6 +21,7 @@ from app.core.matrix import CouplingMatrix, shift_matrix
 from app.core.response import (
     FilterMode,
     SimulationResult,
+    _solve_linear_batch_safe,
     bandpass_to_lowpass_omega,
     simulate_coupling_matrix,
     solve_port_columns_schur_eigh,
@@ -569,7 +570,7 @@ def run_monte_carlo(
 
             rhs = np.zeros((bs, num_f, n2, 1), dtype=np.complex128)
             rhs[:, :, 0, 0] = 1.0
-            sol = np.linalg.solve(a_chunk, rhs)[:, :, :, 0]
+            sol = _solve_linear_batch_safe(a_chunk, rhs, diag_idx)[:, :, :, 0]
 
             s11 = 1.0 + 2j * sol[:, :, 0]
             s21 = -2j * sol[:, :, n2 - 1]
@@ -623,6 +624,14 @@ def compute_power_handling(
     cavity_impedance_ohm: float = 75.0,
     ambient_pressure_torr: float = 760.0,
     edge_enhancement_beta: float = 1.35,
+    filter_kind: str = "coaxial_cavity",
+    waveguide_a_mm: float | None = None,
+    waveguide_b_mm: float | None = None,
+    cavity_length_mm: float | None = None,
+    radius_mm: float | None = None,
+    top_diel_thickness_mm: float = 0.0,
+    top_diel_er: float = 1.0,
+    substrate_er: float = 1.0,
 ) -> PowerHandlingResult:
     """Compute per-resonator stored energy and normalized peak voltage distribution.
 
@@ -676,7 +685,7 @@ def compute_power_handling(
         rhs = np.zeros((num_points, n2, 2), dtype=np.complex128)
         rhs[:, 0, 0] = 1.0
         rhs[:, n2 - 1, 1] = 1.0
-        sol = np.linalg.solve(a_batch, rhs)
+        sol = _solve_linear_batch_safe(a_batch, rhs, diag_idx)
         v_nodes_s = sol[:, 1 : n + 1, 0]
         v_nodes_l = sol[:, 1 : n + 1, 1]
 
@@ -701,17 +710,52 @@ def compute_power_handling(
     # Relative power handling factor ~ 1 / max_v^2 (normalized to single resonator baseline)
     power_factor = 1.0 / max(max_v * max_v, 1e-12)
 
-    # Field-level RF breakdown (Paschen air ionization) & vacuum multipactor check (Wave E2):
-    # For a quarter-wave TEM coaxial resonator of characteristic impedance Z_cav:
-    #   W_max(1W) = (pi / 8) * V_open^2 / (omega_0 * Z_cav)  =>  V_open(1W) = sqrt(8 * omega_0 * Z_cav * W_max / pi)
+    # Field-level RF breakdown (Paschen air ionization) & vacuum multipactor check (Wave E2 + v0.2 multi-family):
     gap_mm = max(0.05, float(resonator_gap_mm))
     z_cav = max(10.0, float(cavity_impedance_ohm))
     p_torr = max(0.0, float(ambient_pressure_torr))
     beta = max(1.0, float(edge_enhancement_beta))
     w_max_j = float(peak_e[worst_idx]) * 1e-9
     omega0 = 2.0 * math.pi * float(center_freq_mhz) * 1e6
-    v_open_1w = math.sqrt(max(1e-18, (8.0 * omega0 * z_cav * w_max_j) / math.pi))
-    e_peak_1w = beta * v_open_1w / (gap_mm * 1e-3)
+    eps0 = 8.854187817e-12
+    c0_mm_mhz = 299_792.458
+
+    fk = str(filter_kind or "coaxial_cavity")
+    if fk == "waveguide_iris":
+        # Rectangular waveguide TE101 cavity: W = (1/8) * eps0 * E0^2 * a * b * L
+        a_m = (float(waveguide_a_mm) if waveguide_a_mm else (c0_mm_mhz / (2.0 * 0.68 * center_freq_mhz))) * 1e-3
+        b_m = (float(waveguide_b_mm) if waveguide_b_mm else (0.45 * a_m * 1e3)) * 1e-3
+        l_m = (float(cavity_length_mm) if cavity_length_mm else (0.65 * (c0_mm_mhz / center_freq_mhz))) * 1e-3
+        gap_mm = max(0.05, b_m * 1e3)
+        e0_1w = math.sqrt(max(1e-18, (8.0 * w_max_j) / max(1e-18, eps0 * a_m * b_m * l_m)))
+        e_peak_1w = beta * e0_1w
+        v_open_1w = e0_1w * b_m
+    elif fk == "waveguide_circular":
+        # Circular waveguide TE111 cavity: W = (pi/4) * eps0 * E0^2 * R^2 * L * (1 - 1/p'11^2) * J1(p'11)^2
+        # (pi/4) * (1 - 1/1.8412^2) * 0.5819^2 ≈ 0.1872
+        r_m = (float(radius_mm) if radius_mm else (1.8412 * c0_mm_mhz / (2.0 * math.pi * (center_freq_mhz / 1.25)))) * 1e-3
+        l_m = (float(cavity_length_mm) if cavity_length_mm else (0.65 * (c0_mm_mhz / center_freq_mhz))) * 1e-3
+        gap_mm = max(0.05, 2.0 * r_m * 1e3)
+        e0_1w = math.sqrt(max(1e-18, w_max_j / max(1e-18, 0.1872 * eps0 * (r_m**2) * l_m)))
+        e_peak_1w = beta * e0_1w
+        v_open_1w = e0_1w * (2.0 * r_m)
+    else:
+        # Quarter-wave TEM coaxial resonator (or planar/SIW/DR equivalent) of impedance Z_cav:
+        #   W_max(1W) = (pi / 8) * V_open^2 / (omega_0 * Z_cav)
+        v_open_1w = math.sqrt(max(1e-18, (8.0 * omega0 * z_cav * w_max_j) / math.pi))
+        v_mp_1w = v_open_1w
+        td_t = max(0.0, float(top_diel_thickness_mm))
+        td_er = max(1.0, float(top_diel_er))
+        if fk == "coaxial_cavity" and td_t > 1e-4 and td_er > 1.05:
+            # Series-capacitor voltage division across residual air gap + top ceramic ring:
+            # E_air = V_open / (g_air + t_diel / er_diel), V_air = V_open * (g_air / eff_gap)
+            g_air_mm = max(0.05, gap_mm - td_t)
+            eff_gap_mm = g_air_mm + td_t / td_er
+            e_peak_1w = beta * v_open_1w / (eff_gap_mm * 1e-3)
+            v_mp_1w = v_open_1w * (g_air_mm / eff_gap_mm)
+            gap_mm = g_air_mm
+        else:
+            e_peak_1w = beta * v_open_1w / (gap_mm * 1e-3)
 
     # Paschen air ionization curve: Peek high-pressure right branch (p*d >= 0.57 Torr*cm)
     # and steep left-branch rise in low-pressure / vacuum regimes where multipactor governs.
@@ -726,6 +770,11 @@ def compute_power_handling(
         e_bd_min = 3.0e6 * p_atm_min * (1.0 + 0.30 / math.sqrt(max(1e-4, p_atm_min * d_cm)))
         # Left of Paschen minimum: mean free path exceeds gap, suppressing Townsend air ionization
         e_bd_air = min(1.0e9, e_bd_min * (pd_min / max(pd_torr_cm, 1e-5)) ** 1.5)
+    # For SIW cavities filled with solid dielectric substrate (no air gap between metal planes),
+    # breakdown occurs inside the PTFE/ceramic substrate (~15 MV/m), whereas open microstrip gaps
+    # still suffer surface air flashover at ~3 MV/m (so air limit remains governing).
+    if fk == "siw_cavity" and float(substrate_er) > 1.2:
+        e_bd_air = max(e_bd_air, 1.5e7)
     p_bd_air_w = (e_bd_air / max(e_peak_1w, 1e-9)) ** 2
 
     # Vacuum multipactor susceptibility (Hatch-Williams silver/copper band: 0.7 <= f_GHz * d_mm <= 12.0)
@@ -733,7 +782,8 @@ def compute_power_handling(
     fd_ghz_mm = f_ghz * gap_mm
     mp_susceptible = 0.7 <= fd_ghz_mm <= 12.0
     v_mp_thresh = 120.0 * (max(0.5, fd_ghz_mm) ** 1.35)
-    p_mp_w = (v_mp_thresh / max(v_open_1w, 1e-9)) ** 2
+    v_mp_eff = locals().get("v_mp_1w", v_open_1w)
+    p_mp_w = (v_mp_thresh / max(v_mp_eff, 1e-9)) ** 2
 
     return PowerHandlingResult(
         freq_mhz=f_arr,
@@ -769,6 +819,11 @@ def compute_thermal_drift(
     filter_type: FilterMode = "bandpass",
     tcr_per_c: float = 0.0,
     material_id: str | None = None,
+    filter_kind: str = "coaxial_cavity",
+    ceramic_tau_f_ppm_per_c: float | None = None,
+    top_diel_enabled: bool = False,
+    top_diel_tce_ppm_per_c: float | None = None,
+    top_diel_loading_fraction: float = 0.35,
 ) -> ThermalDriftResult:
     """Simulate cavity thermal expansion frequency shift (df = -f0*CTE*dT) and optional Q_u(T) drift."""
     if filter_type != "bandpass":
@@ -815,7 +870,17 @@ def compute_thermal_drift(
         elif shifted_unloaded_q is not None:
             shifted_unloaded_q = shifted_unloaded_q * q_scale_factor
 
-    freq_shift_mhz = -center_freq_mhz * (cte_ppm_per_c * 1e-6) * delta_temp_c
+    eff_cte_ppm = float(cte_ppm_per_c)
+    if filter_kind == "dielectric_resonator" and ceramic_tau_f_ppm_per_c is not None:
+        # DR composite frequency temperature coefficient: df/f = (tau_f_ceramic - 0.12*CTE_housing) * dT
+        # Expressed as effective positive CTE equivalent (-df/(f*dT)):
+        eff_cte_ppm = -float(ceramic_tau_f_ppm_per_c) + 0.12 * float(cte_ppm_per_c)
+    elif filter_kind == "coaxial_cavity" and top_diel_enabled and top_diel_tce_ppm_per_c is not None:
+        # Top-dielectric ring loading: df/f = -(CTE_metal + 0.5 * loading_frac * TCE_er) * dT
+        frac = max(0.0, min(1.0, float(top_diel_loading_fraction)))
+        eff_cte_ppm = float(cte_ppm_per_c) + 0.5 * frac * float(top_diel_tce_ppm_per_c)
+
+    freq_shift_mhz = -center_freq_mhz * (eff_cte_ppm * 1e-6) * delta_temp_c
     # Shifting cavity resonant frequency by +df shifts normalized self-coupling by -2*df/BW
     delta_omega = -2.0 * freq_shift_mhz / bandwidth_mhz
 
@@ -844,7 +909,7 @@ def compute_thermal_drift(
     sh_il = float(-np.min(shifted.s21_db[pb_mask])) if np.any(pb_mask) else 0.0
 
     return ThermalDriftResult(
-        cte_ppm_per_c=cte_ppm_per_c,
+        cte_ppm_per_c=round(eff_cte_ppm, 4),
         delta_temp_c=delta_temp_c,
         freq_shift_mhz=freq_shift_mhz,
         delta_omega=delta_omega,
@@ -981,11 +1046,17 @@ def run_cnc_tolerance_analysis(
     )
     sigma_coup_pct = fallback_rel * 100.0
 
+    k_samples = int(num_samples)
+    if k_samples < 1:
+        raise ValueError("num_samples must be >= 1.")
+
     num_f = 121
     span_factor = 2.4
+    f_start = max(1e-3, center_freq_mhz - 0.5 * span_factor * bandwidth_mhz)
+    f_stop = max(f_start + 1e-3, center_freq_mhz + 0.5 * span_factor * bandwidth_mhz)
     freq_mhz = np.linspace(
-        center_freq_mhz - 0.5 * span_factor * bandwidth_mhz,
-        center_freq_mhz + 0.5 * span_factor * bandwidth_mhz,
+        f_start,
+        f_stop,
         num_f,
         dtype=np.float64,
     )
@@ -995,7 +1066,6 @@ def run_cnc_tolerance_analysis(
 
     # Vectorized per-cavity & per-iris geometry-tied Monte Carlo
     rng = np.random.default_rng(int(seed))
-    k_samples = int(num_samples)
     m_stack = np.broadcast_to(m_base[None, :, :], (k_samples, n + 2, n + 2)).copy()
 
     # 1) Independent per-cavity rod length scatter -> diagonal M_{kk} = -2 * df_k / BW
@@ -1046,10 +1116,11 @@ def run_cnc_tolerance_analysis(
         s21_db_all = np.empty((k_samples, num_f), dtype=np.float64)
         base_diag = -1j * r_diag
         idx_d = np.arange(n + 2)
+        res_idx_d = np.arange(1, n + 1)
         for f_idx, w_val in enumerate(omega):
             a_mat = m_stack.astype(np.complex128)
             a_mat[:, idx_d, idx_d] += w_val * u_diag + base_diag
-            sol = np.linalg.solve(a_mat, rhs)[:, :, 0]
+            sol = _solve_linear_batch_safe(a_mat, rhs, res_idx_d)[:, :, 0]
             s11 = 1.0 + 2j * sol[:, 0]
             s21 = -2j * sol[:, -1]
             s11_db_all[:, f_idx] = 20.0 * np.log10(np.maximum(np.abs(s11), floor))
@@ -1095,6 +1166,8 @@ def run_cnc_tolerance_analysis(
     for i in range(n):
         rod_l = rods[i]
         sd_d = float(tuning_screw_diameters_mm[i])
+        if not (math.isfinite(sd_d) and sd_d > 0.0):
+            raise ValueError(f"tuning_screw_diameters_mm[{i}] must be finite and strictly positive, got {sd_d}.")
         sd_nom = max(0.0, float(tuning_screw_depths_mm[i]))
         gap_mm = max(0.12, float(cavity_height_mm) - rod_l)
         spec_lbl, pitch_mm = metric_screw_pitch_mm(sd_d)

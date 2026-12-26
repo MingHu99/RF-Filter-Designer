@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObjec
 import { extractApiError } from '../../lib/apiClient'
 import { downloadTextBlob } from '../../lib/download'
 import { buildHfssComVariables } from '../../lib/payloads/hfssSyncVars'
+import { serializeTopDielectricPayload } from '../../lib/payloads/coaxDielectric'
 import {
   isPlanarLpfKind,
   resolveEffectivePlanarFreqs,
@@ -129,10 +130,15 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
     setErr,
   } = args
 
+  const activeStage = useFilterStore((s) => s.activeStage)
   const [scriptText, setScriptText] = useState<string | null>(null)
   const [scriptTitle, setScriptTitle] = useState<string>('')
   const [scriptFilename, setScriptFilename] = useState<string>('hfss_filter.py')
   const [scriptCopied, setScriptCopied] = useState<boolean>(false)
+
+  useEffect(() => {
+    setScriptText(null)
+  }, [filterKind, spec.order, spec.center_freq_mhz, spec.bandwidth_mhz, activeStage])
   const [hfssInstalls, setHfssInstalls] = useState<HfssInstallationInfo[]>([])
   const [selectedHfssVer, setSelectedHfssVer] = useState<string>('auto')
   const [customHfssExe, setCustomHfssExe] = useState<string>('')
@@ -154,6 +160,9 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
   const [autoAsmBusy, setAutoAsmBusy] = useState<boolean>(false)
   const [autoAsmStopping, setAutoAsmStopping] = useState<boolean>(false)
   const [autoAsmJob, setAutoAsmJob] = useState<CoaxAutoAsmJobState | null>(null)
+  const [hfssCancelling, setHfssCancelling] = useState<boolean>(false)
+  const [autoAsmS2pBusy, setAutoAsmS2pBusy] = useState<boolean>(false)
+  const [autoAsmWritebackBusy, setAutoAsmWritebackBusy] = useState<boolean>(false)
   const [cncTolBusy, setCncTolBusy] = useState<boolean>(false)
   const cadExportBusyRef = useRef<boolean>(false)
   const bomExportBusyRef = useRef<boolean>(false)
@@ -420,8 +429,9 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
     }
   }, [autoAsmJobId, autoAsmCurState, autoAsmTerminal, clearStageStale])
 
-  // Keep global top-bar HFSS status pill synchronized
+  // Keep global top-bar HFSS status pill synchronized (owned exclusively by coaxial family)
   useEffect(() => {
+    if (cavityConfig.filterKind !== 'coaxial_cavity') return
     const runningVer = hfssInstalls.find((i) => i.running)?.version ?? hfssInstalls[0]?.version ?? ''
     const asmState = String(
       autoAsmJob?.stage ?? autoAsmJob?.state ?? autoAsmJob?.status ?? '',
@@ -450,7 +460,7 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
                   ? '已连接'
                   : '就绪'
     setHfssPillStatus({ stage, version: runningVer, label })
-  }, [hfssInstalls, hfssLaunching, hfssJob, autoAsmJob, hasLiveTuneOverrides, setHfssPillStatus])
+  }, [cavityConfig.filterKind, hfssInstalls, hfssLaunching, hfssJob, autoAsmJob, hasLiveTuneOverrides, setHfssPillStatus])
 
   useEffect(() => {
     useFilterStore.getState().setCoaxAutoAsmSummary(
@@ -588,13 +598,13 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
         setScriptFilename(generatedName)
         setScriptText(generatedBody)
       }
-      if ((filterKind !== 'coaxial_cavity' || solver === 'pyaedt') && generatedBody) {
+      if (generatedBody) {
         downloadTextBlob(generatedName, generatedBody, 'text/plain;charset=utf-8')
         notify(
           'success',
           `已导出 ${generatedName}`,
-          solver === 'pyaedt' && filterKind === 'coaxial_cavity'
-            ? '已触发 HFSS pyAEDT 脚本下载并同步生成预览'
+          filterKind === 'coaxial_cavity'
+            ? `已触发 ${solver.toUpperCase()} 脚本下载并同步生成预览`
             : undefined,
         )
       }
@@ -960,13 +970,7 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
       const content = (fmt === 'html' ? env.data.html : env.data.markdown) as string
       const filename = (fmt === 'html' ? env.data.filename_html : env.data.filename_md) as string
       const mime = fmt === 'html' ? 'text/html;charset=utf-8' : 'text/markdown;charset=utf-8'
-      const blob = new Blob([content], { type: mime })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = filename
-      a.click()
-      URL.revokeObjectURL(url)
+      downloadTextBlob(content, filename, mime)
     } catch (e) {
       setErr(e instanceof Error ? e.message : '导出 Auto-ASM 验收报告失败')
     }
@@ -978,7 +982,9 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
     setErr(null)
     try {
       const order = refMatrix.length - 2
-      const bd = autoAsmJob?.best_design as Record<string, unknown> | undefined
+      const currentSpecSig = computeCoaxSpecSig(spec, cavityConfig)
+      const validAutoAsm = autoAsmJob?.originSig === currentSpecSig
+      const bd = validAutoAsm ? (autoAsmJob?.best_design as Record<string, unknown> | undefined) : undefined
       const smDesign = smData?.final_design as Record<string, unknown> | undefined
       const bdRods = Array.isArray(bd?.rod_lengths_mm) ? (bd.rod_lengths_mm as number[]) : null
       const bdScrews = Array.isArray(bd?.screw_depths_mm) ? (bd.screw_depths_mm as number[]) : null
@@ -1016,6 +1022,15 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
             : smIrises && smIrises.length === order - 1
               ? smIrises
               : effectiveIrisWidths
+      const scalarSpecQu =
+        typeof spec.unloaded_q === 'number' && Number.isFinite(spec.unloaded_q)
+          ? spec.unloaded_q
+          : Array.isArray(spec.unloaded_q) && spec.unloaded_q.length > 0
+            ? (() => {
+                const pos = spec.unloaded_q.filter((q) => typeof q === 'number' && Number.isFinite(q) && q > 0)
+                return pos.length > 0 ? pos.length / pos.reduce((acc, q) => acc + 1 / q, 0) : null
+              })()
+            : null
       const res = await fetch('/api/v1/analyze/cnc-tolerance', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1025,6 +1040,7 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
           center_freq_mhz: spec.center_freq_mhz,
           bandwidth_mhz: spec.bandwidth_mhz,
           rod_lengths_mm: rodLens,
+          rod_diameter_mm: cavityConfig.rodDiameterMm,
           cavity_height_mm: cavH,
           tuning_screw_diameters_mm: effectiveTuningScrewDiameters,
           tuning_screw_depths_mm: scDepths,
@@ -1035,11 +1051,12 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
             : irisWs,
           channel_mode: isOpenChannel ? 'open_channel' : 'iris_septum',
           cavity_width_mm: cavityConfig.cavityWidthMm,
+          ...serializeTopDielectricPayload(cavityConfig),
           rod_tol_mm: cavityConfig.cavityWidthMm < 5 ? 0.005 : 0.02,
           iris_tol_mm: cavityConfig.cavityWidthMm < 5 ? 0.005 : 0.02,
           target_rl_db: Math.max(12, spec.return_loss_db - 2),
           num_samples: 300,
-          unloaded_q: unitSim?.unloaded_q ?? spec.unloaded_q ?? 4000,
+          unloaded_q: unitSim?.unloaded_q ?? scalarSpecQu ?? 4000,
         }),
       })
       const env = await res.json()
@@ -1229,6 +1246,125 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
     )
   }
 
+  const cancelLocalHfssJob = async () => {
+    if (!hfssJob?.job_id || hfssCancelling) return
+    const targetId = hfssJob.job_id
+    setHfssCancelling(true)
+    setErr(null)
+    try {
+      const res = await fetch(`/api/v1/em/hfss/jobs/${encodeURIComponent(targetId)}/cancel`, {
+        method: 'POST',
+      })
+      const raw = await res.text()
+      let env: { ok?: boolean; data?: Partial<HfssJobState>; detail?: unknown } | null = null
+      try {
+        env = raw ? (JSON.parse(raw) as { ok?: boolean; data?: Partial<HfssJobState>; detail?: unknown }) : null
+      } catch {
+        env = null
+      }
+      setHfssJob((prev) =>
+        prev?.job_id === targetId
+          ? {
+              ...prev,
+              ...(env?.data ?? {}),
+              stage: String(env?.data?.stage ?? 'cancelled'),
+              message: String(env?.data?.message ?? '已发送取消指令中止本机 HFSS 任务'),
+              originSig: prev.originSig,
+            }
+          : prev,
+      )
+      notify('warning', '已中止本机 HFSS 作业', `任务 ${targetId}`)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '取消本机 HFSS 任务失败')
+    } finally {
+      setHfssCancelling(false)
+    }
+  }
+
+  const sendAutoAsmS2pToCme = async () => {
+    if (!autoAsmJob?.job_id || autoAsmS2pBusy) return
+    if (autoAsmJob.originSig && autoAsmJob.originSig !== currentSpecSig) {
+      const msg = '当前规格已变更，历史 Auto-ASM 产出的 .s2p 不可直接送入当前规格 CME 诊断。'
+      setErr(msg)
+      notify('warning', '历史快照不可送入 CME', msg)
+      return
+    }
+    setAutoAsmS2pBusy(true)
+    setErr(null)
+    try {
+      const res = await fetch(`/api/v1/em/hfss/auto-asm/${encodeURIComponent(autoAsmJob.job_id)}/s2p`)
+      const env = await res.json()
+      if (!res.ok || !env?.ok || typeof env.data?.s2p_text !== 'string' || !env.data.s2p_text.trim()) {
+        throw new Error(extractApiError(env, '读取 Auto-ASM 最优 .s2p 失败'))
+      }
+      const fname = String(env.data.filename || 'final_hfss.s2p')
+      useFilterStore.getState().setCmeState({
+        s2pText: String(env.data.s2p_text),
+        sourceLabel: `HFSS Auto-ASM (${autoAsmJob.job_id} · ${fname})`,
+        result: null,
+      })
+      useFilterStore.getState().setActiveTab('cme')
+      notify('success', '已将 Auto-ASM 最优 S2P 送入 Stage ④ CME', `${autoAsmJob.job_id} (${fname})`)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '读取 Auto-ASM 最优 .s2p 失败'
+      setErr(msg)
+      notify('error', '读取 Auto-ASM S2P 失败', msg)
+    } finally {
+      setAutoAsmS2pBusy(false)
+    }
+  }
+
+  const writebackAutoAsmToWorkspace = async () => {
+    if (!autoAsmJob?.job_id || autoAsmWritebackBusy) return
+    if (autoAsmJob.originSig && autoAsmJob.originSig !== currentSpecSig) {
+      const msg = '当前规格已变更，历史 Auto-ASM 快照不可归档回写到当前工作区。'
+      setErr(msg)
+      notify('warning', '历史快照不可归档', msg)
+      return
+    }
+    const storeState = useFilterStore.getState()
+    const targetProjectId =
+      storeState.currentProjectId ||
+      `coax_N${spec.order}_${Math.round(spec.center_freq_mhz)}MHz`.replace(/[^a-zA-Z0-9_-]/g, '_')
+    setAutoAsmWritebackBusy(true)
+    setErr(null)
+    try {
+      const res = await fetch(
+        `/api/v1/em/hfss/auto-asm/${encodeURIComponent(autoAsmJob.job_id)}/writeback`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            project_id: targetProjectId,
+            center_freq_mhz: spec.center_freq_mhz,
+            bandwidth_mhz: spec.bandwidth_mhz,
+            matrix: refMatrix,
+            topology: goldenResult?.topology ?? spec.topology,
+          }),
+        },
+      )
+      const env = await res.json()
+      if (!res.ok || !env?.ok || !env.data) {
+        throw new Error(extractApiError(env, 'Auto-ASM 工程归档回写失败'))
+      }
+      const writtenCount = Array.isArray(env.data.written_artifacts)
+        ? env.data.written_artifacts.length
+        : 0
+      void storeState.fetchManagedProjects()
+      notify(
+        'success',
+        `已归档 Auto-ASM 交付版本至 projects/${String(env.data.project_id ?? targetProjectId)}`,
+        `版本 ${String(env.data.revision_tag ?? 'latest')} · 共写入 ${writtenCount} 份工程文件`,
+      )
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Auto-ASM 工程归档回写失败'
+      setErr(msg)
+      notify('error', 'Auto-ASM 工程归档回写失败', msg)
+    } finally {
+      setAutoAsmWritebackBusy(false)
+    }
+  }
+
   return {
     scriptText,
     setScriptText,
@@ -1266,6 +1402,9 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
     autoAsmStopping,
     autoAsmJob,
     setAutoAsmJob,
+    hfssCancelling,
+    autoAsmS2pBusy,
+    autoAsmWritebackBusy,
     currentSpecSig,
     cncTolBusy,
     refreshHfssInstallations,
@@ -1275,10 +1414,13 @@ export function useEmHfssAndExportActions(args: UseEmHfssAndExportActionsArgs) {
     downloadScriptFile,
     copyScriptText,
     launchLocalHfss,
+    cancelLocalHfssJob,
     syncHfssVariables,
     startHfssAutoAsm,
     stopHfssAutoAsm,
     resumeHfssAutoAsm,
+    sendAutoAsmS2pToCme,
+    writebackAutoAsmToWorkspace,
     exportAutoAsmReport,
     runCncToleranceCheck,
     applyAutoAsmBestTo3DAndTimeline,

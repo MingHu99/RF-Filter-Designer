@@ -84,7 +84,10 @@ def sanitize_project_id(raw: str, *, strict: bool = False) -> str:
 def _resolve_project_dir(project_id: str, *, strict: bool = True) -> Path:
     pid = sanitize_project_id(project_id, strict=strict)
     root = get_projects_root()
-    target = (root / pid).resolve()
+    raw = root / pid
+    if raw.is_symlink():
+        raise ValueError(f"Symlinked project directory is not allowed for id {project_id!r}")
+    target = raw.resolve()
     if target.parent != root:
         raise ValueError(f"Unsafe project path for id {project_id!r}")
     return target
@@ -123,6 +126,47 @@ def _read_json_optional(path: Path) -> Any:
     if not path.is_file():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _read_json_dict_safe(path: Path, *, allow_corrupt: bool = False) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        if allow_corrupt:
+            return {}
+        raise
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _pl_asm_rl(pl_asm: dict[str, Any]) -> float | None:
+    val = pl_asm.get("bestRlDb") if pl_asm.get("bestRlDb") is not None else pl_asm.get("best_rl_db")
+    return float(val) if isinstance(val, (int, float)) else None
+
+
+def _pl_asm_il(pl_asm: dict[str, Any]) -> float | None:
+    val = pl_asm.get("bestIlDb") if pl_asm.get("bestIlDb") is not None else pl_asm.get("best_il_db")
+    return float(val) if isinstance(val, (int, float)) else None
+
+
+def _pl_asm_vars(pl_asm: dict[str, Any]) -> dict[str, Any]:
+    v = pl_asm.get("bestVarsMm")
+    if isinstance(v, dict):
+        return v
+    v2 = pl_asm.get("best_vars_mm")
+    return v2 if isinstance(v2, dict) else {}
+
+
+def _pl_asm_filter_kind(pl_asm: dict[str, Any]) -> str | None:
+    fk = pl_asm.get("filterKind") or pl_asm.get("filter_kind")
+    return str(fk) if isinstance(fk, str) and fk else None
+
+
+def _pl_asm_converged(pl_asm: dict[str, Any]) -> bool:
+    if isinstance(pl_asm.get("converged"), bool):
+        return pl_asm["converged"]
+    return str(pl_asm.get("status") or "").lower() == "converged"
 
 
 def save_managed_project(
@@ -198,24 +242,34 @@ def _save_managed_project_locked(
     }
     # Stage ALL files into a temporary directory first so serialization/write failures
     # never leave half-updated structure/ vs data/ files on disk.
-    prev_manifest = _read_json_optional(pdir / "project.json")
-    prev_gen = int(prev_manifest.get("generation", 0)) if isinstance(prev_manifest, dict) else 0
+    prev_manifest = _read_json_dict_safe(pdir / "project.json", allow_corrupt=True)
+    raw_prev_gen = prev_manifest.get("generation", 0)
+    try:
+        prev_gen = int(raw_prev_gen) if isinstance(raw_prev_gen, (int, float, str)) and not isinstance(raw_prev_gen, bool) else 0
+    except (TypeError, ValueError):
+        prev_gen = 0
     next_gen = prev_gen + 1
 
     allowed_artifact_names = {
         "model_3d.step",
         "model_2d.dxf",
         "drawing_2d.dxf",
+        "blueprint_2d.svg",
         "hfss_model.py",
         "bom.md",
+        "cnc_holes.csv",
         "final_hfss.s2p",
         "asm_report.html",
         "asm_report.md",
         "top_copper.gtl",
         "bottom_copper.gbl",
+        "top_soldermask.gts",
+        "bottom_soldermask.gbs",
+        "top_silkscreen.gto",
         "board_outline.gko",
         "drill.drl",
         "pcb_bom.md",
+        "pcb_drill_dimensions.csv",
         "pcb_manifest.json",
     }
 
@@ -234,6 +288,7 @@ def _save_managed_project_locked(
         "em_tap_sweep": data_in.get("em_tap_sweep"),
         "em_calibration": data_in.get("em_calibration"),
         "em_space_mapping": data_in.get("em_space_mapping"),
+        "coax_auto_asm_summary": data_in.get("coax_auto_asm_summary"),
         "planar_asm_converged": data_in.get("planar_asm_converged"),
         "em_scene_data": data_in.get("em_scene_data"),
         "em_cnc_tol": data_in.get("em_cnc_tol"),
@@ -244,12 +299,17 @@ def _save_managed_project_locked(
         "cme_s2p_text": data_in.get("cme_s2p_text"),
         "cme_source_label": data_in.get("cme_source_label"),
         "cme_result": data_in.get("cme_result"),
+        "cme_applied_indices": data_in.get("cme_applied_indices"),
+        "cme_recommended_depths": data_in.get("cme_recommended_depths"),
     }
     reliability_doc = {
         "time_domain": data_in.get("time_domain"),
         "monte_carlo": data_in.get("monte_carlo"),
         "power_handling": data_in.get("power_handling"),
         "thermal_drift": data_in.get("thermal_drift"),
+        "spurious_analysis": data_in.get("spurious_analysis"),
+        "sensitivity_tornado": data_in.get("sensitivity_tornado"),
+        "pcb_reliability": data_in.get("pcb_reliability"),
     }
 
     staging_dir = pdir / f".staging_{uuid.uuid4().hex[:8]}"
@@ -299,6 +359,8 @@ def _save_managed_project_locked(
             # 3. Manifest with live summary badges & monotonic generation counter (written LAST!)
             raw_sm = em_sim_doc.get("em_space_mapping")
             sm_obj = raw_sm if isinstance(raw_sm, dict) else {}
+            raw_pl_asm = em_sim_doc.get("planar_asm_converged")
+            pl_asm_obj = raw_pl_asm if isinstance(raw_pl_asm, dict) else {}
             raw_cat = bench_doc.get("cat_session")
             cat_obj = raw_cat if isinstance(raw_cat, dict) else {}
             raw_cav = cavity_doc.get("cavity_config")
@@ -315,8 +377,10 @@ def _save_managed_project_locked(
                     "bandwidth_mhz": spec.get("bandwidth_mhz"),
                     "topology": spec.get("topology"),
                     "channel_mode": cav_cfg.get("channelMode") or "iris_septum",
-                    "has_asm": bool(sm_obj),
-                    "asm_rl_db": sm_obj.get("final_rl_db"),
+                    "has_asm": bool(sm_obj) or bool(pl_asm_obj),
+                    "asm_rl_db": sm_obj.get("final_rl_db")
+                    if sm_obj.get("final_rl_db") is not None
+                    else _pl_asm_rl(pl_asm_obj),
                     "has_cat": bool(cat_obj),
                     "cat_converged": bool(cat_obj.get("converged")) if isinstance(cat_obj, dict) else False,
                     "has_cme": bool(bench_doc.get("cme_result")),
@@ -347,7 +411,7 @@ def list_managed_projects() -> list[dict[str, Any]]:
     root = get_projects_root()
     items: list[dict[str, Any]] = []
     for child in root.iterdir():
-        if not child.is_dir():
+        if child.is_symlink() or not child.is_dir():
             continue
         manifest_path = child / "project.json"
         if not manifest_path.is_file():
@@ -384,20 +448,20 @@ def load_managed_project(project_id: str) -> dict[str, Any]:
 
 def _load_managed_project_locked(project_id: str) -> dict[str, Any]:
     pdir = _resolve_project_dir(project_id, strict=True)
-    manifest = _read_json_optional(pdir / "project.json")
-    if not isinstance(manifest, dict):
+    manifest = _read_json_dict_safe(pdir / "project.json", allow_corrupt=True)
+    if not manifest:
         raise FileNotFoundError(f"Project '{project_id}' not found.")
 
     struct_dir = pdir / "structure"
     data_dir = pdir / "data"
-    spec_doc = _read_json_optional(struct_dir / "spec.json") or {}
-    matrix_doc = _read_json_optional(struct_dir / "matrix.json") or {}
-    cavity_doc = _read_json_optional(struct_dir / "cavity_config.json") or {}
+    spec_doc = _read_json_dict_safe(struct_dir / "spec.json", allow_corrupt=True)
+    matrix_doc = _read_json_dict_safe(struct_dir / "matrix.json", allow_corrupt=True)
+    cavity_doc = _read_json_dict_safe(struct_dir / "cavity_config.json", allow_corrupt=True)
 
-    synthesis_doc = _read_json_optional(data_dir / "synthesis.json") or {}
-    em_sim_doc = _read_json_optional(data_dir / "em_sim.json") or {}
-    bench_doc = _read_json_optional(data_dir / "bench_cat_cme.json") or {}
-    reliability_doc = _read_json_optional(data_dir / "reliability.json") or {}
+    synthesis_doc = _read_json_dict_safe(data_dir / "synthesis.json", allow_corrupt=True)
+    em_sim_doc = _read_json_dict_safe(data_dir / "em_sim.json", allow_corrupt=True)
+    bench_doc = _read_json_dict_safe(data_dir / "bench_cat_cme.json", allow_corrupt=True)
+    reliability_doc = _read_json_dict_safe(data_dir / "reliability.json", allow_corrupt=True)
 
     cached_results = {
         "synthesized_baseline": synthesis_doc.get("synthesized_baseline"),
@@ -409,10 +473,14 @@ def _load_managed_project_locked(project_id: str) -> dict[str, Any]:
         "monte_carlo": reliability_doc.get("monte_carlo"),
         "power_handling": reliability_doc.get("power_handling"),
         "thermal_drift": reliability_doc.get("thermal_drift"),
+        "spurious_analysis": reliability_doc.get("spurious_analysis"),
+        "sensitivity_tornado": reliability_doc.get("sensitivity_tornado"),
+        "pcb_reliability": reliability_doc.get("pcb_reliability"),
         "em_unit_sim": em_sim_doc.get("em_unit_sim"),
         "em_tap_sweep": em_sim_doc.get("em_tap_sweep"),
         "em_calibration": em_sim_doc.get("em_calibration"),
         "em_space_mapping": em_sim_doc.get("em_space_mapping"),
+        "coax_auto_asm_summary": em_sim_doc.get("coax_auto_asm_summary"),
         "planar_asm_converged": em_sim_doc.get("planar_asm_converged"),
         "em_scene_data": em_sim_doc.get("em_scene_data"),
         "em_cnc_tol": em_sim_doc.get("em_cnc_tol"),
@@ -421,6 +489,8 @@ def _load_managed_project_locked(project_id: str) -> dict[str, Any]:
         "cme_s2p_text": bench_doc.get("cme_s2p_text"),
         "cme_source_label": bench_doc.get("cme_source_label"),
         "cme_result": bench_doc.get("cme_result"),
+        "cme_applied_indices": bench_doc.get("cme_applied_indices"),
+        "cme_recommended_depths": bench_doc.get("cme_recommended_depths"),
     }
 
     structure_obj = {
@@ -539,23 +609,24 @@ def _rebuild_manifest_from_disk(
     """Recompute ``project.json`` manifest directly from live ``structure/`` and ``data/`` folders."""
     struct_dir = pdir / "structure"
     data_dir = pdir / "data"
-    spec_doc = _read_json_optional(struct_dir / "spec.json") or {}
-    cavity_doc = _read_json_optional(struct_dir / "cavity_config.json") or {}
-    em_sim_doc = _read_json_optional(data_dir / "em_sim.json") or {}
-    bench_doc = _read_json_optional(data_dir / "bench_cat_cme.json") or {}
+    spec_doc = _read_json_dict_safe(struct_dir / "spec.json", allow_corrupt=True)
+    cavity_doc = _read_json_dict_safe(struct_dir / "cavity_config.json", allow_corrupt=True)
+    em_sim_doc = _read_json_dict_safe(data_dir / "em_sim.json", allow_corrupt=True)
+    bench_doc = _read_json_dict_safe(data_dir / "bench_cat_cme.json", allow_corrupt=True)
 
     spec = spec_doc.get("spec") if isinstance(spec_doc.get("spec"), dict) else {}
     sm_obj = em_sim_doc.get("em_space_mapping") if isinstance(em_sim_doc.get("em_space_mapping"), dict) else {}
+    pl_asm_obj = em_sim_doc.get("planar_asm_converged") if isinstance(em_sim_doc.get("planar_asm_converged"), dict) else {}
     cat_obj = bench_doc.get("cat_session") if isinstance(bench_doc.get("cat_session"), dict) else {}
     cav_cfg = cavity_doc.get("cavity_config") if isinstance(cavity_doc.get("cavity_config"), dict) else {}
 
-    existing = _read_json_optional(pdir / "project.json")
+    existing = _read_json_dict_safe(pdir / "project.json", allow_corrupt=True)
     prev_gen = (
         int(existing.get("generation", 0))
-        if isinstance(existing, dict) and isinstance(existing.get("generation"), int)
+        if isinstance(existing.get("generation"), int) and not isinstance(existing.get("generation"), bool)
         else 0
     )
-    fallback_name = existing.get("name") if isinstance(existing, dict) else pid
+    fallback_name = existing.get("name") or pid
     name = str(spec.get("name") or fallback_name or pid)
     manifest: dict[str, Any] = {
         "schema_version": 5,
@@ -569,10 +640,14 @@ def _rebuild_manifest_from_disk(
             "bandwidth_mhz": spec.get("bandwidth_mhz"),
             "topology": spec.get("topology"),
             "channel_mode": cav_cfg.get("channelMode") or "iris_septum",
-            "has_asm": bool(sm_obj),
+            "has_asm": bool(sm_obj) or bool(pl_asm_obj),
             "asm_rl_db": sm_obj.get("final_rl_db")
             if sm_obj.get("final_rl_db") is not None
-            else sm_obj.get("final_return_loss_db"),
+            else (
+                sm_obj.get("final_return_loss_db")
+                if sm_obj.get("final_return_loss_db") is not None
+                else _pl_asm_rl(pl_asm_obj)
+            ),
             "has_cat": bool(cat_obj),
             "cat_converged": bool(cat_obj.get("converged")) if isinstance(cat_obj, dict) else False,
             "has_cme": bool(bench_doc.get("cme_result")),
@@ -590,6 +665,49 @@ def _rebuild_manifest_from_disk(
     return manifest
 
 
+def _snapshot_project_revision_locked(
+    pid: str,
+    revision_tag: str,
+    *,
+    note: str = "",
+) -> dict[str, Any]:
+    pdir = _resolve_project_dir(pid, strict=True)
+    if not pdir.is_dir():
+        raise FileNotFoundError(f"Project '{pid}' not found.")
+    base_tag = sanitize_project_id(revision_tag, strict=True)
+    revs_parent = _resolve_revisions_root(pdir, create=True)
+    clean_tag = base_tag
+    suffix_n = 2
+    while (revs_parent / clean_tag).exists():
+        candidate = f"{base_tag[:72]}_{suffix_n}"
+        clean_tag = sanitize_project_id(candidate, strict=True)
+        suffix_n += 1
+    rev_root = (revs_parent / clean_tag).resolve()
+    if rev_root.parent != revs_parent:
+        raise ValueError(f"Unsafe revision path for tag {revision_tag!r}")
+    rev_root.mkdir(parents=True, exist_ok=False)
+    try:
+        for sub in ("structure", "data"):
+            src = pdir / sub
+            dst = rev_root / sub
+            if src.is_dir():
+                _copytree_no_symlinks(src, dst)
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rev_meta = {
+            "revision_tag": clean_tag,
+            "created_at": now_iso,
+            "note": note,
+            "structure_files": sorted(f.name for f in (rev_root / "structure").iterdir() if f.is_file())
+            if (rev_root / "structure").is_dir()
+            else [],
+        }
+        _write_json_atomic(rev_root / "revision.json", rev_meta)
+    except Exception:
+        shutil.rmtree(rev_root, ignore_errors=True)
+        raise
+    return rev_meta
+
+
 def snapshot_project_revision(
     project_id: str,
     revision_tag: str,
@@ -603,61 +721,29 @@ def snapshot_project_revision(
     """
     pid = sanitize_project_id(project_id, strict=True)
     with _get_project_lock(pid):
-        pdir = _resolve_project_dir(pid, strict=True)
-        if not pdir.is_dir():
-            raise FileNotFoundError(f"Project '{pid}' not found.")
-        base_tag = sanitize_project_id(revision_tag, strict=True)
-        revs_parent = _resolve_revisions_root(pdir, create=True)
-        clean_tag = base_tag
-        suffix_n = 2
-        while (revs_parent / clean_tag).exists():
-            candidate = f"{base_tag[:72]}_{suffix_n}"
-            clean_tag = sanitize_project_id(candidate, strict=True)
-            suffix_n += 1
-        rev_root = (revs_parent / clean_tag).resolve()
-        if rev_root.parent != revs_parent:
-            raise ValueError(f"Unsafe revision path for tag {revision_tag!r}")
-        rev_root.mkdir(parents=True, exist_ok=False)
-        try:
-            for sub in ("structure", "data"):
-                src = pdir / sub
-                dst = rev_root / sub
-                if src.is_dir():
-                    _copytree_no_symlinks(src, dst)
-            now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            rev_meta = {
-                "revision_tag": clean_tag,
-                "created_at": now_iso,
-                "note": note,
-                "structure_files": sorted(f.name for f in (rev_root / "structure").iterdir() if f.is_file())
-                if (rev_root / "structure").is_dir()
-                else [],
-            }
-            _write_json_atomic(rev_root / "revision.json", rev_meta)
-        except Exception:
-            shutil.rmtree(rev_root, ignore_errors=True)
-            raise
-        return rev_meta
+        return _snapshot_project_revision_locked(pid, revision_tag, note=note)
 
 
 def list_project_revisions(project_id: str) -> list[dict[str, Any]]:
     """List saved immutable revision snapshots for a managed project."""
-    pdir = _resolve_project_dir(project_id, strict=True)
-    revs_raw = pdir / "revisions"
-    if not revs_raw.exists():
-        return []
-    rev_dir = _resolve_revisions_root(pdir, create=False)
-    if not rev_dir.is_dir():
-        return []
-    out: list[dict[str, Any]] = []
-    for child in rev_dir.iterdir():
-        if child.is_symlink() or not child.is_dir():
-            continue
-        meta = _read_json_optional(child / "revision.json")
-        if isinstance(meta, dict):
-            out.append(meta)
-    out.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
-    return out
+    pid = sanitize_project_id(project_id, strict=True)
+    with _get_project_lock(pid):
+        pdir = _resolve_project_dir(pid, strict=True)
+        revs_raw = pdir / "revisions"
+        if not revs_raw.exists():
+            return []
+        rev_dir = _resolve_revisions_root(pdir, create=False)
+        if not rev_dir.is_dir():
+            return []
+        out: list[dict[str, Any]] = []
+        for child in rev_dir.iterdir():
+            if child.is_symlink() or not child.is_dir():
+                continue
+            meta = _read_json_dict_safe(child / "revision.json", allow_corrupt=True)
+            if meta:
+                out.append(meta)
+        out.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+        return out
 
 
 def _resolve_revision_dir(project_id: str, revision_tag: str) -> Path:
@@ -756,12 +842,15 @@ def _extract_revision_metrics(rev_dir: Path) -> dict[str, Any]:
     """Extract normalized S11/S21 curves, RL/IL KPIs, and key geometry scalars from a revision folder."""
     struct_dir = rev_dir / "structure"
     data_dir = rev_dir / "data"
-    spec_doc = _read_json_optional(struct_dir / "spec.json") or {}
-    cavity_doc = _read_json_optional(struct_dir / "cavity_config.json") or {}
-    synth_doc = _read_json_optional(data_dir / "synthesis.json") or {}
-    em_doc = _read_json_optional(data_dir / "em_sim.json") or {}
+    spec_doc = _read_json_dict_safe(struct_dir / "spec.json", allow_corrupt=True)
+    matrix_doc = _read_json_dict_safe(struct_dir / "matrix.json", allow_corrupt=True)
+    cavity_doc = _read_json_dict_safe(struct_dir / "cavity_config.json", allow_corrupt=True)
+    synth_doc = _read_json_dict_safe(data_dir / "synthesis.json", allow_corrupt=True)
+    em_doc = _read_json_dict_safe(data_dir / "em_sim.json", allow_corrupt=True)
+    bench_doc = _read_json_dict_safe(data_dir / "bench_cat_cme.json", allow_corrupt=True)
 
     em_sm = em_doc.get("em_space_mapping") if isinstance(em_doc.get("em_space_mapping"), dict) else {}
+    pl_asm = em_doc.get("planar_asm_converged") if isinstance(em_doc.get("planar_asm_converged"), dict) else {}
     resp = synth_doc.get("response") if isinstance(synth_doc.get("response"), dict) else {}
     spec_obj = spec_doc.get("spec") if isinstance(spec_doc.get("spec"), dict) else {}
 
@@ -769,11 +858,21 @@ def _extract_revision_metrics(rev_dir: Path) -> dict[str, Any]:
 
     cav_cfg = cavity_doc.get("cavity_config") if isinstance(cavity_doc.get("cavity_config"), dict) else {}
     final_design = em_sm.get("final_design") if isinstance(em_sm.get("final_design"), dict) else {}
-    filter_kind = str(cav_cfg.get("filterKind") or final_design.get("filter_kind") or "coaxial_cavity")
+    filter_kind = str(cav_cfg.get("filterKind") or _pl_asm_filter_kind(pl_asm) or final_design.get("filter_kind") or "coaxial_cavity")
     is_coax = filter_kind == "coaxial_cavity"
 
-    # Extract concise numeric geometry map for diffing across all filter families
+    # Extract concise numeric geometry, spec, and bench map for diffing across ALL filter families
     geom_flat: dict[str, float] = {}
+    for sk, pref in (
+        ("order", "spec:order"),
+        ("center_freq_mhz", "spec:f0_MHz"),
+        ("bandwidth_mhz", "spec:BW_MHz"),
+        ("return_loss_db", "spec:RL_dB"),
+    ):
+        sv = spec_obj.get(sk)
+        if isinstance(sv, (int, float)):
+            geom_flat[pref] = round(float(sv), 4)
+
     scalar_keys = (
         ("cavityWidthMm", "cavityHeightMm", "rodDiameterMm", "rodLengthMm", "tuningScrewDepthMm")
         if is_coax
@@ -784,11 +883,41 @@ def _extract_revision_metrics(rev_dir: Path) -> dict[str, Any]:
         if isinstance(v, (int, float)):
             geom_flat[k] = round(float(v), 4)
 
-    for map_source in (cav_cfg.get("converged_vars_mm"), em_sm.get("best_vars_mm")):
+    for map_source in (cav_cfg.get("converged_vars_mm"), em_sm.get("best_vars_mm"), _pl_asm_vars(pl_asm)):
         if isinstance(map_source, dict):
             for vk, vv in map_source.items():
                 if isinstance(vv, (int, float)):
                     geom_flat[f"var:{vk}"] = round(float(vv), 4)
+
+    # Wave 3 extended families & Diplexer parameters
+    w3_data = em_doc.get("wave3_family_data")
+    if isinstance(w3_data, dict):
+        for wk, wv in w3_data.items():
+            if isinstance(wv, (int, float)):
+                geom_flat[f"ext:{wk}"] = round(float(wv), 4)
+    dpx_cfg = cavity_doc.get("diplexer_config")
+    if isinstance(dpx_cfg, dict):
+        for dk, dv in dpx_cfg.items():
+            if isinstance(dv, (int, float)):
+                geom_flat[f"dpx:{dk}"] = round(float(dv), 4)
+
+    # Bench CME/CAT metrics
+    cme_res = bench_doc.get("cme_result")
+    if isinstance(cme_res, dict) and isinstance(cme_res.get("complex_rmse"), (int, float)):
+        geom_flat["bench:cme_rmse"] = round(float(cme_res["complex_rmse"]), 5)
+    cat_s = bench_doc.get("cat_session")
+    if isinstance(cat_s, dict) and isinstance(cat_s.get("best_rl_db"), (int, float)):
+        geom_flat["bench:cat_best_rl_dB"] = round(float(cat_s["best_rl_db"]), 3)
+
+    # Active coupling matrix Frobenius fingerprint for quick matrix-level change visibility
+    act_mat = matrix_doc.get("active_matrix")
+    mat_rows = act_mat.get("matrix") if isinstance(act_mat, dict) else (act_mat if isinstance(act_mat, list) else None)
+    if isinstance(mat_rows, list) and mat_rows and isinstance(mat_rows[0], list):
+        try:
+            frob = sum(float(x) ** 2 for row in mat_rows for x in row) ** 0.5
+            geom_flat["matrix:frobenius_norm"] = round(frob, 5)
+        except (TypeError, ValueError):
+            pass
 
     design_list_keys = (
         (("resonator_lengths_mm", "rod_L"), ("coupling_dims_mm", "iris_W"), ("port_dims_mm", "tap_H"))
@@ -824,9 +953,13 @@ def _extract_revision_metrics(rev_dir: Path) -> dict[str, Any]:
     raw_rl = em_sm.get("final_rl_db")
     if raw_rl is None:
         raw_rl = em_sm.get("final_return_loss_db")
+    if raw_rl is None:
+        raw_rl = _pl_asm_rl(pl_asm)
     raw_il = em_sm.get("final_il_db")
     if raw_il is None:
         raw_il = em_sm.get("final_insertion_loss_db")
+    if raw_il is None:
+        raw_il = _pl_asm_il(pl_asm)
     if raw_rl is None or raw_il is None:
         calc_rl, calc_il = _compute_passband_rl_il(freq_mhz, s11_db, s21_db, spec_obj)
         if raw_rl is None:
@@ -837,7 +970,7 @@ def _extract_revision_metrics(rev_dir: Path) -> dict[str, Any]:
     return {
         "spec": spec_obj,
         "filter_kind": filter_kind,
-        "converged": bool(em_sm.get("converged", False)),
+        "converged": bool(em_sm.get("converged", False)) or _pl_asm_converged(pl_asm),
         "final_rl_db": round(float(raw_rl), 3) if isinstance(raw_rl, (int, float)) else None,
         "final_il_db": round(float(raw_il), 3) if isinstance(raw_il, (int, float)) else None,
         "freq_mhz": freq_mhz,
@@ -847,22 +980,30 @@ def _extract_revision_metrics(rev_dir: Path) -> dict[str, Any]:
     }
 
 
-def load_project_revision(project_id: str, revision_tag: str) -> dict[str, Any]:
-    """Load metadata, artifacts list, S-curves, and geometry summary for one immutable revision."""
-    rev_dir = _resolve_revision_dir(project_id, revision_tag)
-    meta = _read_json_optional(rev_dir / "revision.json") or {"revision_tag": rev_dir.name}
+def _load_project_revision_locked(pid: str, revision_tag: str) -> dict[str, Any]:
+    rev_dir = _resolve_revision_dir(pid, revision_tag)
+    meta = _read_json_dict_safe(rev_dir / "revision.json", allow_corrupt=True) or {"revision_tag": rev_dir.name}
     metrics = _extract_revision_metrics(rev_dir)
     return {
         **meta,
-        "project_id": sanitize_project_id(project_id, strict=True),
+        "project_id": pid,
         **metrics,
     }
 
 
+def load_project_revision(project_id: str, revision_tag: str) -> dict[str, Any]:
+    """Load metadata, artifacts list, S-curves, and geometry summary for one immutable revision."""
+    pid = sanitize_project_id(project_id, strict=True)
+    with _get_project_lock(pid):
+        return _load_project_revision_locked(pid, revision_tag)
+
+
 def diff_project_revisions(project_id: str, rev_a: str, rev_b: str) -> dict[str, Any]:
     """Compare two immutable revisions (``rev_a`` baseline vs ``rev_b`` candidate) across metrics & geometry."""
-    a_data = load_project_revision(project_id, rev_a)
-    b_data = load_project_revision(project_id, rev_b)
+    pid = sanitize_project_id(project_id, strict=True)
+    with _get_project_lock(pid):
+        a_data = _load_project_revision_locked(pid, rev_a)
+        b_data = _load_project_revision_locked(pid, rev_b)
     ga = dict(a_data.get("geometry_vars_mm") or {})
     gb = dict(b_data.get("geometry_vars_mm") or {})
     all_keys = sorted(set(ga.keys()) | set(gb.keys()))

@@ -412,6 +412,29 @@ export const NON_DESTRUCTIVE_CAVITY_KEYS = new Set<keyof CavityDesignConfig>([
   'crossProbePensByPair',
 ])
 
+function shallowFieldEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i += 1) {
+      if (!shallowFieldEqual(a[i], b[i])) return false
+    }
+    return true
+  }
+  const recA = a as Record<string, unknown>
+  const recB = b as Record<string, unknown>
+  const keysA = Object.keys(recA)
+  const keysB = Object.keys(recB)
+  if (keysA.length !== keysB.length) return false
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i]
+    if (!Object.prototype.hasOwnProperty.call(recB, k)) return false
+    if (!shallowFieldEqual(recA[k], recB[k])) return false
+  }
+  return true
+}
+
 export function clampCavityConfig(
   prev: CavityDesignConfig,
   patch: Partial<CavityDesignConfig>,
@@ -711,7 +734,7 @@ export function clampCavityConfig(
   const candidateKeys = planarOnlyPatch
     ? patchKeys
     : (Object.keys(next) as (keyof CavityDesignConfig)[])
-  const changedKeys = candidateKeys.filter((k) => JSON.stringify(next[k]) !== JSON.stringify(prev[k]))
+  const changedKeys = candidateKeys.filter((k) => !shallowFieldEqual(next[k], prev[k]))
   const destructiveChange =
     changedKeys.length > 0 && changedKeys.some((k) => !NON_DESTRUCTIVE_CAVITY_KEYS.has(k))
   return { next, changedKeys, destructiveChange }

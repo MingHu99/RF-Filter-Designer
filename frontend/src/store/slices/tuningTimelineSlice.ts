@@ -3,6 +3,7 @@
  */
 
 import {
+  clampCmeScrewDepth,
   computeMaxSafeScrewDepth,
   computeSingleCavityClearance,
 } from '../../lib/cavityTelemetry'
@@ -161,9 +162,10 @@ export function createTuningTimelineSlice(
       if (!found) return
       const nextCavityConfig = {
         ...s.cavityConfig,
-        irisWidthsByPair: found.crossWidths
-          ? { ...found.crossWidths }
-          : s.cavityConfig.irisWidthsByPair,
+        irisWidthsByPair:
+          found.crossWidths !== undefined
+            ? { ...(found.crossWidths ?? {}) }
+            : s.cavityConfig.irisWidthsByPair,
       }
       set({
         cavityConfig: nextCavityConfig,
@@ -175,9 +177,12 @@ export function createTuningTimelineSlice(
         },
         emLiveTuneOverrides: {
           perScrewDepths: [...found.screwDepths],
-          perRodLengths: found.rodLengths
-            ? [...found.rodLengths]
-            : s.emLiveTuneOverrides.perRodLengths,
+          perRodLengths:
+            found.rodLengths !== undefined
+              ? found.rodLengths
+                ? [...found.rodLengths]
+                : null
+              : s.emLiveTuneOverrides.perRodLengths,
           perIrisWidths:
             found.irisWidths !== undefined
               ? found.irisWidths
@@ -259,29 +264,35 @@ export function createTuningTimelineSlice(
     clearPendingHfssAction: () => set({ pendingHfssAction: null }),
 
     triggerCmePullHfss: (mode, openSplit = true) =>
-      set((s) => ({
-        ...(openSplit
-          ? {
-              coTuneSplitOpen: true,
-              activeStage: 'em' as WorkflowStage,
-              activeTab: 'em_3d' as ActivePlotTab,
-              benchSource: 'hfss_com' as BenchSignalSource,
-              lastTabByStage: { ...s.lastTabByStage, em: 'em_3d' as ActivePlotTab },
-              emWizardStep: 5 as const,
-              specCollapsed: true,
-              specPeekOpen: false,
-            }
-          : {
-              coTuneSplitOpen: false,
-              activeStage: 'debug' as WorkflowStage,
-              activeTab: 'cme' as ActivePlotTab,
-              benchSource: 'hfss_com' as BenchSignalSource,
-              lastTabByStage: { ...s.lastTabByStage, debug: 'cme' as ActivePlotTab },
-              specCollapsed: s.specModeByStage.debug === 'rail',
-              specPeekOpen: false,
-            }),
-        pendingCmePull: { mode, nonce: Date.now() },
-      })),
+      set((s) => {
+        const isCircularWg =
+          s.cavityConfig.filterKind === 'waveguide_iris' &&
+          s.cavityConfig.waveguideMode === 'circular'
+        const effSplit = openSplit && !isCircularWg
+        return {
+          ...(effSplit
+            ? {
+                coTuneSplitOpen: true,
+                activeStage: 'em' as WorkflowStage,
+                activeTab: 'em_3d' as ActivePlotTab,
+                benchSource: 'hfss_com' as BenchSignalSource,
+                lastTabByStage: { ...s.lastTabByStage, em: 'em_3d' as ActivePlotTab },
+                emWizardStep: 5 as const,
+                specCollapsed: true,
+                specPeekOpen: false,
+              }
+            : {
+                coTuneSplitOpen: false,
+                activeStage: 'debug' as WorkflowStage,
+                activeTab: 'cme' as ActivePlotTab,
+                benchSource: 'hfss_com' as BenchSignalSource,
+                lastTabByStage: { ...s.lastTabByStage, debug: 'cme' as ActivePlotTab },
+                specCollapsed: s.specModeByStage.debug === 'rail',
+                specPeekOpen: false,
+              }),
+          pendingCmePull: { mode, nonce: Date.now() },
+        }
+      }),
 
     clearPendingCmePull: () => set({ pendingCmePull: null }),
 
@@ -314,11 +325,7 @@ export function createTuningTimelineSlice(
         const rodLen = baseRods[idx] ?? cav.rodLengthMm
         const screwD = cav.tuningScrewDiametersByCavity?.[idx + 1] ?? cav.tuningScrewDiameterMm
         const maxD = computeMaxSafeScrewDepth(cav, effCavH, rodLen, screwD)
-        if (maxD <= 0.005 || rawDepth <= 0.005) {
-          return 0
-        }
-        const minD = Math.min(maxD, isMmW ? 0.05 : 0.2)
-        return Number(Math.max(minD, Math.min(maxD, rawDepth)).toFixed(3))
+        return clampCmeScrewDepth(cav, maxD, rawDepth)
       }
 
       const updateMap = new Map<number, number>()

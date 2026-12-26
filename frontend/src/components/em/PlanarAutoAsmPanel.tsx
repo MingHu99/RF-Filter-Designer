@@ -187,17 +187,25 @@ const FILTER_KIND_LABELS: Record<string, string> = {
 export interface PlanarAutoAsmPanelProps {
   refMatrix: number[][] | null
   onBackToStage2: () => void
+  isActiveOwner?: boolean
 }
 
 const downloadBlob = downloadTextBlob
 
-export function PlanarAutoAsmPanel({ refMatrix, onBackToStage2 }: PlanarAutoAsmPanelProps) {
+export function PlanarAutoAsmPanel({
+  refMatrix,
+  onBackToStage2,
+  isActiveOwner = true,
+}: PlanarAutoAsmPanelProps) {
   const spec = useFilterStore((s) => s.spec)
   const cfg = useFilterStore((s) => s.cavityConfig)
   const currentProjectId = useFilterStore((s) => s.currentProjectId)
+  const planarAsmConverged = useFilterStore((s) => s.planarAsmConverged)
   const setPlanarAsmConverged = useFilterStore((s) => s.setPlanarAsmConverged)
   const setCmeState = useFilterStore((s) => s.setCmeState)
   const setActiveTab = useFilterStore((s) => s.setActiveTab)
+  const clearStageStale = useFilterStore((s) => s.clearStageStale)
+  const setHfssPillStatus = useFilterStore((s) => s.setHfssPillStatus)
   const notify = useFilterStore((s) => s.notify)
 
   const { centerFreqMhz: effFreqMhz, bandwidthMhz: effBwMhz } = resolveEffectivePlanarFreqs(
@@ -362,6 +370,43 @@ export function PlanarAutoAsmPanel({ refMatrix, onBackToStage2 }: PlanarAutoAsmP
     }
   }, [isRunning])
 
+  // Sync top-bar global HFSS status pill for non-coaxial Planar / SIW / Waveguide Stage ③ jobs
+  useEffect(() => {
+    if (!isActiveOwner) return
+    const runningVer = hfssInstalls.find((i) => i.running)?.version ?? hfssInstalls[0]?.version ?? ''
+    const stage = isRunning || isSingleHfssRunning
+      ? 'analyzing'
+      : job?.status === 'converged' || job?.status === 'completed' || singleHfssStateLower === 'ready' || singleHfssStateLower === 'completed'
+        ? 'completed'
+        : job?.status === 'failed' || singleHfssStateLower === 'failed'
+          ? 'failed'
+          : hfssInstalls.some((i) => i.running)
+            ? 'ready'
+            : 'idle'
+    const label = isRunning
+      ? `Planar ASM #${job?.current_iter ?? 0}`
+      : isSingleHfssRunning
+        ? 'HFSS 求解中…'
+        : job?.status === 'converged'
+          ? `RL ${job.best_rl_db != null ? job.best_rl_db.toFixed(1) : '--'}dB`
+          : singleHfssJob?.s2p_ready
+            ? 'S2P 就绪'
+            : job?.status === 'failed' || singleHfssStateLower === 'failed'
+              ? '执行失败'
+              : hfssInstalls.some((i) => i.running)
+                ? '已连接'
+                : '就绪'
+    setHfssPillStatus({ stage, version: runningVer, label })
+  }, [isActiveOwner, hfssInstalls, isRunning, isSingleHfssRunning, job, singleHfssJob, singleHfssStateLower, setHfssPillStatus])
+
+  // Reset global pill cleanly if PlanarAutoAsmPanel unmounts while owning status
+  useEffect(() => {
+    if (!isActiveOwner) return
+    return () => {
+      setHfssPillStatus({ stage: 'idle', version: '', label: '就绪' })
+    }
+  }, [isActiveOwner, setHfssPillStatus])
+
   const pollAbortRef = useRef<AbortController | null>(null)
   useEffect(() => {
     const activeJobId = job?.job_id
@@ -408,6 +453,9 @@ export function PlanarAutoAsmPanel({ refMatrix, onBackToStage2 }: PlanarAutoAsmP
             timerId = window.setTimeout(() => void pollOnce(), 2500)
           } else {
             setAsmStopping(false)
+            if (next.status === 'converged' || next.status === 'completed') {
+              clearStageStale('hfss')
+            }
           }
           return
         }
@@ -525,6 +573,9 @@ export function PlanarAutoAsmPanel({ refMatrix, onBackToStage2 }: PlanarAutoAsmP
 
           if (isTerminal) {
             setSingleHfssStopping(false)
+            if (!isFailed) {
+              clearStageStale('hfss')
+            }
             // If backend wrote S2P to disk without embedding s2p_text in status JSON, prefetch matching S2P
             if (!isFailed && nextS2pReady && !nextS2pText) {
               try {
@@ -653,6 +704,7 @@ export function PlanarAutoAsmPanel({ refMatrix, onBackToStage2 }: PlanarAutoAsmP
       const started = env.data as PlanarAsmStatus
       jobOriginRef.current = { ...originSnapshot, jobId: started.job_id }
       setJob(started)
+      clearStageStale('hfss')
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -1060,10 +1112,11 @@ export function PlanarAutoAsmPanel({ refMatrix, onBackToStage2 }: PlanarAutoAsmP
         refMatrix,
         includeTopology: true,
         fmt,
+        planarAsmConverged,
         explicitConvergedPayload: hasConverged ? job?.best_payload : null,
       }).payload
     },
-    [cfg, spec, refMatrix, job?.best_payload, jobMatchesCurrentDesign],
+    [cfg, spec, refMatrix, planarAsmConverged, job?.best_payload, jobMatchesCurrentDesign],
   )
 
   const handleDownloadStep = async () => {
@@ -1968,9 +2021,9 @@ export function PlanarAutoAsmPanel({ refMatrix, onBackToStage2 }: PlanarAutoAsmP
             <button
               type="button"
               onClick={() => void handleDownloadReport()}
-              disabled={!job?.job_id || exportBusy !== null}
+              disabled={!job?.job_id || !jobMatchesCurrentDesign || exportBusy !== null}
               className="rf-btn sm ghost justify-start"
-              title={reportTitle}
+              title={!jobMatchesCurrentDesign ? '当前规格已变更，历史收敛报告已锁定' : reportTitle}
             >
               <FileCode2 className="h-3.5 w-3.5" />{' '}
               {exportBusy === 'report' ? '正在导出报告…' : '下载离线 HFSS 收敛报告 (.html)'}
@@ -2051,14 +2104,6 @@ export function PlanarAutoAsmPanel({ refMatrix, onBackToStage2 }: PlanarAutoAsmP
                 </div>
               </div>
             )}
-            <div className="rounded-lg p-2.5" style={{ background: 'var(--s1)', border: '1px solid var(--ln)' }}>
-              <OpenSourceEmCard
-                filterKind={cfg.filterKind}
-                centerFreqMhz={effFreqMhz}
-                bandwidthMhz={effBwMhz}
-                buildGeometryPayload={() => (isSteppedLpf || refMatrix ? buildMergedExportPayload('dxf') : null)}
-              />
-            </div>
           </div>
         ) : (
           <>
@@ -2207,16 +2252,16 @@ export function PlanarAutoAsmPanel({ refMatrix, onBackToStage2 }: PlanarAutoAsmP
                 </table>
               </div>
             </div>
-            <div className="rounded-lg p-2.5" style={{ background: 'var(--s1)', border: '1px solid var(--ln)' }}>
-              <OpenSourceEmCard
-                filterKind={cfg.filterKind}
-                centerFreqMhz={effFreqMhz}
-                bandwidthMhz={effBwMhz}
-                buildGeometryPayload={() => (isSteppedLpf || refMatrix ? buildMergedExportPayload('dxf') : null)}
-              />
-            </div>
           </>
         )}
+        <div className="rounded-lg p-2.5" style={{ background: 'var(--s1)', border: '1px solid var(--ln)' }}>
+          <OpenSourceEmCard
+            filterKind={cfg.filterKind}
+            centerFreqMhz={effFreqMhz}
+            bandwidthMhz={effBwMhz}
+            buildGeometryPayload={() => (isSteppedLpf || refMatrix ? buildMergedExportPayload('dxf') : null)}
+          />
+        </div>
       </div>
     </div>
   )

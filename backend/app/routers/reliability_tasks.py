@@ -63,7 +63,7 @@ def api_analyze_time_domain(req: TimeDomainRequest) -> ApiEnvelope[TimeDomainRes
             filter_type=req.filter_type,
         )
         td = compute_time_domain(sim, window=req.window, zero_pad_factor=req.zero_pad_factor)
-    except ValueError as exc:
+    except (ValueError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     payload_dict = {
@@ -113,7 +113,7 @@ def api_analyze_monte_carlo(req: MonteCarloRequest) -> ApiEnvelope[MonteCarloRes
             seed=req.seed,
             filter_type=req.filter_type,
         )
-    except ValueError as exc:
+    except (ValueError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     payload_dict = {
@@ -158,8 +158,16 @@ def api_analyze_power(req: PowerHandlingRequest) -> ApiEnvelope[PowerHandlingRes
             cavity_impedance_ohm=req.cavity_impedance_ohm,
             ambient_pressure_torr=req.ambient_pressure_torr,
             edge_enhancement_beta=req.edge_enhancement_beta,
+            filter_kind=req.filter_kind,
+            waveguide_a_mm=req.waveguide_a_mm,
+            waveguide_b_mm=req.waveguide_b_mm,
+            cavity_length_mm=req.cavity_length_mm,
+            radius_mm=req.radius_mm,
+            top_diel_thickness_mm=req.top_diel_thickness_mm,
+            top_diel_er=req.top_diel_er,
+            substrate_er=req.substrate_er,
         )
-    except ValueError as exc:
+    except (ValueError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     payload_dict = {
@@ -248,8 +256,13 @@ def api_analyze_thermal(req: ThermalDriftRequest) -> ApiEnvelope[ThermalDriftRes
             filter_type=req.filter_type,
             tcr_per_c=tcr_val,
             material_id=mat.id if mat is not None else None,
+            filter_kind=req.filter_kind,
+            ceramic_tau_f_ppm_per_c=req.ceramic_tau_f_ppm_per_c,
+            top_diel_enabled=req.top_diel_enabled,
+            top_diel_tce_ppm_per_c=req.top_diel_tce_ppm_per_c,
+            top_diel_loading_fraction=req.top_diel_loading_fraction,
         )
-    except ValueError as exc:
+    except (ValueError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     nom_ser = _serialize_response(th.nominal).model_dump()
@@ -316,7 +329,7 @@ def api_analyze_cnc_tolerance(req: CncToleranceRequest) -> ApiEnvelope[dict]:
                 else None
             ),
         )
-    except ValueError as exc:
+    except (ValueError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return ApiEnvelope(
         ok=True,
@@ -360,6 +373,11 @@ def api_analyze_spurious(req: SpuriousAnalysisRequest) -> ApiEnvelope[dict]:
             cavity_width_mm=req.cavity_width_mm,
             cavity_height_mm=req.cavity_height_mm,
             rod_length_mm=req.rod_length_mm,
+            radius_mm=req.radius_mm,
+            puck_diameter_mm=req.puck_diameter_mm,
+            puck_height_mm=req.puck_height_mm,
+            ch2_center_freq_mhz=req.ch2_center_freq_mhz,
+            ch2_bandwidth_mhz=req.ch2_bandwidth_mhz,
             substrate_er=req.substrate_er,
             substrate_h_mm=req.substrate_h_mm,
             z0_ohm=req.z0_ohm,
@@ -376,7 +394,7 @@ def api_analyze_spurious(req: SpuriousAnalysisRequest) -> ApiEnvelope[dict]:
             max_freq_mult=req.max_freq_mult,
             num_points=req.num_points,
         )
-    except ValueError as exc:
+    except (ValueError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return ApiEnvelope(
         ok=True,
@@ -423,7 +441,7 @@ def api_analyze_sensitivity(req: SensitivityTornadoRequest) -> ApiEnvelope[dict]
             unloaded_q=req.unloaded_q,
             filter_type=req.filter_type,
         )
-    except ValueError as exc:
+    except (ValueError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return ApiEnvelope(
         ok=True,
@@ -482,7 +500,7 @@ def api_analyze_sweep(req: ParametricSweepRequest) -> ApiEnvelope[dict]:
             span_factor=req.span_factor,
             filter_type=req.filter_type,
         )
-    except ValueError as exc:
+    except (ValueError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return ApiEnvelope(
         ok=True,

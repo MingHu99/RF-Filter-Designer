@@ -19,6 +19,7 @@ from typing import Literal
 
 import numpy as np
 
+from app.core.asm_math import solve_trust_region_lm_step, update_sparse_scaled_broyden
 from app.core.cme import CmeResult, PortPhaseEstimate, extract_coupling_matrix
 from app.core.matrix import CouplingMatrix
 from app.core.response import simulate_coupling_matrix
@@ -65,6 +66,7 @@ class ScrewGuidanceItem:
     thread_pitch_mm: float = 0.50
     recommended_mm: float = 0.0
     action_text: str = ""
+    limit_hit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -218,10 +220,15 @@ def _predict_rl_after_delta_m(
     bandwidth_mhz: float,
     freq_mhz: np.ndarray,
     unloaded_q: float | None,
+    adapted_jacobian: np.ndarray | None = None,
 ) -> float:
     m_pred = extracted_cm.matrix.copy()
+    if adapted_jacobian is not None and adapted_jacobian.shape == (len(screws), len(screws)):
+        dm_vec = adapted_jacobian @ turns_vec
+    else:
+        dm_vec = turns_vec * slopes
     for idx, sc in enumerate(screws):
-        dm = float(turns_vec[idx] * slopes[idx])
+        dm = float(dm_vec[idx])
         m_pred[sc.row, sc.col] += dm
         if sc.row != sc.col:
             m_pred[sc.col, sc.row] += dm
@@ -234,6 +241,47 @@ def _predict_rl_after_delta_m(
         unloaded_q=unloaded_q,
     )
     return _passband_rl_from_s11(sim.freq_mhz, sim.s11, center_freq_mhz, bandwidth_mhz)
+
+
+def build_cat_initial_jacobian(
+    screws: tuple[ScrewDescriptor, ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build initial sparse physical Jacobian J (m x m) and locality interaction mask S (m x m).
+
+    Diagonal entries equal nominal per-turn slopes; off-diagonal coupling-to-adjacent-resonator
+    entries capture the realistic ~8% frequency pull induced when pushing a coupling screw.
+    """
+    m = len(screws)
+    jac = np.zeros((m, m), dtype=np.float64)
+    mask = np.eye(m, dtype=bool)
+    res_by_node: dict[int, int] = {}
+    for idx, sc in enumerate(screws):
+        jac[idx, idx] = float(sc.nominal_slope_per_turn)
+        if sc.kind == "resonator":
+            res_by_node[sc.row] = idx
+    for idx, sc in enumerate(screws):
+        if sc.kind == "coupling":
+            for node in (sc.row, sc.col):
+                r_idx = res_by_node.get(node)
+                if r_idx is not None:
+                    mask[r_idx, idx] = True
+                    mask[idx, r_idx] = True
+                    jac[r_idx, idx] = 0.08 * abs(float(sc.nominal_slope_per_turn))
+    return jac, mask
+
+
+def _estimate_s21_noise_db(s21: np.ndarray) -> float:
+    """Estimate complex measurement noise floor (dB) via normalized 2nd-difference MAD."""
+    if s21.size < 12:
+        return -90.0
+    d2 = s21[2:] - 2.0 * s21[1:-1] + s21[:-2]
+    # For white complex Gaussian noise with std sigma_n, std(Re(d2)) = sqrt(6) * sigma_n / sqrt(2) = sqrt(3)*sigma_n
+    mad = float(np.median(np.abs(d2)))
+    if not math.isfinite(mad) or mad <= 1e-10:
+        return -100.0
+    # Rayleighed median of |CN(0, 6*sigma^2)| is sqrt(6*ln(2)) * sigma ≈ 2.04 * sigma
+    sigma_est = mad / 2.04
+    return float(20.0 * math.log10(max(sigma_est, 1e-8)))
 
 
 def diagnose_and_advise_cat_frame(
@@ -252,12 +300,18 @@ def diagnose_and_advise_cat_frame(
     port_phase_cache: PortPhaseEstimate | None = None,
     damping: float = 0.85,
     max_turns_per_step: float = 2.5,
+    *,
+    use_s22: bool = True,
+    adapted_jacobian: np.ndarray | None = None,
+    current_positions: np.ndarray | None = None,
+    min_positions: np.ndarray | None = None,
+    max_positions: np.ndarray | None = None,
+    stagnation_count: int = 0,
 ) -> CatFrameDiagnosis:
     """Analyze one VNA sweep frame via CME and compute optimal screw-turn guidance.
 
     When `port_phase_cache` is provided, pre-de-embeds the VNA frame with the cached
-    port reference plane for faster, lower-jitter real-time frame tracking while still
-    allowing fine residual phase adjustment.
+    physical-frequency port reference plane for low-jitter real-time tracking.
     """
     if not (0.1 <= damping <= 1.0):
         raise ValueError("damping must be in [0.1, 1.0].")
@@ -279,10 +333,18 @@ def diagnose_and_advise_cat_frame(
     s21_in = np.asarray(s21, dtype=np.complex128)
     s22_in = np.asarray(s22, dtype=np.complex128)
 
-    if port_phase_cache is not None:
-        w = (center_freq_mhz / bandwidth_mhz) * (f_arr / center_freq_mhz - center_freq_mhz / f_arr)
-        p1 = port_phase_cache.port1_phase_rad + port_phase_cache.port1_slope_rad_per_omega * w
-        p2 = port_phase_cache.port2_phase_rad + port_phase_cache.port2_slope_rad_per_omega * w
+    est_noise_db = _estimate_s21_noise_db(s21_in)
+    auto_smooth = 5 if (est_noise_db > -45.0 and f_arr.size >= 31) else 0
+
+    if port_phase_cache is not None and stagnation_count == 0:
+        if getattr(port_phase_cache, "phase_basis", "u_phys") == "omega":
+            from app.core.response import bandpass_to_lowpass_omega
+
+            u_cache = bandpass_to_lowpass_omega(f_arr, float(center_freq_mhz), float(bandwidth_mhz))
+        else:
+            u_cache = 2.0 * (f_arr - float(center_freq_mhz)) / max(1e-9, float(bandwidth_mhz))
+        p1 = port_phase_cache.port1_phase_rad + port_phase_cache.port1_slope_rad_per_omega * u_cache
+        p2 = port_phase_cache.port2_phase_rad + port_phase_cache.port2_slope_rad_per_omega * u_cache
         s11_pre = s11_in * np.exp(-2j * p1)
         s21_pre = s21_in * np.exp(-1j * (p1 + p2))
         s22_pre = s22_in * np.exp(-2j * p2)
@@ -298,6 +360,8 @@ def diagnose_and_advise_cat_frame(
             target_matrix=ideal_cm,
             remove_port_phase=False,
             fit_loss="uniform",
+            smooth_window=auto_smooth,
+            use_s22=use_s22,
         )
         # If cache drifted (high RMSE), fall back to full fresh phase estimation
         if cme.complex_rmse > 0.04:
@@ -313,6 +377,8 @@ def diagnose_and_advise_cat_frame(
                 target_matrix=ideal_cm,
                 remove_port_phase=True,
                 fit_loss="uniform",
+                smooth_window=auto_smooth,
+                use_s22=use_s22,
             )
             next_phase_cache = cme.port_phase
         else:
@@ -330,6 +396,8 @@ def diagnose_and_advise_cat_frame(
             target_matrix=ideal_cm,
             remove_port_phase=True,
             fit_loss="uniform",
+            smooth_window=auto_smooth,
+            use_s22=use_s22,
         )
         next_phase_cache = cme.port_phase
 
@@ -340,15 +408,36 @@ def diagnose_and_advise_cat_frame(
 
     current_rl = _passband_rl_from_s11(f_arr, s11_in, center_freq_mhz, bandwidth_mhz)
 
-    # Compute raw desired turns per screw: want M_ext + turns * slope = M_ideal => turns = -delta / slope
+    # Compute desired turns per screw: solve J * turns = -delta_vals (coupled Broyden Jacobian if present)
     delta_vals = np.array([float(delta_m[sc.row, sc.col]) for sc in screw_list], dtype=np.float64)
     mat_err_norm = float(np.linalg.norm(delta_vals))
-    eff_damping = 0.96 if mat_err_norm < 0.06 else damping
-    raw_turns = np.zeros(len(screw_list), dtype=np.float64)
-    for idx, sc in enumerate(screw_list):
-        dv = float(delta_vals[idx])
-        slope = slopes[idx] if abs(slopes[idx]) > 1e-8 else sc.nominal_slope_per_turn
-        raw_turns[idx] = np.clip(-eff_damping * dv / slope, -max_turns_per_step, max_turns_per_step)
+    if stagnation_count > 0:
+        eff_damping = max(0.25, damping * (0.65 ** min(stagnation_count, 3)))
+    elif auto_smooth > 0:
+        # Under noisy measurements, damp gently near convergence to prevent limit-cycle oscillation
+        eff_damping = min(damping, 0.72 if mat_err_norm < 0.08 else damping)
+    else:
+        eff_damping = 0.96 if mat_err_norm < 0.06 else damping
+
+    if (
+        adapted_jacobian is not None
+        and adapted_jacobian.shape == (len(screw_list), len(screw_list))
+    ):
+        max_step_vec = np.full(len(screw_list), float(max_turns_per_step), dtype=np.float64)
+        coupled_turns = eff_damping * solve_trust_region_lm_step(
+            adapted_jacobian,
+            delta_vals,
+            max_step_vec,
+            lam=0.05 if stagnation_count == 0 else 0.20,
+            trust_radius=1.0,
+        )
+        raw_turns = np.clip(coupled_turns, -max_turns_per_step, max_turns_per_step)
+    else:
+        raw_turns = np.zeros(len(screw_list), dtype=np.float64)
+        for idx, sc in enumerate(screw_list):
+            dv = float(delta_vals[idx])
+            slope = slopes[idx] if abs(slopes[idx]) > 1e-8 else sc.nominal_slope_per_turn
+            raw_turns[idx] = np.clip(-eff_damping * dv / slope, -max_turns_per_step, max_turns_per_step)
 
     # Error summary metrics
     res_indices = [i for i, sc in enumerate(screw_list) if sc.kind == "resonator"]
@@ -365,13 +454,34 @@ def diagnose_and_advise_cat_frame(
         else 0.0
     )
 
+    def _clamp_candidate_turns(vec: np.ndarray) -> np.ndarray:
+        if current_positions is None or min_positions is None or max_positions is None:
+            return vec
+        lo_d = np.asarray(min_positions, dtype=np.float64) - np.asarray(current_positions, dtype=np.float64)
+        hi_d = np.asarray(max_positions, dtype=np.float64) - np.asarray(current_positions, dtype=np.float64)
+        return np.clip(vec, np.minimum(0.0, lo_d), np.maximum(0.0, hi_d))
+
+    use_jac = (
+        adapted_jacobian
+        if (adapted_jacobian is not None and adapted_jacobian.shape == (len(screw_list), len(screw_list)))
+        else None
+    )
+
     # Candidate group evaluation
     f_eval = f_arr[:: max(1, len(f_arr) // 81)]  # fast 81-pt passband benefit probe
     if strategy == "linear_slope":
         chosen_turns = raw_turns
         selected_group = "linear_all"
         pred_rl = _predict_rl_after_delta_m(
-            ext_cm, screw_list, chosen_turns, slopes, center_freq_mhz, bandwidth_mhz, f_eval, cme.mean_unloaded_q
+            ext_cm,
+            screw_list,
+            _clamp_candidate_turns(chosen_turns),
+            slopes,
+            center_freq_mhz,
+            bandwidth_mhz,
+            f_eval,
+            cme.mean_unloaded_q,
+            adapted_jacobian=use_jac,
         )
     elif strategy == "grouped_benefit":
         # Candidate 1: Resonator frequency group only (coarse centering)
@@ -391,16 +501,32 @@ def diagnose_and_advise_cat_frame(
             ("joint_damped", t_joint),
             ("joint_conservative", t_half),
         ]
+        if stagnation_count >= 1 and len(screw_list) > 0:
+            # Escape oscillation/cross-talk deadlock via top-priority single-screw coordinate step
+            top_idx = int(np.argmax(np.abs(delta_vals)))
+            t_single = np.zeros_like(raw_turns)
+            t_single[top_idx] = raw_turns[top_idx]
+            candidates.append(("single_screw_escape", t_single))
         best_score = -1e9
         chosen_turns = t_joint
         selected_group = "joint_damped"
         pred_rl = current_rl
         for grp_name, cand_t in candidates:
+            eff_cand = _clamp_candidate_turns(cand_t)
             rl_cand = _predict_rl_after_delta_m(
-                ext_cm, screw_list, cand_t, slopes, center_freq_mhz, bandwidth_mhz, f_eval, cme.mean_unloaded_q
+                ext_cm,
+                screw_list,
+                eff_cand,
+                slopes,
+                center_freq_mhz,
+                bandwidth_mhz,
+                f_eval,
+                cme.mean_unloaded_q,
+                adapted_jacobian=use_jac,
             )
-            # Benefit score: predicted RL gain minus mild effort penalty (encourages minimal moves when close)
-            rem_err = float(np.linalg.norm(delta_vals + cand_t * slopes))
+            # Benefit score uses the coupled Jacobian & physically achievable travel-clamped step
+            dm_cand = (use_jac @ eff_cand) if use_jac is not None else (eff_cand * slopes)
+            rem_err = float(np.linalg.norm(delta_vals + dm_cand))
             score = rl_cand - 2.0 * rem_err
             if score > best_score:
                 best_score = score
@@ -417,6 +543,17 @@ def diagnose_and_advise_cat_frame(
         ext_v = float(m_ext[sc.row, sc.col])
         dv = float(delta_vals[idx])
         turns = float(chosen_turns[idx])
+        limit_hit: str | None = None
+        if current_positions is not None and min_positions is not None and max_positions is not None:
+            cur_p = float(current_positions[idx])
+            lo_delta = float(min_positions[idx]) - cur_p
+            hi_delta = float(max_positions[idx]) - cur_p
+            if turns > hi_delta + 1e-5:
+                turns = max(0.0, hi_delta)
+                limit_hit = "max_depth"
+            elif turns < lo_delta - 1e-5:
+                turns = min(0.0, lo_delta)
+                limit_hit = "min_depth"
         if sc.kind == "resonator":
             df_mhz = -0.5 * bandwidth_mhz * dv
             in_tol = abs(df_mhz) <= max(0.25, 0.004 * bandwidth_mhz)
@@ -446,6 +583,10 @@ def diagnose_and_advise_cat_frame(
             action_txt = f"顺时针旋入 {abs(turns):.2f} 圈 ({abs(rec_mm):.2f} mm, {sc.screw_spec})"
         else:
             action_txt = f"逆时针旋出 {abs(turns):.2f} 圈 ({abs(rec_mm):.2f} mm, {sc.screw_spec})"
+        if limit_hit == "max_depth":
+            action_txt += " [已达安全旋入上限]"
+        elif limit_hit == "min_depth":
+            action_txt += " [已达顶盖旋出下限]"
 
         items.append(
             (
@@ -468,6 +609,7 @@ def diagnose_and_advise_cat_frame(
                     thread_pitch_mm=sc.thread_pitch_mm,
                     recommended_mm=rec_mm,
                     action_text=action_txt,
+                    limit_hit=limit_hit,
                 ),
             )
         )
@@ -492,6 +634,7 @@ def diagnose_and_advise_cat_frame(
             thread_pitch_mm=it.thread_pitch_mm,
             recommended_mm=it.recommended_mm,
             action_text=it.action_text,
+            limit_hit=it.limit_hit,
         )
         for rank, (_, it) in enumerate(items)
     )
@@ -538,3 +681,30 @@ def update_adapted_slopes(
                 clamped = float(np.clip(obs_slope, lo, hi))
                 next_slopes[idx] = 0.55 * prev_slopes[idx] + 0.45 * clamped
     return next_slopes
+
+
+def update_cat_broyden_jacobian(
+    prev_jac: np.ndarray,
+    interaction_mask: np.ndarray,
+    prev_extracted_cm: CouplingMatrix,
+    cur_extracted_cm: CouplingMatrix,
+    applied_turns: np.ndarray,
+    screws: tuple[ScrewDescriptor, ...],
+) -> np.ndarray:
+    """Sparse Broyden update of the multi-screw CAT Jacobian (captures coupling->resonator pull)."""
+    m = len(screws)
+    if prev_jac.shape != (m, m) or float(np.linalg.norm(applied_turns)) < 0.05:
+        return prev_jac.copy()
+    dm_actual = cur_extracted_cm.matrix - prev_extracted_cm.matrix
+    dy = np.array([float(dm_actual[sc.row, sc.col]) for sc in screws], dtype=np.float64)
+    diag_anchor = np.array([float(sc.nominal_slope_per_turn) for sc in screws], dtype=np.float64)
+    scales = np.maximum(0.05, 1.0 / np.maximum(np.abs(diag_anchor), 1e-3))
+    return update_sparse_scaled_broyden(
+        prev_jac,
+        applied_turns,
+        dy,
+        scales,
+        damping=0.55,
+        sparsity_mask=interaction_mask,
+        diag_sign_anchor=diag_anchor,
+    )

@@ -4,6 +4,7 @@ import {
   Box,
   Camera,
   ChevronDown,
+  CloudDownload,
   Columns2,
   FileCode2,
   FolderCog,
@@ -49,6 +50,10 @@ const ExportCenterModal = lazy(() =>
 const RevisionHistoryModal = lazy(() =>
   import('./components/ui/RevisionHistoryModal').then((m) => ({ default: m.RevisionHistoryModal })),
 )
+const UpdateCheckerModal = lazy(() =>
+  import('./components/ui/UpdateCheckerModal').then((m) => ({ default: m.UpdateCheckerModal })),
+)
+import type { AppUpdateCheckResult } from './components/ui/UpdateCheckerModal'
 const HfssStoragePopover = lazy(() =>
   import('./components/em/HfssStoragePopover').then((m) => ({ default: m.HfssStoragePopover })),
 )
@@ -239,6 +244,8 @@ export default function App() {
   const [fileMenuOpen, setFileMenuOpen] = useState(false)
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [revisionModalOpen, setRevisionModalOpen] = useState(false)
+  const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const [updateCheckInfo, setUpdateCheckInfo] = useState<AppUpdateCheckResult | null>(null)
   const [desktopBackendError, setDesktopBackendError] = useState<string | null>(null)
   const [workspaceProjectsDir, setWorkspaceProjectsDir] = useState<string>('')
   const [workspaceDirBusy, setWorkspaceDirBusy] = useState(false)
@@ -348,6 +355,35 @@ export default function App() {
   }, [storeError])
 
   useEffect(() => {
+    const onOpenUpdateChecker = () => setUpdateModalOpen(true)
+    window.addEventListener('rf:open-update-checker', onOpenUpdateChecker)
+    return () => window.removeEventListener('rf:open-update-checker', onOpenUpdateChecker)
+  }, [])
+
+  // Silent, non-blocking startup check for remote GitHub Releases (never nags when offline)
+  useEffect(() => {
+    const ctrl = new AbortController()
+    const timer = window.setTimeout(() => {
+      void getJsonEnvelope<AppUpdateCheckResult>(
+        '/api/v1/app/update/check?force=false&include_prerelease=true',
+        { signal: ctrl.signal, timeoutMs: 8_000 },
+      )
+        .then(({ data }) => {
+          if (!ctrl.signal.aborted && data) {
+            setUpdateCheckInfo(data)
+          }
+        })
+        .catch(() => {
+          // Offline / network restricted — stay completely silent
+        })
+    }, 3000)
+    return () => {
+      window.clearTimeout(timer)
+      ctrl.abort()
+    }
+  }, [])
+
+  useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
     document.documentElement.classList.toggle('dark', theme === 'dark')
   }, [theme])
@@ -392,7 +428,14 @@ export default function App() {
         (target?.tagName === 'INPUT' &&
           !NON_TEXT_INPUT_TYPES.has((target as HTMLInputElement).type))
 
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      const stKey = useFilterStore.getState()
+      const modalOpen =
+        hasOpenModalInStack() ||
+        revisionModalOpen ||
+        stKey.commandPaletteOpen ||
+        stKey.exportCenterOpen
+
+      if (!modalOpen && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault()
         const activeEl = document.activeElement
         if (activeEl instanceof HTMLInputElement && activeEl.dataset.numericInput === 'true') {
@@ -405,7 +448,7 @@ export default function App() {
         return
       }
 
-      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (!modalOpen && e.altKey && !e.ctrlKey && !e.metaKey) {
         if (e.code === 'Digit1') {
           e.preventDefault()
           useFilterStore.getState().setActiveStage('synth')
@@ -434,19 +477,31 @@ export default function App() {
       }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault()
         const st = useFilterStore.getState()
+        if (hasOpenModalInStack() && !st.commandPaletteOpen && !st.exportCenterOpen && !revisionModalOpen) {
+          return
+        }
+        e.preventDefault()
         const nextOpen = !st.commandPaletteOpen
-        if (nextOpen && st.exportCenterOpen) st.setExportCenterOpen(false)
+        if (nextOpen) {
+          if (st.exportCenterOpen) st.setExportCenterOpen(false)
+          if (revisionModalOpen) setRevisionModalOpen(false)
+        }
         st.setCommandPaletteOpen(nextOpen)
         return
       }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
-        e.preventDefault()
         const st = useFilterStore.getState()
+        if (hasOpenModalInStack() && !st.commandPaletteOpen && !st.exportCenterOpen && !revisionModalOpen) {
+          return
+        }
+        e.preventDefault()
         const nextOpen = !st.exportCenterOpen
-        if (nextOpen && st.commandPaletteOpen) st.setCommandPaletteOpen(false)
+        if (nextOpen) {
+          if (st.commandPaletteOpen) st.setCommandPaletteOpen(false)
+          if (revisionModalOpen) setRevisionModalOpen(false)
+        }
         st.setExportCenterOpen(nextOpen)
         return
       }
@@ -492,12 +547,6 @@ export default function App() {
         return
       }
 
-      const modalOpen =
-        hasOpenModalInStack() ||
-        revisionModalOpen ||
-        useFilterStore.getState().commandPaletteOpen ||
-        useFilterStore.getState().exportCenterOpen
-
       if (
         !modalOpen &&
         !isTextInput &&
@@ -509,7 +558,21 @@ export default function App() {
       ) {
         e.preventDefault()
         const st = useFilterStore.getState()
+        if (
+          !st.coTuneSplitOpen &&
+          st.cavityConfig.filterKind === 'waveguide_iris' &&
+          st.cavityConfig.waveguideMode === 'circular'
+        ) {
+          st.notify('info', '圆波导 TE111 暂不支持分屏联调', '请在阶段 ③/④ 直接运行全波或 CME 诊断')
+          return
+        }
         st.setCoTuneSplitOpen(!st.coTuneSplitOpen)
+        return
+      }
+
+      if (!modalOpen && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        void useFilterStore.getState().saveManagedProject()
         return
       }
 
@@ -527,7 +590,7 @@ export default function App() {
         return
       }
 
-      if (!isTextInput && (e.ctrlKey || e.metaKey)) {
+      if (!modalOpen && !isTextInput && (e.ctrlKey || e.metaKey)) {
         if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
           e.preventDefault()
           useFilterStore.getState().undo()
@@ -605,7 +668,12 @@ export default function App() {
 
   const openHfssHubOrDrawer = () => {
     if (coTuneSplitOpen) {
-      setHfssDrawerOpen(!hfssDrawerOpen)
+      if (cavityConfig.filterKind === 'coaxial_cavity') {
+        setHfssDrawerOpen(!hfssDrawerOpen)
+      } else {
+        setCoTuneSplitOpen(false)
+        setActiveStage('hfss')
+      }
       return
     }
     setActiveStage('hfss')
@@ -1058,6 +1126,27 @@ export default function App() {
             />
           </div>
 
+          <button
+            type="button"
+            onClick={() => setUpdateModalOpen(true)}
+            className="rf-btn icon ghost relative"
+            aria-label="检查软件更新"
+            title={
+              updateCheckInfo?.has_update && updateCheckInfo.latest_release
+                ? `发现新版本 ${updateCheckInfo.latest_release.tag_name} — 点击查看更新日志与安装包`
+                : '检查 GitHub Releases 远程软件更新'
+            }
+          >
+            <CloudDownload className="w-3.5 h-3.5" />
+            {updateCheckInfo?.has_update && (
+              <span
+                className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full"
+                style={{ background: 'var(--ok)' }}
+                aria-hidden="true"
+              />
+            )}
+          </button>
+
           <NotificationBell />
 
           {zenFocusMode && (
@@ -1339,9 +1428,10 @@ export default function App() {
                       microstrip_spiral_lc: '半集总 T形支节 LPF',
                     }
                     const kLabel = kindMap[cavityConfig.filterKind] ?? cavityConfig.filterKind
-                    const fText = isPlanarLpfKind(cavityConfig.filterKind)
-                      ? `fc=${(spec.filter_type === 'lowpass' ? spec.bandwidth_mhz : spec.center_freq_mhz).toFixed(0)}MHz`
-                      : `${spec.center_freq_mhz.toFixed(0)}±${(spec.bandwidth_mhz / 2).toFixed(0)}MHz`
+                    const fText =
+                      isPlanarLpfKind(cavityConfig.filterKind) || spec.filter_type === 'lowpass'
+                        ? `fc=${(spec.filter_type === 'lowpass' ? spec.bandwidth_mhz : spec.center_freq_mhz).toFixed(0)}MHz`
+                        : `${spec.center_freq_mhz.toFixed(0)}±${(spec.bandwidth_mhz / 2).toFixed(0)}MHz`
                     return `${kLabel} · N=${spec.order} · ${fText}`
                   })()}
                 </span>
@@ -1666,6 +1756,14 @@ export default function App() {
         <ExportCenterModal />
         {revisionModalOpen && (
           <RevisionHistoryModal open={revisionModalOpen} onClose={() => setRevisionModalOpen(false)} />
+        )}
+        {updateModalOpen && (
+          <UpdateCheckerModal
+            open={updateModalOpen}
+            onClose={() => setUpdateModalOpen(false)}
+            initialResult={updateCheckInfo}
+            onCheckResult={setUpdateCheckInfo}
+          />
         )}
       </Suspense>
       <ToastStack />

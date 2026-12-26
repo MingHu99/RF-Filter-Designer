@@ -1,4 +1,4 @@
-import { Wifi } from 'lucide-react'
+import { RefreshCw, Wifi } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useFilterStore } from '../../store/useFilterStore'
 import { formatDualMaterialLabel } from '../em/MaterialDualSwatch'
@@ -20,6 +20,7 @@ export function StatusBar() {
     uiSurface,
     notifications,
     error,
+    reconnectBackend,
   } = useFilterStore(
     useShallow((s) => ({
       wsConnected: s.wsConnected,
@@ -32,6 +33,7 @@ export function StatusBar() {
       uiSurface: s.uiSurface,
       notifications: s.notifications,
       error: s.error,
+      reconnectBackend: s.reconnectBackend,
     })),
   )
 
@@ -47,6 +49,22 @@ export function StatusBar() {
       <span style={{ color: wsConnected ? 'var(--ok)' : 'var(--er)' }}>
         ● {wsConnected ? '引擎就绪' : '离线'}
       </span>
+      {!wsConnected && (
+        <button
+          type="button"
+          onClick={() => void reconnectBackend()}
+          className="inline-flex items-center gap-1 px-1.5 py-0 rounded cursor-pointer font-semibold"
+          style={{
+            background: 'var(--er-s)',
+            border: '1px solid var(--er-l)',
+            color: 'var(--er)',
+          }}
+          title="重新探测本地后端端口并重连实时 WebSocket 引擎"
+        >
+          <RefreshCw className="w-2.5 h-2.5" />
+          重连后端
+        </button>
+      )}
       <span className="inline-flex items-center gap-1">
         <Wifi className="w-2.5 h-2.5" style={{ color: wsConnected ? 'var(--ok)' : 'var(--er)' }} />
         WS {wsLatencyMs !== null ? `${wsLatencyMs} ms` : wsConnected ? 'OK' : '--'}

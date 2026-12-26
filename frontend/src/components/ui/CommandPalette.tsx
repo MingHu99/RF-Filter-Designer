@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Box,
   Camera,
+  CloudDownload,
   Columns2,
   Command,
   Download,
@@ -10,6 +11,7 @@ import {
   Maximize2,
   Play,
   Redo2,
+  RefreshCw,
   Save,
   Search,
   ShieldCheck,
@@ -25,6 +27,7 @@ import {
   isBoxGridCoaxialAssembly,
   isCascadedTripletCoaxialAssembly,
   isCulDeSacCoaxialAssembly,
+  isFoldedCoaxialAssembly,
   isMirrorSymmetricMatrix,
 } from '../../lib/cavityTelemetry'
 import { useDialogFocusTrap } from '../../lib/useDialogFocusTrap'
@@ -60,6 +63,7 @@ export function CommandPalette() {
     refMatrix,
     setActiveStage,
     setActiveTab,
+    setReliabilitySubMode,
     setEmWizardStep,
     setCoTuneSplitOpen,
     toggleZenFocusMode,
@@ -71,6 +75,8 @@ export function CommandPalette() {
     setHfssHalfSymmetry,
     setCavityConfig,
     synthesize,
+    reconnectBackend,
+    saveManagedProject,
     undo,
     redo,
     addSnapshot,
@@ -95,6 +101,7 @@ export function CommandPalette() {
       refMatrix: s.goldenResult?.matrix ?? s.activeMatrix,
       setActiveStage: s.setActiveStage,
       setActiveTab: s.setActiveTab,
+      setReliabilitySubMode: s.setReliabilitySubMode,
       setEmWizardStep: s.setEmWizardStep,
       setCoTuneSplitOpen: s.setCoTuneSplitOpen,
       toggleZenFocusMode: s.toggleZenFocusMode,
@@ -106,6 +113,8 @@ export function CommandPalette() {
       setHfssHalfSymmetry: s.setHfssHalfSymmetry,
       setCavityConfig: s.setCavityConfig,
       synthesize: s.synthesize,
+      reconnectBackend: s.reconnectBackend,
+      saveManagedProject: s.saveManagedProject,
       undo: s.undo,
       redo: s.redo,
       addSnapshot: s.addSnapshot,
@@ -172,6 +181,12 @@ export function CommandPalette() {
       return {
         canToggle: false,
         reason: 'Box / Cul-de-Sac / 级联三元组 (CT) 拓扑不支持单面对称半模型',
+      }
+    }
+    if (isFoldedCoaxialAssembly(effOrder, refMatrix) && effOrder % 2 === 1) {
+      return {
+        canToggle: false,
+        reason: '奇阶 U 型折叠腔体尾腔横跨中心对称面，不支持奇偶模半模型，仅支持全模型',
       }
     }
     if (!isMirrorSymmetricMatrix(refMatrix)) {
@@ -300,6 +315,26 @@ export function CommandPalette() {
         run: () => setActiveStage('analysis'),
       },
       ...([
+        ['tdr', '⑤ 时域反射与脉冲响应 (TDR / IFFT)', 'tdr time domain impulse reflection 时域 脉冲 反射'],
+        ['mc', '⑤ 蒙特卡洛公差良率 (Monte Carlo)', 'mc monte carlo yield tolerance 蒙特卡洛 良率 公差'],
+        ['sensitivity', '⑤ 灵敏度分析与局部扫参 (Sensitivity)', 'sensitivity sweep gradient 灵敏度 扫参 敏感度'],
+        ['spurious', '⑤ 宽带杂散与高次模排查 (Spurious)', 'spurious harmonic higher mode 杂散 谐波 高次模'],
+        ['power', '⑤ 峰值功率 / 击穿 / 微放电 (Power)', 'power breakdown multipaction voltage 功率 击穿 微放电'],
+        ['thermal', '⑤ 温度漂移与热膨胀 (Thermal Drift)', 'thermal cte temperature drift invar 温漂 热膨胀 因瓦'],
+      ] as const).map(([mode, title, kw]) => ({
+        id: `stage-analysis-${mode}`,
+        group: '⑤ 工程可靠性子模块',
+        title,
+        keywords: `stage 5 analysis reliability ${kw}`,
+        icon: ShieldCheck,
+        run: () => {
+          setCoTuneSplitOpen(false)
+          setReliabilitySubMode(mode)
+          setActiveStage('analysis')
+          setActiveTab('reliability')
+        },
+      })),
+      ...([
         [1, 'Tab 1 · 腔杆与 CNC 圆角 R (双金属 / Eigenmode)'],
         [2, 'Tab 2 · 玻珠与 Z 字抽头 (External Qe / 去嵌)'],
         [5, 'Tab 3 · 全高窗与异质螺钉矩阵 (3D 装配 / k 标定 / 活调)'],
@@ -317,6 +352,25 @@ export function CommandPalette() {
           setEmWizardStep(step)
         },
       })),
+      {
+        id: 'save-workspace-project',
+        group: '仿真与调谐操作',
+        title: '保存当前工程至托管工作区',
+        subtitle: '同步写入 projects/<id>/ 下的结构、仿真缓存与调谐历史',
+        shortcut: 'Ctrl+S',
+        keywords: 'save workspace project 保存 工程 工作区',
+        icon: Save,
+        run: () => void saveManagedProject(),
+      },
+      {
+        id: 'reconnect-backend',
+        group: '仿真与调谐操作',
+        title: '重连本地后端计算引擎 (HTTP / WebSocket)',
+        subtitle: '后端重启或桌面 sidecar 换端口时刷新连接并恢复实时调谐',
+        keywords: 'reconnect backend ws health sidecar 重连 后端 引擎',
+        icon: RefreshCw,
+        run: () => void reconnectBackend(),
+      },
       {
         id: 'run-synth',
         group: '仿真与调谐操作',
@@ -506,6 +560,17 @@ export function CommandPalette() {
         icon: FileCode2,
         run: () => triggerEmExport('asm_report_html'),
       },
+      {
+        id: 'app-check-update',
+        group: '系统与版本',
+        title: '检查软件更新 (GitHub Releases)',
+        subtitle: '查询远程 GitHub 仓库最新发行版、查看更新日志并一键下载安装包',
+        keywords: 'update release github version check download installer 更新 版本 检查 下载 安装包 远程',
+        icon: CloudDownload,
+        run: () => {
+          window.dispatchEvent(new CustomEvent('rf:open-update-checker'))
+        },
+      },
     ],
     [
       coTuneSplitOpen,
@@ -519,8 +584,11 @@ export function CommandPalette() {
       toggleZenFocusMode,
       setActiveStage,
       setActiveTab,
+      setReliabilitySubMode,
       setEmWizardStep,
       synthesize,
+      reconnectBackend,
+      saveManagedProject,
       setSymTuneLock,
       setHfssHalfSymmetry,
       toggleSpecCollapsed,
@@ -595,6 +663,26 @@ export function CommandPalette() {
         role="dialog"
         aria-modal="true"
         aria-label="全局命令面板"
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault()
+            e.stopPropagation()
+            setOpen(false)
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault()
+            navSourceRef.current = 'key'
+            setActiveIdx((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0))
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault()
+            navSourceRef.current = 'key'
+            setActiveIdx((i) =>
+              filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0,
+            )
+          } else if (e.key === 'Enter' && document.activeElement === inputRef.current && filtered[activeIdx]) {
+            e.preventDefault()
+            execute(filtered[activeIdx])
+          }
+        }}
         className="rf-glass-pop relative z-10 w-full max-w-xl rounded-xl overflow-hidden"
         style={{
           background: 'var(--s2)',
@@ -610,28 +698,12 @@ export function CommandPalette() {
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="rf-command-palette-listbox"
+            aria-activedescendant={filtered[activeIdx] ? `rf-cmd-opt-${filtered[activeIdx].id}` : undefined}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.preventDefault()
-                e.stopPropagation()
-                setOpen(false)
-              } else if (e.key === 'ArrowDown') {
-                e.preventDefault()
-                navSourceRef.current = 'key'
-                setActiveIdx((i) => (filtered.length > 0 ? (i + 1) % filtered.length : 0))
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault()
-                navSourceRef.current = 'key'
-                setActiveIdx((i) =>
-                  filtered.length > 0 ? (i - 1 + filtered.length) % filtered.length : 0,
-                )
-              } else if (e.key === 'Enter' && filtered[activeIdx]) {
-                e.preventDefault()
-                execute(filtered[activeIdx])
-              }
-            }}
             placeholder="输入命令、阶段、材料或快捷键（如 联调 / silver / hfss / 导出）..."
             className="flex-1 bg-transparent text-xs focus:outline-none"
             style={{ color: 'var(--t0)' }}
@@ -647,7 +719,12 @@ export function CommandPalette() {
           </button>
         </div>
 
-        <div role="listbox" aria-label="可执行命令列表" className="max-h-[54vh] overflow-y-auto py-1.5">
+        <div
+          id="rf-command-palette-listbox"
+          role="listbox"
+          aria-label="可执行命令列表"
+          className="max-h-[54vh] overflow-y-auto py-1.5"
+        >
           {filtered.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs" style={{ color: 'var(--t3)' }}>
               未找到匹配 “{query}” 的命令
@@ -668,6 +745,7 @@ export function CommandPalette() {
                     </div>
                   )}
                   <button
+                    id={`rf-cmd-opt-${item.id}`}
                     ref={(el) => {
                       itemRefs.current[idx] = el
                     }}

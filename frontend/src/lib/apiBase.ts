@@ -54,6 +54,17 @@ export function getWsTuneUrl(): string {
   return base
 }
 
+export function invalidateTauriBackendConfig(): void {
+  runtimeTauriBaseUrl = null
+  runtimeTauriApiToken = null
+  tauriConfigPromise = null
+}
+
+export async function refreshTauriBackendConfig(): Promise<{ baseUrl: string; apiToken: string | null }> {
+  invalidateTauriBackendConfig()
+  return ensureTauriApiReady()
+}
+
 export async function ensureTauriApiReady(): Promise<{ baseUrl: string; apiToken: string | null }> {
   if (!isTauriRuntime()) {
     return { baseUrl: getApiBaseUrl(), apiToken: null }
@@ -121,7 +132,15 @@ export function installApiFetchInterceptor(): void {
       return ensureTauriApiReady().then((cfg) => rewriteWithCfg(cfg.baseUrl, cfg.apiToken))
     }
     if (isApiReq) {
-      return rewriteWithCfg(getApiBaseUrl() || initialBase, runtimeTauriApiToken)
+      const reqPromise = rewriteWithCfg(getApiBaseUrl() || initialBase, runtimeTauriApiToken)
+      if (!useDynamicTauri) return reqPromise
+      return reqPromise.catch((err) => {
+        // Invalidate cached Tauri sidecar port/token on network failure so next retry picks up restarted sidecar
+        if (err instanceof TypeError) {
+          invalidateTauriBackendConfig()
+        }
+        throw err
+      })
     }
     return nativeFetch(input, init)
   }

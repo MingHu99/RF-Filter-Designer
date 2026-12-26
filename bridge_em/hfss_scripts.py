@@ -243,6 +243,30 @@ def build_hfss_update_variables_script(
         "    oDesign = oProject.SetActiveDesign(dname) if dname else oProject.GetActiveDesign()\n"
         "    if oDesign is None:\n"
         "        raise RuntimeError('HFSS 活动工程中暂无活动 Design，请先创建模型。')\n"
+        "    if not odd_dname:\n"
+        "        _act_name = dname or ''\n"
+        "        try:\n"
+        "            if not _act_name:\n"
+        "                _act_name = str(oDesign.GetName() or '')\n"
+        "            _all_des = [str(x) for x in (oProject.GetTopDesignList() or [])]\n"
+        "        except Exception:\n"
+        "            _all_des = []\n"
+        "        for _ev_suf, _od_suf in (('_Even_H', '_Odd_E'), ('_Even', '_Odd')):\n"
+        "            if _act_name.endswith(_ev_suf):\n"
+        "                _cand = _act_name[:-len(_ev_suf)] + _od_suf\n"
+        "                if _cand in _all_des:\n"
+        "                    dname = _act_name\n"
+        "                    odd_dname = _cand\n"
+        "                    break\n"
+        "            elif _act_name.endswith(_od_suf):\n"
+        "                _cand_ev = _act_name[:-len(_od_suf)] + _ev_suf\n"
+        "                if _cand_ev in _all_des:\n"
+        "                    oEven = oProject.SetActiveDesign(_cand_ev)\n"
+        "                    if oEven is not None:\n"
+        "                        oDesign = oEven\n"
+        "                        dname = _cand_ev\n"
+        "                        odd_dname = _act_name\n"
+        "                        break\n"
         "    targets = [(dname or '', oDesign)]\n"
         "    if odd_dname:\n"
         "        oOdd = oProject.SetActiveDesign(odd_dname)\n"
@@ -735,7 +759,11 @@ def build_pyaedt_hfss_script(
     top_diel_tan_d = float(design_dict.get("top_diel_tan_d") or 0.0002)
     substrate_er = float(design_dict.get("substrate_er") or design_dict.get("er") or 3.66)
     substrate_tan_d = float(design_dict.get("substrate_tan_d") or design_dict.get("tan_d") or 0.0037)
-    params_json = json.dumps(design_dict, indent=2, ensure_ascii=False)
+    raw_ft_er = design_dict.get("feedthrough_er") or design_dict.get("port_dielectric_er")
+    feedthrough_er = float(raw_ft_er) if raw_ft_er is not None else 2.1
+    has_custom_ft_er = raw_ft_er is not None and abs(feedthrough_er - 2.1) > 0.05
+    feedthrough_tan_d = float(design_dict.get("feedthrough_tan_d") or 0.0006)
+    params_json_literal = repr(json.dumps(design_dict, indent=2, ensure_ascii=True))
     solution = "Eigenmode" if study_type == "eigenmode" else "DrivenModal"
     return f'''"""Auto-generated pyAEDT 1.x HFSS script ({filter_kind}, {study_type}).
 
@@ -761,7 +789,7 @@ WAVEPORT_DEEMBED = {waveport_deembed}    # De-embed WavePort reference plane to 
 DEEMBED_DIST_MM = {deembed_dist_mm:.4f}  # Port feedthrough penetration wall thickness (mm)
 RUN_SIMULATION = False                   # Set True after verifying Wave Ports & air/vacuum box
 
-DESIGN_PARAMS = json.loads(r"""{params_json}""")
+DESIGN_PARAMS = json.loads({params_json_literal})
 FILTER_KIND = "{filter_kind}"
 DESIGN = DESIGN_PARAMS
 
@@ -831,6 +859,16 @@ if any("substrate" in o.lower() for o in hfss.modeler.object_names):
         m_sub.permittivity = SUBSTRATE_ER
         m_sub.permeability = 1.0
         m_sub.dielectric_loss_tangent = SUBSTRATE_TAND
+FEEDTHROUGH_ER = {feedthrough_er:.4f}
+FEEDTHROUGH_TAND = {feedthrough_tan_d:.6f}
+FEEDTHROUGH_CUSTOM = {has_custom_ft_er}
+FEEDTHROUGH_MAT = f"Feedthrough_Diel_er{{FEEDTHROUGH_ER:.2f}}".replace(".", "p") if FEEDTHROUGH_CUSTOM else "Teflon (tm)"
+if FEEDTHROUGH_CUSTOM and any(("glass" in o.lower() or "bead" in o.lower() or ("port" in o.lower() and "diel" in o.lower())) for o in hfss.modeler.object_names):
+    if not hfss.materials.checkifmaterialexists(FEEDTHROUGH_MAT):
+        m_ft = hfss.materials.add_material(FEEDTHROUGH_MAT)
+        m_ft.permittivity = FEEDTHROUGH_ER
+        m_ft.permeability = 1.0
+        m_ft.dielectric_loss_tangent = FEEDTHROUGH_TAND
 
 # 3. Assign conductor / dielectric materials by object name
 housing_kw = ("wall", "floor", "lid", "cover", "iris", "housing", "loop_bracket")
@@ -849,13 +887,17 @@ for obj_name in list(hfss.modeler.object_names):
     elif "substrate" in low:
         hfss.assign_material([obj_name], SUBSTRATE_MAT)
     elif (
+        ("glass" in low and "sleeve" not in low)
+        or ("bead" in low and "sleeve" not in low and "pin" not in low)
+        or (FEEDTHROUGH_CUSTOM and "port" in low and "diel" in low and "sleeve" not in low)
+    ):
+        hfss.assign_material([obj_name], FEEDTHROUGH_MAT)
+    elif (
         "teflon" in low
         or "ptfe" in low
         or "insulator" in low
         or "bushing" in low
         or ("diel" in low and "sleeve" not in low)
-        or ("glass" in low and "sleeve" not in low)
-        or ("bead" in low and "sleeve" not in low and "pin" not in low)
     ):
         hfss.assign_material([obj_name], "Teflon (tm)")
     elif "screw" in low or "tuner_" in low:
@@ -952,7 +994,10 @@ if "{solution}" == "DrivenModal":
             created_waveports.append((port_name, round(deemb_wg, 4)))
     elif all_bbs and FILTER_KIND == "waveguide_circular":
         # Circular waveguide TE111 WavePorts (single-mode or orthogonal dual-mode) at -X / +X flange planes
-        cwg_body_objs = [o for o in all_objs if "dowel" not in o.lower()]
+        # Exclude protruding alignment dowels/bolts/fasteners so WavePort sheets land flush on flange apertures
+        cwg_body_objs = [
+            o for o in all_objs if not any(tok in o.lower() for tok in ("dowel", "bolt", "fastener"))
+        ]
         cwg_bbs = [hfss.modeler[o].bounding_box for o in (cwg_body_objs or all_objs)]
         cx0 = min(bb[0] for bb in cwg_bbs)
         cx1 = max(bb[3] for bb in cwg_bbs)
@@ -1033,13 +1078,28 @@ if "{solution}" == "DrivenModal":
                 port_name = f"Port{{p_idx}}"
                 if hasattr(hfss, "wave_port"):
                     hfss.wave_port(assignment=sh_p, name=port_name, deembed=0.0)
+                    if abs(z0_planar - 50.0) > 1e-3:
+                        try:
+                            hfss.oboundary.EditWavePort(
+                                port_name,
+                                [
+                                    "NAME:" + port_name,
+                                    "RenormalizeAllTerminals:=", True,
+                                    "RenormImp:=", f"{{z0_planar:g}}ohm",
+                                ],
+                            )
+                        except Exception:
+                            pass
                 else:
-                    hfss.oboundary.AssignWavePort([
+                    wp_coax_args = [
                         "NAME:" + port_name, "Objects:=", [sh_p], "NumModes:=", 1,
                         "RenormalizeAllTerminals:=", True, "UseLineModeAlignment:=", False, "DoDeembed:=", False,
                         ["NAME:Modes", ["NAME:Mode1", "ModeNum:=", 1, "UseIntLine:=", False, "CharImp:=", "Zpi"]],
                         "ShowReporterFilter:=", False, "ReporterFilter:=", [True], "UseAnalyticAlignment:=", False,
-                    ])
+                    ]
+                    if abs(z0_planar - 50.0) > 1e-3:
+                        wp_coax_args.extend(["RenormImp:=", f"{{z0_planar:g}}ohm"])
+                    hfss.oboundary.AssignWavePort(wp_coax_args)
                 created_waveports.append((port_name, 0.0))
         else:
             sx0 = min(bb[0] for bb in sub_bbs) if sub_bbs else min(bb[0] for bb in all_bbs)
@@ -1265,7 +1325,7 @@ if is_planar_siw:
     sub_objs_5 = [o for o in cur_objs if "substrate" in o.lower()]
     via_probe_objs_5 = [
         o for o in cur_objs
-        if any(k in o.lower() for k in ("ground_via", "siw_via_fence", "coax_probe"))
+        if any(k in o.lower() for k in ("ground_via", "siw_via_fence", "coax_probe", "cpwg_stitch_via"))
     ]
     if sub_objs_5 and via_probe_objs_5:
         hfss.modeler.subtract(sub_objs_5, via_probe_objs_5, keep_originals=True)
@@ -1314,7 +1374,36 @@ if is_planar_siw:
             )
             if solid_tools_5:
                 hfss.modeler.subtract([air_box_name], solid_tools_5, keep_originals=True)
-            hfss.assign_radiation_boundary_to_objects([air_box_name])
+            # Assign Radiation BC ONLY to exterior non-ground/non-port faces of AirRegion
+            # (never onto internal Substrate/Copper/LumpedPort interfaces!)
+            az1_5 = sub_h_5 + pad_z_5
+            rad_face_ids_5 = []
+            try:
+                air_obj_5 = hfss.modeler[air_box_name]
+                for f_obj_5 in getattr(air_obj_5, "faces", []):
+                    fc_5 = getattr(f_obj_5, "center", None)
+                    if not fc_5 or len(fc_5) < 3:
+                        continue
+                    fx_5, fy_5, fz_5 = float(fc_5[0]), float(fc_5[1]), float(fc_5[2])
+                    if abs(fz_5 - az0_5) <= 1e-3:
+                        continue  # Ground plane bottom
+                    on_neg_x = abs(fx_5 - ax0_5) <= 1e-3
+                    on_pos_x = abs(fx_5 - ax1_5) <= 1e-3
+                    on_neg_y = abs(fy_5 - ay0_5) <= 1e-3
+                    on_pos_y = abs(fy_5 - ay1_5) <= 1e-3
+                    on_top_z = abs(fz_5 - az1_5) <= 1e-3
+                    if on_neg_x and "-x" in ported_x_sides and fz_5 <= sub_h_5 + 0.05:
+                        continue
+                    if on_pos_x and "+x" in ported_x_sides and fz_5 <= sub_h_5 + 0.05:
+                        continue
+                    if on_neg_x or on_pos_x or on_neg_y or on_pos_y or on_top_z:
+                        rad_face_ids_5.append(f_obj_5.id)
+            except Exception:
+                rad_face_ids_5 = []
+            if rad_face_ids_5:
+                hfss.assign_radiation_boundary_to_faces(rad_face_ids_5, boundary_name="Rad_OpenAir")
+            else:
+                hfss.assign_radiation_boundary_to_objects([air_box_name])
         else:
             shield_air_h_5 = max(1.0, float(DESIGN.get("shield_air_height_mm") or 6.0))
             hfss.modeler.create_box(
@@ -1327,6 +1416,20 @@ if is_planar_siw:
             if metal_tools_5:
                 hfss.modeler.subtract([air_box_name], metal_tools_5, keep_originals=True)
 else:
+    # Subtract any tuning screw/tuner solids from outer housing/barrel solids to prevent multi-material overlap
+    tuner_objs_5 = [
+        o for o in hfss.modeler.object_names
+        if ("screw" in o.lower() or "tuner_" in o.lower()) and not o.lower().endswith("_seat")
+    ]
+    housing_barrel_5 = [
+        o for o in hfss.modeler.object_names
+        if o not in tuner_objs_5 and any(k in o.lower() for k in ("barrel", "wall", "lid", "housing", "floor"))
+    ]
+    if tuner_objs_5 and housing_barrel_5:
+        try:
+            hfss.modeler.subtract(housing_barrel_5, tuner_objs_5, keep_originals=True)
+        except Exception:
+            pass
     hfss.modeler.create_air_region(x_pos=10, y_pos=10, z_pos=10, x_neg=10, y_neg=10, z_neg=10, is_percentage=True)
 
 # 6. Create HFSS Solution Setup & Frequency Sweep (PyAEDT 1.x API)
@@ -1373,6 +1476,7 @@ def build_openems_palace_bundle(
     shield_air_height_mm: float | None = None,
     board_x_bounds_mm: list[float] | tuple[float, float] | None = None,
     air_domain_boxes_mm: list[list[float]] | None = None,
+    dual_mode: bool = False,
 ) -> dict[str, Any]:
     """Generate multi-domain Gmsh MSH2 mesh script, AWS Palace FEM JSON, and STL-backed openEMS FDTD driver."""
     z0_val = max(1.0, float(z0_ohm))
@@ -1649,6 +1753,16 @@ def build_openems_palace_bundle(
         )
         air_box_geo_decl = "\n".join(air_box_init_lines)
         air_box_ref = "air_box_vols()"
+    elif safe_kind == "waveguide_circular":
+        # Cylindrical air domain strictly inside the circular waveguide barrel wall (never square-box corner spill!)
+        air_r_cyl = max(0.5, 0.5 * min(air_dy, air_dz))
+        air_cy_cyl = air_y0 + 0.5 * air_dy
+        air_cz_cyl = air_z0 + 0.5 * air_dz
+        air_box_geo_decl = (
+            "air_box = newv;\n"
+            f"Cylinder(air_box) = {{{air_x0:.4f}, {air_cy_cyl:.4f}, {air_cz_cyl:.4f}, {air_dx:.4f}, 0.0, 0.0, {air_r_cyl:.4f}}};"
+        )
+        air_box_ref = "air_box"
     else:
         air_box_geo_decl = (
             "air_box = newv;\n"
@@ -1868,10 +1982,22 @@ Save "filter_mesh.msh";
     if use_absorbing_bc:
         palace_boundaries["Absorbing"] = {"Attributes": [abs_attr_id], "Order": 2}
     if is_waveguide:
-        palace_boundaries["WavePort"] = [
-            {"Index": p_i, "Attributes": [p_i], "Mode": 1, "Excitation": p_i}
-            for p_i in range(1, num_ports + 1)
-        ]
+        if safe_kind == "waveguide_circular" and bool(dual_mode):
+            # Dual-mode circular waveguide: excite both orthogonal degenerate TE11 modes (Mode 1 & Mode 2)
+            wp_entries: list[dict[str, Any]] = []
+            wp_idx = 1
+            for p_i in range(1, num_ports + 1):
+                for mode_num in (1, 2):
+                    wp_entries.append(
+                        {"Index": wp_idx, "Attributes": [p_i], "Mode": mode_num, "Excitation": wp_idx}
+                    )
+                    wp_idx += 1
+            palace_boundaries["WavePort"] = wp_entries
+        else:
+            palace_boundaries["WavePort"] = [
+                {"Index": p_i, "Attributes": [p_i], "Mode": 1, "Excitation": p_i}
+                for p_i in range(1, num_ports + 1)
+            ]
     else:
         palace_port_dir = "+Z" if is_planar_edge else "+R"
         palace_boundaries["LumpedPort"] = [
@@ -2037,36 +2163,6 @@ Save "filter_mesh.msh";
     ny_g = max(21, min(71, int(round((gy1 - gy0) / max(0.4, min(1.5, dy / 30.0)))) + 1))
     nz_g = max(21, min(61, int(round((gz1 - gz0) / max(0.3, min(1.5, dz / 25.0)))) + 1))
 
-    # Extend rectangular waveguide outer metal sleeve walls straight into the outer PML_8 boundary
-    # so TE10 ports never suffer open-air gap scattering between the flange face and PML!
-    wg_pml_ext_boxes: list[tuple[list[float], list[float]]] = []
-    if is_waveguide:
-        for p_wg in all_openems_ports:
-            pc_w = p_wg["center"]
-            w_ap_w = float(p_wg["width_mm"])
-            h_ap_w = float(p_wg["height_mm"])
-            sgn_w = float(p_wg["sign"])
-            wt_ext = max(1.0, min(2.5, 0.15 * min(w_ap_w, h_ap_w)))
-            x_e0, x_e1 = (gx0, float(pc_w[0])) if sgn_w < 0 else (float(pc_w[0]), gx1)
-            if x_e1 - x_e0 <= 1e-4:
-                continue
-            yi0 = round(float(pc_w[1]) - 0.5 * w_ap_w, 4)
-            yi1 = round(float(pc_w[1]) + 0.5 * w_ap_w, 4)
-            zi0 = round(float(pc_w[2]) - 0.5 * h_ap_w, 4)
-            zi1 = round(float(pc_w[2]) + 0.5 * h_ap_w, 4)
-            yo0 = round(max(gy0, yi0 - wt_ext), 4)
-            yo1 = round(min(gy1, yi1 + wt_ext), 4)
-            zo0 = round(max(gz0, zi0 - wt_ext), 4)
-            zo1 = round(min(gz1, zi1 + wt_ext), 4)
-            wg_pml_ext_boxes.extend(
-                [
-                    ([round(x_e0, 4), yo0, zo0], [round(x_e1, 4), yo1, zi0]),
-                    ([round(x_e0, 4), yo0, zi1], [round(x_e1, 4), yo1, zo1]),
-                    ([round(x_e0, 4), yo0, zi0], [round(x_e1, 4), yi0, zi1]),
-                    ([round(x_e0, 4), yi1, zi0], [round(x_e1, 4), yo1, zi1]),
-                ]
-            )
-
     def _merge_grid_lines_list(
         lo_v: float,
         hi_v: float,
@@ -2074,9 +2170,12 @@ Save "filter_mesh.msh";
         snaps: list[float],
         priority_snaps: list[float],
         min_gap_floor: float = 0.08,
+        pml_cells: int = 8,
     ) -> list[float]:
         # Always preserve critical priority planes (e.g. z=0 ground, z=sub_h trace, port bounds)
-        # while enforcing CFL-safe spacing on background & auxiliary lines so thin copper never collapses dt.
+        # while enforcing CFL-safe spacing on background & auxiliary lines, then explicitly append
+        # `pml_cells` uniform buffer cells strictly OUTSIDE [lo_v, hi_v] so PML_8 NEVER overlaps
+        # ports, ground planes, or cavity resonators!
         min_gap = max(min_gap_floor, (hi_v - lo_v) / 220.0)
         prio_sorted = sorted({round(v, 5) for v in priority_snaps})
         kept: list[float] = []
@@ -2089,12 +2188,66 @@ Save "filter_mesh.msh";
             if all(abs(v - k) >= min_gap for k in kept):
                 kept.append(v)
         kept.sort()
+        if pml_cells > 0 and len(kept) >= 2:
+            nom_step = max(min_gap, (hi_v - lo_v) / max(1, n_pts - 1))
+            step_lo = max(min_gap, min(nom_step, kept[1] - kept[0] if (kept[1] - kept[0]) > 1e-4 else nom_step))
+            step_hi = max(min_gap, min(nom_step, kept[-1] - kept[-2] if (kept[-1] - kept[-2]) > 1e-4 else nom_step))
+            pad_lo = [round(kept[0] - step_lo * k, 5) for k in range(pml_cells, 0, -1)]
+            pad_hi = [round(kept[-1] + step_hi * k, 5) for k in range(1, pml_cells + 1)]
+            kept = pad_lo + kept + pad_hi
         return kept
 
     z_gap_floor = max(0.05, min(0.08, 0.35 * sub_h)) if is_planar else 0.08
     py_x_lines = _merge_grid_lines_list(gx0, gx1, nx_g, snap_x, priority_snap_x)
     py_y_lines = _merge_grid_lines_list(gy0, gy1, ny_g, snap_y, priority_snap_y)
     py_z_lines = _merge_grid_lines_list(gz0, gz1, nz_g, snap_z, priority_snap_z, min_gap_floor=z_gap_floor)
+    pml_x0, pml_x1 = py_x_lines[0], py_x_lines[-1]
+    pml_y0, pml_y1 = py_y_lines[0], py_y_lines[-1]
+    pml_z0, pml_z1 = py_z_lines[0], py_z_lines[-1]
+
+    # Extend rectangular waveguide outer metal sleeve walls straight into the outer PML_8 boundary
+    # so TE10 ports never suffer open-air gap scattering between the flange face and PML!
+    # Skip rectangular box sleeves for circular waveguide, and clamp shared-face folded waveguide
+    # inner walls to the septum midplane so adjacent ports never short-circuit each other.
+    wg_pml_ext_boxes: list[tuple[list[float], list[float]]] = []
+    if is_waveguide and safe_kind != "waveguide_circular":
+        for p_wg in all_openems_ports:
+            pc_w = p_wg["center"]
+            w_ap_w = float(p_wg["width_mm"])
+            h_ap_w = float(p_wg["height_mm"])
+            sgn_w = float(p_wg["sign"])
+            wt_ext = max(1.0, min(2.5, 0.15 * min(w_ap_w, h_ap_w)))
+            x_e0, x_e1 = (pml_x0, float(pc_w[0])) if sgn_w < 0 else (float(pc_w[0]), pml_x1)
+            if x_e1 - x_e0 <= 1e-4:
+                continue
+            yi0 = round(float(pc_w[1]) - 0.5 * w_ap_w, 4)
+            yi1 = round(float(pc_w[1]) + 0.5 * w_ap_w, 4)
+            zi0 = round(float(pc_w[2]) - 0.5 * h_ap_w, 4)
+            zi1 = round(float(pc_w[2]) + 0.5 * h_ap_w, 4)
+            # Detect adjacent same-face waveguide port (e.g. u_folded) and clamp inner wall at midplane
+            yo0_lim = pml_y0
+            yo1_lim = pml_y1
+            for other_p in all_openems_ports:
+                if other_p["index"] == p_wg["index"]:
+                    continue
+                if float(other_p["sign"]) == sgn_w and abs(float(other_p["center"][0]) - float(pc_w[0])) < 1.0:
+                    y_mid = 0.5 * (float(pc_w[1]) + float(other_p["center"][1]))
+                    if float(other_p["center"][1]) < float(pc_w[1]):
+                        yo0_lim = max(yo0_lim, y_mid)
+                    else:
+                        yo1_lim = min(yo1_lim, y_mid)
+            yo0 = round(max(yo0_lim, yi0 - wt_ext), 4)
+            yo1 = round(min(yo1_lim, yi1 + wt_ext), 4)
+            zo0 = round(max(pml_z0, zi0 - wt_ext), 4)
+            zo1 = round(min(pml_z1, zi1 + wt_ext), 4)
+            wg_pml_ext_boxes.extend(
+                [
+                    ([round(x_e0, 4), yo0, zo0], [round(x_e1, 4), yo1, zi0]),
+                    ([round(x_e0, 4), yo0, zi1], [round(x_e1, 4), yo1, zo1]),
+                    ([round(x_e0, 4), yo0, zi0], [round(x_e1, 4), yi0, zi1]),
+                    ([round(x_e0, 4), yi1, zi0], [round(x_e1, 4), yo1, zi1]),
+                ]
+            )
 
     diel_specs_py = json.dumps(
         [
@@ -2126,8 +2279,14 @@ Save "filter_mesh.msh";
                 "    ]:\n"
                 "        wg_pml_metal.AddBox(ext_b1, ext_b2, priority=100)\n\n"
             )
+        wg_circ_warn_py = (
+            "    print('[openEMS][WARN] Circular waveguide uses rectangular TE10 aperture approximation in Cartesian FDTD; use AWS Palace FEM (filter_mesh.msh + palace_config.json) for exact cylindrical TE11/dual-mode extraction.')\n"
+            if safe_kind == "waveguide_circular"
+            else ""
+        )
         openems_add_ports_code = (
-            wg_ext_py_block
+            wg_circ_warn_py
+            + wg_ext_py_block
             + "    ports = {}\n"
             "    for p_idx, p_lo, p_hi, prop_dir, wg_a_m, wg_b_m in PORT_DEFS:\n"
             "        ports[p_idx] = FDTD.AddRectWaveGuidePort(\n"
@@ -2461,6 +2620,12 @@ for exc_port in range(1, num_ports + 1):
         "openems_xml": openems_xml,
         "openems_xml_ports": openems_xml_ports,
         "openems_meta": {
+            "circular_wg_caveat": (
+                "Cartesian openEMS approximates circular TE11 via rectangular aperture; AWS Palace FEM is recommended for exact circular/dual-mode waveguides."
+                if safe_kind == "waveguide_circular"
+                else None
+            ),
+            "dual_mode": bool(dual_mode),
             "f_start_hz": f_start_ghz * 1e9,
             "f_stop_hz": f_stop_ghz * 1e9,
             "num_points": 201,

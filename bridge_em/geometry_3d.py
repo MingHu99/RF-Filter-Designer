@@ -191,7 +191,12 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
             )
     bbox = _compute_model_bbox(parts)
     iris_ts = resolve_iris_thicknesses(params)
-    iris_hs = resolve_iris_heights(params)
+    raw_ih_meta = getattr(params, "iris_heights_mm", None)
+    iris_hs = (
+        tuple(_clamp(float(v), 0.1, float(params.cavity_height_mm)) for v in raw_ih_meta)
+        if raw_ih_meta is not None and len(raw_ih_meta) == max(0, params.order - 1)
+        else resolve_iris_heights(params)
+    )
     ft_dims = resolve_feedthrough_dims(params)
     r_hole = max(float(ft_dims["r_diel"]), float(ft_dims["r_sleeve"]))
     raw_ports = (
@@ -255,7 +260,10 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
     from bridge_em.coax_fasteners import build_coax_fastener_3d_parts, build_coax_fastener_plan
     from bridge_em.dfm_rules import evaluate_coax_dfm_rules
 
-    dfm_rep = evaluate_coax_dfm_rules(params)
+    dfm_rep = evaluate_coax_dfm_rules(
+        params,
+        cavity_centers_xy=[(float(c[0]), float(c[1])) for c in centers_xy],
+    )
     dfm_summary = {
         "status": dfm_rep["status"],
         "prohibited_count": int(dfm_rep["prohibited_count"]),
@@ -276,15 +284,42 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
         for p in (canon_spec.get("ports") or ())
         if p.get("outer") is not None
     ]
+    import re
+
     tuning_screw_xy: list[tuple[float, float, float]] = []
+    base_iris_screw_ds = list(resolve_iris_screw_depths(params))
+    iris_screw_depths_by_pair: dict[str, float] = {
+        f"{k_idx + 1}-{k_idx + 2}": round(float(d_val), 6)
+        for k_idx, d_val in enumerate(base_iris_screw_ds)
+    }
+    coup_screw_re = re.compile(
+        r"^(?:iris_coupling_screw|cross_coupling_screw|box_coupling_screw|cds_coupling_screw|ct_coupling_screw)_(\d+)_(\d+)$"
+    )
     for p in parts:
         if p.category == "tuning_screw":
+            m_cs = coup_screw_re.match(p.id)
             for prim in p.primitives:
                 if isinstance(prim, CylinderPrimitive3D) and prim.axis == "z":
-                    tuning_screw_xy.append(
-                        (float(prim.center_start[0]), float(prim.center_start[1]), float(prim.radius))
-                    )
+                    if m_cs is not None:
+                        ca, cb = int(m_cs.group(1)), int(m_cs.group(2))
+                        lo_p, hi_p = (ca, cb) if ca < cb else (cb, ca)
+                        d_emitted = round(
+                            max(0.0, float(params.cavity_height_mm) - float(prim.center_start[2])),
+                            6,
+                        )
+                        iris_screw_depths_by_pair[f"{lo_p}-{hi_p}"] = d_emitted
+                        if hi_p == lo_p + 1 and 0 <= lo_p - 1 < len(base_iris_screw_ds):
+                            base_iris_screw_ds[lo_p - 1] = d_emitted
+                    else:
+                        tuning_screw_xy.append(
+                            (
+                                float(prim.center_start[0]),
+                                float(prim.center_start[1]),
+                                float(prim.radius),
+                            )
+                        )
                     break
+    resolved_iris_screw_ds = tuple(round(float(v), 6) for v in base_iris_screw_ds)
 
     mechanical_fasteners = build_coax_fastener_plan(
         outer_bounds_xy=((outer_x_min, outer_y_min), (outer_x_max, outer_y_max)),
@@ -350,6 +385,8 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
             "iris_thickness_mm": params.iris_thickness_mm,
             "iris_thicknesses_mm": iris_ts,
             "iris_coupling_screw_depth_mm": params.iris_coupling_screw_depth_mm,
+            "iris_screw_depths_mm": resolved_iris_screw_ds,
+            "iris_screw_depths_by_pair": iris_screw_depths_by_pair,
             "wall_thickness_mm": params.wall_thickness_mm,
             "cover_thickness_mm": walls["t_cover"],
             "side_wall_thickness_mm": walls["t_side"],

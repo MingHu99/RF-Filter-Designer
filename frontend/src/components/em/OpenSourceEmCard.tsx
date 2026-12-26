@@ -2,6 +2,7 @@ import { parseTouchstonePreview } from '../../lib/touchstonePreview'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { EChartsOption } from 'echarts'
 import {
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -11,14 +12,17 @@ import {
   FolderDown,
   Play,
   RefreshCw,
+  RotateCcw,
   Send,
+  Sparkles,
   Square,
   Terminal,
+  Upload,
 } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
-import { extractApiError, fetchBlob, getJsonEnvelope, postJsonEnvelope } from '../../lib/apiClient'
+import { ApiHttpError, fetchBlob, getJsonEnvelope, postJsonEnvelope } from '../../lib/apiClient'
 import { downloadBinaryBlob, downloadTextBlob } from '../../lib/download'
-import { computeMatrixSignature } from '../../lib/requestEpoch'
+import { computeMatrixSignature, computePlanarConfigSignature } from '../../lib/requestEpoch'
 import { useFilterStore } from '../../store/useFilterStore'
 import { EChartBox } from '../EChartBox'
 
@@ -66,6 +70,64 @@ const JOB_STATUS_LABELS: Record<string, string> = {
   stopped: '已中止',
 }
 
+interface ExternalAsmSessionState {
+  session_id: string
+  originSig?: string
+  filter_kind: string
+  topology: string
+  order: number
+  center_freq_mhz: number
+  bandwidth_mhz: number
+  target_rl_db: number
+  iteration_count: number
+  converged: boolean
+  best_iter: number | null
+  best_rl_db: number | null
+  best_err_norm: number | null
+  trust_radius: number
+  lm_lambda: number
+  current_vars_mm: Record<string, number>
+  current_payload: Record<string, unknown>
+  best_vars_mm: Record<string, number>
+  best_payload: Record<string, unknown>
+  history: Array<{
+    iteration: number
+    source: string
+    passband_rl_db: number
+    passband_il_db: number
+    err_norm: number
+    cme_rmse: number
+    converged: boolean
+    delta_vars_mm: Record<string, number>
+    next_vars_mm: Record<string, number>
+  }>
+  latest_step?: {
+    iteration: number
+    source: string
+    passband_rl_db: number
+    passband_il_db: number
+    err_norm: number
+    cme_rmse: number
+    converged: boolean
+    delta_vars_mm: Record<string, number>
+    next_vars_mm: Record<string, number>
+    freq_mhz?: number[]
+    s11_db?: number[]
+    s21_db?: number[]
+  }
+}
+
+const EXTERNAL_ASM_SUPPORTED_KINDS = new Set([
+  'coaxial_cavity',
+  'siw_cavity',
+  'waveguide_iris',
+  'microstrip_coupled_line',
+  'microstrip_hairpin',
+  'microstrip_open_loop',
+  'microstrip_interdigital',
+  'microstrip_stub_lc',
+])
+
 export interface OpenSourceEmCardProps {
   filterKind: string
   centerFreqMhz: number
@@ -84,23 +146,35 @@ export function OpenSourceEmCard({
   const {
     specOrder,
     specTopology,
+    specReturnLossDb,
     activeMatrix,
+    goldenMatrix,
     cavityConfig,
     emLiveTuneOverrides,
     diplexerConfig,
     setCmeState,
     setActiveTab,
+    setPlanarAsmConverged,
+    setEmLiveTuneOverrides,
+    recordTuningRound,
+    clearStageStale,
     notify,
   } = useFilterStore(
     useShallow((s) => ({
       specOrder: s.spec.order,
       specTopology: s.spec.topology,
+      specReturnLossDb: s.spec.return_loss_db,
       activeMatrix: s.activeMatrix,
+      goldenMatrix: s.goldenResult?.matrix ?? null,
       cavityConfig: s.cavityConfig,
       emLiveTuneOverrides: s.emLiveTuneOverrides,
       diplexerConfig: s.diplexerConfig,
       setCmeState: s.setCmeState,
       setActiveTab: s.setActiveTab,
+      setPlanarAsmConverged: s.setPlanarAsmConverged,
+      setEmLiveTuneOverrides: s.setEmLiveTuneOverrides,
+      recordTuningRound: s.recordTuningRound,
+      clearStageStale: s.clearStageStale,
       notify: s.notify,
     })),
   )
@@ -114,10 +188,20 @@ export function OpenSourceEmCard({
   const [zipBusy, setZipBusy] = useState(false)
   const [logsOpen, setLogsOpen] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+  const [extAsmOpen, setExtAsmOpen] = useState(false)
+  const [extAsmSession, setExtAsmSession] = useState<ExternalAsmSessionState | null>(null)
+  const [extAsmBusy, setExtAsmBusy] = useState(false)
+  const [extAsmErr, setExtAsmErr] = useState<string | null>(null)
+  const [extAsmDamping, setExtAsmDamping] = useState<number>(1.0)
+  const [extAsmMode, setExtAsmMode] = useState<'design_screwless' | 'screw_tune'>('design_screwless')
+  const extAsmFileInputRef = useRef<HTMLInputElement | null>(null)
   const mountedRef = useRef(true)
   const capsAbortRef = useRef<AbortController | null>(null)
   const launchAbortRef = useRef<AbortController | null>(null)
   const zipAbortRef = useRef<AbortController | null>(null)
+  const extAsmAbortRef = useRef<AbortController | null>(null)
+  const extAsmEpochRef = useRef<number>(0)
+  const currentDesignSigRef = useRef<string>('')
 
   const currentDesignSig = useMemo(
     () =>
@@ -156,7 +240,100 @@ export function OpenSourceEmCard({
       diplexerConfig,
     ],
   )
+  currentDesignSigRef.current = currentDesignSig
   const isJobStale = Boolean(job?.originSig && job.originSig !== currentDesignSig)
+  const isExtAsmStale = Boolean(extAsmSession?.originSig && extAsmSession.originSig !== currentDesignSig)
+
+  const extAsmSParamOption = useMemo<EChartsOption | null>(() => {
+    const st = extAsmSession?.latest_step
+    if (!st || !Array.isArray(st.freq_mhz) || st.freq_mhz.length < 2) return null
+    const f = st.freq_mhz
+    const s11 = st.s11_db ?? []
+    const s21 = st.s21_db ?? []
+    return {
+      animation: false,
+      backgroundColor: 'transparent',
+      grid: { left: 42, right: 14, top: 26, bottom: 26 },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: '#0f172a',
+        borderColor: '#334155',
+        textStyle: { color: '#e2e8f0', fontSize: 10.5 },
+      },
+      legend: { top: 2, textStyle: { color: '#94a3b8', fontSize: 10 } },
+      xAxis: {
+        type: 'value',
+        scale: true,
+        name: 'MHz',
+        nameGap: 18,
+        nameTextStyle: { color: '#94a3b8', fontSize: 9.5 },
+        axisLabel: { color: '#94a3b8', fontSize: 9.5 },
+        axisLine: { lineStyle: { color: '#334155' } },
+        splitLine: { lineStyle: { color: '#1e293b' } },
+      },
+      yAxis: {
+        type: 'value',
+        name: 'dB',
+        min: -60,
+        max: 2,
+        nameTextStyle: { color: '#94a3b8', fontSize: 9.5 },
+        axisLabel: { color: '#94a3b8', fontSize: 9.5 },
+        axisLine: { lineStyle: { color: '#334155' } },
+        splitLine: { lineStyle: { color: '#1e293b' } },
+      },
+      series: [
+        { name: 'S11 (dB)', type: 'line', showSymbol: false, data: f.map((x, i) => [x, s11[i] ?? null]), lineStyle: { color: '#38bdf8', width: 1.8 } },
+        { name: 'S21 (dB)', type: 'line', showSymbol: false, data: f.map((x, i) => [x, s21[i] ?? null]), lineStyle: { color: '#fb923c', width: 1.8 } },
+      ],
+    }
+  }, [extAsmSession?.latest_step])
+
+  const extAsmConvOption = useMemo<EChartsOption | null>(() => {
+    const hist = extAsmSession?.history
+    if (!hist || hist.length === 0) return null
+    const iters = hist.map((h) => `#${h.iteration}`)
+    return {
+      animation: false,
+      backgroundColor: 'transparent',
+      grid: { left: 40, right: 44, top: 26, bottom: 24 },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: '#0f172a',
+        borderColor: '#334155',
+        textStyle: { color: '#e2e8f0', fontSize: 10.5 },
+      },
+      legend: { top: 2, textStyle: { color: '#94a3b8', fontSize: 10 } },
+      xAxis: {
+        type: 'category',
+        data: iters,
+        axisLabel: { color: '#94a3b8', fontSize: 9.5 },
+        axisLine: { lineStyle: { color: '#334155' } },
+      },
+      yAxis: [
+        {
+          type: 'value',
+          name: 'RL (dB)',
+          nameTextStyle: { color: '#94a3b8', fontSize: 9.5 },
+          axisLabel: { color: '#94a3b8', fontSize: 9.5 },
+          axisLine: { lineStyle: { color: '#334155' } },
+          splitLine: { lineStyle: { color: '#1e293b' } },
+        },
+        {
+          type: 'value',
+          name: '||ΔM||',
+          min: 0,
+          nameTextStyle: { color: '#94a3b8', fontSize: 9.5 },
+          axisLabel: { color: '#94a3b8', fontSize: 9.5 },
+          axisLine: { lineStyle: { color: '#334155' } },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        { name: '通带 RL (dB)', type: 'line', yAxisIndex: 0, data: hist.map((h) => h.passband_rl_db), smooth: false, lineStyle: { color: '#34d399', width: 2 }, itemStyle: { color: '#34d399' } },
+        { name: '||ΔM|| 残差', type: 'line', yAxisIndex: 1, data: hist.map((h) => h.err_norm), lineStyle: { color: '#fbbf24', type: 'dashed', width: 1.6 }, itemStyle: { color: '#fbbf24' } },
+      ],
+    }
+  }, [extAsmSession?.history])
 
   const refreshCaps = async () => {
     capsAbortRef.current?.abort()
@@ -186,9 +363,11 @@ export function OpenSourceEmCard({
     void refreshCaps()
     return () => {
       mountedRef.current = false
+      extAsmEpochRef.current += 1
       capsAbortRef.current?.abort()
       launchAbortRef.current?.abort()
       zipAbortRef.current?.abort()
+      extAsmAbortRef.current?.abort()
     }
   }, [])
 
@@ -219,28 +398,14 @@ export function OpenSourceEmCard({
       if (cancelled || !mountedRef.current) return
       const controller = new AbortController()
       pollAbortRef.current = controller
-      const timeoutId = window.setTimeout(() => controller.abort(), 15_000)
       let lastStatus = 0
       try {
-        const res = await fetch(
+        const { data } = await getJsonEnvelope<OpenSourceJobStatus>(
           `/api/v1/em/opensource/jobs/${encodeURIComponent(activeJobId)}`,
-          { signal: controller.signal },
+          { signal: controller.signal, timeoutMs: 15_000, fallbackError: '轮询开源求解状态失败' },
         )
-        lastStatus = res.status
-        if (res.status === 404) {
-          failJob('后端任务已丢失或服务已重启 (HTTP 404)，可点击重置')
-          return
-        }
-        const raw = await res.text()
-        let parsed: { ok?: boolean; data?: OpenSourceJobStatus } | null = null
-        try {
-          parsed = raw ? (JSON.parse(raw) as { ok?: boolean; data?: OpenSourceJobStatus }) : null
-        } catch {
-          parsed = null
-        }
-        if (!cancelled && mountedRef.current && res.ok && parsed?.ok && parsed.data) {
+        if (!cancelled && mountedRef.current && data) {
           consecutiveFailures = 0
-          const data = parsed.data
           setJob((prev) =>
             prev && prev.job_id !== activeJobId ? prev : { ...data, originSig: prev?.originSig },
           )
@@ -248,17 +413,21 @@ export function OpenSourceEmCard({
             timerId = window.setTimeout(() => void pollOnce(), 2000)
           } else {
             setStopping(false)
+            if (data.status === 'completed') {
+              clearStageStale('hfss')
+            }
           }
           return
         }
         consecutiveFailures += 1
       } catch (e) {
         if (cancelled || !mountedRef.current) return
-        // Note: timeout aborts controller too, so count it as a failure unless cancelled
-        void e
+        if (e instanceof ApiHttpError && e.status === 404) {
+          failJob('后端任务已丢失或服务已重启 (HTTP 404)，可点击重置')
+          return
+        }
+        if (e instanceof ApiHttpError) lastStatus = e.status
         consecutiveFailures += 1
-      } finally {
-        window.clearTimeout(timeoutId)
       }
       if (consecutiveFailures >= 3) {
         failJob(
@@ -359,21 +528,19 @@ export function OpenSourceEmCard({
     pollAbortRef.current?.abort()
     setStopping(true)
     setErr(null)
-    const controller = new AbortController()
-    const timeoutId = window.setTimeout(() => controller.abort(), 20_000)
     try {
-      const res = await fetch(
+      const { data: stoppedJob } = await postJsonEnvelope<OpenSourceJobStatus>(
         `/api/v1/em/opensource/jobs/${encodeURIComponent(targetJobId)}/stop`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}',
-          signal: controller.signal,
-        },
+        {},
+        { fallbackError: '停止任务失败', timeoutMs: 20_000 },
       )
-      if (res.status === 404) {
-        if (mountedRef.current) {
-          setStopping(false)
+      if (mountedRef.current && stoppedJob) {
+        setJob((prev) => ({ ...stoppedJob, originSig: prev?.originSig }))
+        notify('warning', '已中止开源全波求解任务', `任务 ${targetJobId} 已终止`)
+      }
+    } catch (e) {
+      if (mountedRef.current) {
+        if (e instanceof ApiHttpError && e.status === 404) {
           setJob((prev) =>
             prev && prev.job_id === targetJobId
               ? {
@@ -383,41 +550,11 @@ export function OpenSourceEmCard({
                 }
               : prev,
           )
+        } else {
+          setErr(e instanceof Error ? e.message : String(e))
         }
-        return
-      }
-      const raw = await res.text()
-      let parsed: {
-        ok?: boolean
-        data?: OpenSourceJobStatus
-        detail?: unknown
-        error?: unknown
-      } | null = null
-      try {
-        parsed = raw
-          ? (JSON.parse(raw) as {
-              ok?: boolean
-              data?: OpenSourceJobStatus
-              detail?: unknown
-              error?: unknown
-            })
-          : null
-      } catch {
-        parsed = null
-      }
-      if (!res.ok || !parsed?.ok || !parsed.data) {
-        throw new Error(extractApiError(parsed, `停止任务失败 (HTTP ${res.status})`))
-      }
-      if (mountedRef.current) {
-        setJob((prev) => ({ ...parsed.data!, originSig: prev?.originSig }))
-        notify('warning', '已中止开源全波求解任务', `任务 ${targetJobId} 已终止`)
-      }
-    } catch (e) {
-      if (mountedRef.current) {
-        setErr(e instanceof Error ? e.message : String(e))
       }
     } finally {
-      window.clearTimeout(timeoutId)
       if (mountedRef.current) {
         setStopping(false)
       }
@@ -484,6 +621,245 @@ export function OpenSourceEmCard({
     })
     setActiveTab('cme')
     notify('success', '已送入 Stage ④ CME 诊断', `来源: ${job.solver.toUpperCase()} / ${job.s2p_filename}`)
+  }
+
+  const targetRefMatrix = goldenMatrix ?? activeMatrix
+  const supportsExternalAsm =
+    EXTERNAL_ASM_SUPPORTED_KINDS.has(filterKind) &&
+    !(filterKind === 'waveguide_iris' && cavityConfig.waveguideMode === 'circular')
+
+  const handleStartExtAsm = async () => {
+    if (!supportsExternalAsm) return
+    const geom = buildGeometryPayload()
+    if (!geom || !targetRefMatrix) {
+      setExtAsmErr('请先在阶段 ① 完成耦合矩阵综合并在阶段 ② 生成基础几何。')
+      return
+    }
+    extAsmAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    extAsmAbortRef.current = ctrl
+    const myEpoch = ++extAsmEpochRef.current
+    const launchSig = currentDesignSig
+    setExtAsmBusy(true)
+    setExtAsmErr(null)
+    try {
+      const { data } = await postJsonEnvelope<ExternalAsmSessionState>(
+        '/api/v1/em/asm/session/start',
+        {
+          filter_kind: filterKind,
+          matrix: targetRefMatrix,
+          topology: specTopology,
+          center_freq_mhz: centerFreqMhz,
+          bandwidth_mhz: bandwidthMhz,
+          base_payload: geom,
+          target_rl_db: Math.max(14, specReturnLossDb),
+          snap_grid_mm: filterKind === 'coaxial_cavity' ? 0.01 : 0.005,
+          symmetric: true,
+          ...(filterKind === 'coaxial_cavity' ? { mode: extAsmMode } : {}),
+        },
+        { signal: ctrl.signal, fallbackError: '启动跨平台外部 ASM 会话失败', timeoutMs: 25_000 },
+      )
+      if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== extAsmEpochRef.current) return
+      if (data) {
+        setExtAsmSession({ ...data, originSig: launchSig })
+        setExtAsmOpen(true)
+        notify('success', '已建立交互式外部 S2P ASM 闭环会话', `会话 ${data.session_id} · 共 ${Object.keys(data.current_vars_mm).length} 个优化变量`)
+      }
+    } catch (e) {
+      if (!mountedRef.current || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+      setExtAsmErr(e instanceof Error ? e.message : String(e))
+      setExtAsmOpen(true)
+    } finally {
+      if (mountedRef.current && extAsmAbortRef.current === ctrl) {
+        extAsmAbortRef.current = null
+        setExtAsmBusy(false)
+      }
+    }
+  }
+
+  const handleStepExtAsm = async (opts: { opensourceJobId?: string; s2pText?: string; label?: string }) => {
+    if (!extAsmSession || extAsmBusy || isExtAsmStale) return
+    extAsmAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    extAsmAbortRef.current = ctrl
+    const myEpoch = ++extAsmEpochRef.current
+    const keptSig = extAsmSession.originSig
+    setExtAsmBusy(true)
+    setExtAsmErr(null)
+    try {
+      const { data } = await postJsonEnvelope<ExternalAsmSessionState>(
+        `/api/v1/em/asm/session/${encodeURIComponent(extAsmSession.session_id)}/step`,
+        {
+          opensource_job_id: opts.opensourceJobId ?? null,
+          s2p_text: opts.s2pText ?? null,
+          damping_factor: extAsmDamping,
+        },
+        { signal: ctrl.signal, fallbackError: '外部 ASM 步进失败', timeoutMs: 90_000 },
+      )
+      if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== extAsmEpochRef.current) return
+      if (data) {
+        setExtAsmSession({ ...data, originSig: keptSig })
+        if (!keptSig || keptSig === currentDesignSigRef.current) {
+          clearStageStale('hfss')
+        }
+        const step = data.latest_step
+        notify(
+          data.converged ? 'success' : 'info',
+          data.converged
+            ? `外部 ASM 已达标收敛 (RL ${step?.passband_rl_db.toFixed(1) ?? '--'} dB)`
+            : `外部 ASM 步进 #${step?.iteration ?? data.iteration_count} 完成`,
+          step
+            ? `RL ${step.passband_rl_db.toFixed(1)} dB · ||ΔM|| ${step.err_norm.toFixed(4)} · 已生成下一轮建议尺寸`
+            : opts.label,
+        )
+      }
+    } catch (e) {
+      if (!mountedRef.current || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+      setExtAsmErr(e instanceof Error ? e.message : String(e))
+      setExtAsmOpen(true)
+    } finally {
+      if (mountedRef.current && extAsmAbortRef.current === ctrl) {
+        extAsmAbortRef.current = null
+        setExtAsmBusy(false)
+      }
+    }
+  }
+
+  const handleRollbackExtAsm = async () => {
+    if (!extAsmSession || extAsmBusy || isExtAsmStale || extAsmSession.best_iter == null) return
+    extAsmAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    extAsmAbortRef.current = ctrl
+    const myEpoch = ++extAsmEpochRef.current
+    const keptSig = extAsmSession.originSig
+    setExtAsmBusy(true)
+    setExtAsmErr(null)
+    try {
+      const { data } = await postJsonEnvelope<ExternalAsmSessionState>(
+        `/api/v1/em/asm/session/${encodeURIComponent(extAsmSession.session_id)}/rollback`,
+        { target_iteration: extAsmSession.best_iter },
+        { signal: ctrl.signal, fallbackError: '外部 ASM 回退失败', timeoutMs: 15_000 },
+      )
+      if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== extAsmEpochRef.current) return
+      if (data) {
+        setExtAsmSession({ ...data, originSig: keptSig })
+        notify('info', `已回退外部 ASM 至历史最优轮次 #${extAsmSession.best_iter}`)
+      }
+    } catch (e) {
+      if (!mountedRef.current || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+      setExtAsmErr(e instanceof Error ? e.message : String(e))
+      setExtAsmOpen(true)
+    } finally {
+      if (mountedRef.current && extAsmAbortRef.current === ctrl) {
+        extAsmAbortRef.current = null
+        setExtAsmBusy(false)
+      }
+    }
+  }
+
+  const handleApplyExtAsmToStage2 = (useBest = false) => {
+    if (!extAsmSession || isExtAsmStale) return
+    const payload = useBest && Object.keys(extAsmSession.best_payload || {}).length > 0
+      ? extAsmSession.best_payload
+      : extAsmSession.current_payload
+    const vars = useBest && Object.keys(extAsmSession.best_vars_mm || {}).length > 0
+      ? extAsmSession.best_vars_mm
+      : extAsmSession.current_vars_mm
+    if (!payload || Object.keys(payload).length === 0) return
+
+    if (extAsmSession.filter_kind === 'coaxial_cavity') {
+      const rods = Array.isArray(payload.rod_lengths_mm)
+        ? (payload.rod_lengths_mm as number[]).map((v) => Number(Number(v).toFixed(4)))
+        : null
+      const isOpen = payload.channel_mode === 'open_channel'
+      const rawSeq = isOpen ? payload.post_spacings_mm : payload.iris_widths_mm
+      const seq = Array.isArray(rawSeq)
+        ? (rawSeq as number[]).map((v) => Number(Number(v).toFixed(4)))
+        : null
+      const taps =
+        Array.isArray(payload.tap_heights_mm) && payload.tap_heights_mm.length >= 2
+          ? ([Number(Number(payload.tap_heights_mm[0]).toFixed(4)), Number(Number(payload.tap_heights_mm[1]).toFixed(4))] as [number, number])
+          : null
+      const payloadScrews = Array.isArray(payload.tuning_screw_depths_mm)
+        ? (payload.tuning_screw_depths_mm as number[]).map((v) => Number(Number(v).toFixed(4)))
+        : null
+      const payloadIrisScrews = Array.isArray(payload.iris_screw_depths_mm)
+        ? (payload.iris_screw_depths_mm as number[]).map((v) => Number(Number(v).toFixed(4)))
+        : null
+      const parseTripletRecord = (raw: unknown): Record<string, number> | null => {
+        if (!Array.isArray(raw) || raw.length === 0) return null
+        const outMap: Record<string, number> = {}
+        for (const item of raw) {
+          if (Array.isArray(item) && item.length === 3) {
+            const ci = Number(item[0])
+            const cj = Number(item[1])
+            const val = Number(item[2])
+            if (Number.isInteger(ci) && Number.isInteger(cj) && Number.isFinite(val)) {
+              outMap[`${ci + 1}-${cj + 1}`] = Number(val.toFixed(4))
+            }
+          }
+        }
+        return Object.keys(outMap).length > 0 ? outMap : null
+      }
+      const crossPens = parseTripletRecord(payload.cross_probe_pens_mm)
+      const crossWidths = parseTripletRecord(payload.cross_iris)
+      const curScrews =
+        payloadScrews && payloadScrews.length === extAsmSession.order
+          ? payloadScrews
+          : emLiveTuneOverrides.perScrewDepths && emLiveTuneOverrides.perScrewDepths.length === extAsmSession.order
+            ? [...emLiveTuneOverrides.perScrewDepths]
+            : Array.from({ length: extAsmSession.order }, () => cavityConfig.tuningScrewDepthMm)
+      setEmLiveTuneOverrides({
+        perRodLengths: rods,
+        perIrisWidths: seq,
+        overrideTapHeights: taps,
+        ...(payloadScrews ? { perScrewDepths: payloadScrews } : {}),
+        ...(payloadIrisScrews ? { perIrisScrewDepths: payloadIrisScrews } : {}),
+        ...(crossPens ? { perCrossPens: crossPens } : {}),
+        ...(crossWidths ? { perCrossWidths: crossWidths } : {}),
+      })
+      recordTuningRound({
+        label: useBest ? '外部 ASM 最优' : `外部 ASM #${extAsmSession.iteration_count}`,
+        source: 'asm',
+        screwDepths: curScrews,
+        rodLengths: rods,
+        irisWidths: seq,
+        tapHeights: taps,
+        rlDb: useBest
+          ? extAsmSession.best_rl_db
+          : (extAsmSession.latest_step?.passband_rl_db ?? extAsmSession.best_rl_db),
+        converged: extAsmSession.converged,
+        pinned: useBest,
+      })
+      notify(
+        'success',
+        '已将外部 ASM 建议尺寸写回同轴 3D 活调状态',
+        '可直接重新启动 openEMS / Palace 下一轮求解或导出 STEP/DXF/pyAEDT',
+      )
+      return
+    }
+
+    setPlanarAsmConverged({
+      filterKind: extAsmSession.filter_kind,
+      order: extAsmSession.order,
+      centerFreqMhz: extAsmSession.center_freq_mhz,
+      bandwidthMhz: extAsmSession.bandwidth_mhz,
+      substratePreset: cavityConfig.substratePreset,
+      configSig: computePlanarConfigSignature(cavityConfig, extAsmSession.filter_kind),
+      matrixSig: computeMatrixSignature(targetRefMatrix),
+      jobId: extAsmSession.session_id,
+      status: extAsmSession.converged ? 'converged' : 'running',
+      bestRlDb: extAsmSession.best_rl_db,
+      bestIlDb: extAsmSession.latest_step?.passband_il_db ?? null,
+      bestVarsMm: { ...vars },
+      bestPayload: { ...payload },
+      updatedAt: Date.now(),
+    })
+    notify(
+      'success',
+      '已将外部 ASM 建议尺寸写回 Stage ② 与工作区',
+      '后续 openEMS / Palace 打包求解及 STEP / DXF / Gerber 交付将自动采用更新尺寸',
+    )
   }
 
   const s2pPreview = useMemo(
@@ -898,6 +1274,214 @@ export function OpenSourceEmCard({
                   {job.stdout_tail ? '\n--- stderr ---\n' : ''}
                   {job.stderr_tail}
                 </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Cross-Platform Solver-Agnostic External-S2P / openEMS / Palace Interactive ASM Loop */}
+      {supportsExternalAsm && (
+        <div
+          className="rounded p-2 space-y-2 text-[10.5px]"
+          style={{ background: 'var(--s1)', border: '1px solid var(--ln)' }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setExtAsmOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 font-semibold cursor-pointer"
+              style={{ color: 'var(--t0)' }}
+            >
+              {extAsmOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+              <Sparkles className="h-3 w-3" style={{ color: 'var(--ac)' }} />
+              <span>跨平台交互式外部 S2P ASM 闭环 (openEMS / Palace / CST / ADS / 手动 HFSS)</span>
+            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {filterKind === 'coaxial_cavity' && (
+                <select
+                  value={extAsmMode}
+                  onChange={(e) => setExtAsmMode(e.target.value as 'design_screwless' | 'screw_tune')}
+                  className="rf-inp sm text-[10px] w-[112px]"
+                  title="选择外部 ASM 优化自由度：纯结构修寸（杆长/窗宽/抽头/跨耦合）或实物螺钉精修"
+                >
+                  <option value="design_screwless">纯结构修寸</option>
+                  <option value="screw_tune">螺钉精修模式</option>
+                </select>
+              )}
+              {extAsmSession && (
+                <span className={`rf-tag rf-mono text-[9.5px] ${isExtAsmStale ? 'am' : extAsmSession.converged ? 'ok' : 'cy'}`}>
+                  {isExtAsmStale ? '已过期' : `Iter #${extAsmSession.iteration_count}`}
+                  {extAsmSession.best_rl_db != null ? ` · Best ${extAsmSession.best_rl_db.toFixed(1)}dB` : ''}
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={extAsmBusy || !targetRefMatrix}
+                onClick={() => void handleStartExtAsm()}
+                className="rf-btn sm pri"
+                title="基于当前 3D 几何与耦合矩阵初始化 Broyden + Trust-Region LM 交互式空间映射会话（免 Ansys COM）"
+              >
+                <Play className="h-2.5 w-2.5 fill-current" />
+                {extAsmSession ? '重建 ASM 会话' : '启动交互式 ASM'}
+              </button>
+            </div>
+          </div>
+
+          {extAsmErr && !extAsmOpen && <div className="rf-banner bad text-[10px]">{extAsmErr}</div>}
+
+          {extAsmOpen && (
+            <div className="space-y-2 pt-1 border-t" style={{ borderColor: 'var(--ln)' }}>
+              {isExtAsmStale && (
+                <div className="rf-banner warn text-[10px]">
+                  当前设计规格、结构制式或耦合矩阵已变更，历史外部 ASM 会话已锁定写回；请点击上方「重建 ASM 会话」。
+                </div>
+              )}
+              {extAsmErr && <div className="rf-banner bad text-[10px]">{extAsmErr}</div>}
+              {!extAsmSession ? (
+                <div style={{ color: 'var(--t2)' }}>
+                  点击「启动交互式 ASM」后，每次可将 openEMS / Palace 求解结果或任意外部求解器 (CST / ADS / Sonnet / 手动 HFSS / VNA) 导出的 <code>.s2p</code> 喂入，自动执行稀疏 Broyden 雅可比更新并输出下一轮物理修寸尺寸。
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {job?.status === 'completed' && Boolean(job?.s2p_text) && !job?.dry_run_export_only && !isThreePortResult && !isJobStale && (
+                      <button
+                        type="button"
+                        disabled={extAsmBusy || isExtAsmStale}
+                        onClick={() =>
+                          void handleStepExtAsm({
+                            opensourceJobId: job.job_id,
+                            label: `${job.solver.toUpperCase()} (${job.job_id})`,
+                          })
+                        }
+                        className="rf-btn sm ok"
+                        title="直接将上方刚完成的 openEMS / Palace 求解结果喂入 ASM 计算下一轮建议尺寸"
+                      >
+                        <Send className="h-3 w-3" /> 喂入本次 {job.solver.toUpperCase()} 结果
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={extAsmBusy || isExtAsmStale}
+                      onClick={() => extAsmFileInputRef.current?.click()}
+                      className="rf-btn sm acc"
+                      title="导入外部仿真器或矢网导出的 .s2p 曲线执行一次 Broyden Space Mapping 步进"
+                    >
+                      <Upload className="h-3 w-3" /> {extAsmBusy ? 'ASM 步进中...' : '导入外部 .s2p 步进'}
+                    </button>
+                    <input
+                      ref={extAsmFileInputRef}
+                      type="file"
+                      accept=".s2p,.S2P,.txt"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0]
+                        if (f) {
+                          void f
+                            .text()
+                            .then((txt) => handleStepExtAsm({ s2pText: txt, label: f.name }))
+                            .catch((err) => {
+                              if (mountedRef.current) {
+                                setExtAsmErr(err instanceof Error ? err.message : '读取外部 .s2p 文件失败')
+                                setExtAsmOpen(true)
+                              }
+                            })
+                        }
+                        e.currentTarget.value = ''
+                      }}
+                    />
+                    <label className="inline-flex items-center gap-1 text-[10px] rf-mono" style={{ color: 'var(--t2)' }}>
+                      <span>步长阻尼</span>
+                      <select
+                        value={String(extAsmDamping)}
+                        onChange={(e) => setExtAsmDamping(Number(e.target.value))}
+                        className="rf-inp sm w-[58px] text-[10px]"
+                      >
+                        <option value="0.5">0.5×</option>
+                        <option value="0.75">0.75×</option>
+                        <option value="1">1.0×</option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={extAsmBusy || isExtAsmStale || extAsmSession.iteration_count === 0 || !extAsmSession.best_iter || extAsmSession.best_iter <= 0}
+                      onClick={() => void handleRollbackExtAsm()}
+                      className="rf-btn sm ghost"
+                      title="将 ASM 雅可比状态与建议几何回退至历史最优轮次"
+                    >
+                      <RotateCcw className="h-3 w-3" /> 回退最优
+                    </button>
+                    <button
+                      type="button"
+                      disabled={extAsmBusy || isExtAsmStale || extAsmSession.iteration_count === 0}
+                      onClick={() => handleApplyExtAsmToStage2(false)}
+                      className="rf-btn sm pri ml-auto"
+                      title="将 ASM 建议的下一轮物理尺寸写回 Stage ②，随后可直接重跑 openEMS / Palace 或导出 CAD"
+                    >
+                      <Check className="h-3 w-3" /> 应用建议尺寸至 Stage ②
+                    </button>
+                    {extAsmSession.iteration_count > 0 && extAsmSession.best_iter != null && extAsmSession.best_iter > 0 && (
+                      <button
+                        type="button"
+                        disabled={extAsmBusy || isExtAsmStale}
+                        onClick={() => handleApplyExtAsmToStage2(true)}
+                        className="rf-btn sm ghost"
+                        title={`将历史最优轮次 #${extAsmSession.best_iter} (RL ${extAsmSession.best_rl_db?.toFixed(1) ?? '--'} dB) 写回 Stage ②`}
+                      >
+                        应用历史最优
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 rf-mono text-[10px]" style={{ color: 'var(--t2)' }}>
+                    <span>会话: <b>{extAsmSession.session_id}</b></span>
+                    <span>信赖域: {extAsmSession.trust_radius}</span>
+                    <span>LM λ: {extAsmSession.lm_lambda}</span>
+                    {extAsmSession.latest_step && (
+                      <span style={{ color: extAsmSession.converged ? 'var(--ok)' : 'var(--ac-tx)' }}>
+                        最新 RL: <b>{extAsmSession.latest_step.passband_rl_db.toFixed(1)} dB</b> · IL {extAsmSession.latest_step.passband_il_db.toFixed(2)} dB · ||ΔM|| {extAsmSession.latest_step.err_norm.toFixed(4)}
+                      </span>
+                    )}
+                  </div>
+
+                  {(extAsmSParamOption || extAsmConvOption) && (
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-2 pt-1">
+                      {extAsmSParamOption && (
+                        <div className="h-[180px] rounded p-1" style={{ background: 'var(--s2)', border: '1px solid var(--ln)' }}>
+                          <EChartBox option={extAsmSParamOption} className="w-full h-full" />
+                        </div>
+                      )}
+                      {extAsmConvOption && (
+                        <div className="h-[180px] rounded p-1" style={{ background: 'var(--s2)', border: '1px solid var(--ln)' }}>
+                          <EChartBox option={extAsmConvOption} className="w-full h-full" />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {Object.keys(extAsmSession.current_vars_mm).length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 rf-mono text-[10px]">
+                      {Object.entries(extAsmSession.current_vars_mm).map(([k, v]) => {
+                        const dv = extAsmSession.latest_step?.delta_vars_mm?.[k]
+                        return (
+                          <span
+                            key={`ext-var-${k}`}
+                            className="px-1.5 py-0.5 rounded"
+                            style={{ background: 'var(--s2)', border: '1px solid var(--ln)', color: 'var(--t1)' }}
+                          >
+                            {k}=<b>{Number(v).toFixed(3)}</b>
+                            {typeof dv === 'number' && Math.abs(dv) >= 0.001 ? (
+                              <span style={{ color: dv > 0 ? 'var(--ok)' : 'var(--wa)' }}>
+                                {' '}({dv > 0 ? '+' : ''}{dv.toFixed(3)})
+                              </span>
+                            ) : null}
+                          </span>
+                        )
+                      })}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}

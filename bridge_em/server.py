@@ -22,6 +22,7 @@ from bridge_em.geometry_3d import (
     model_to_three_mesh_dict,
 )
 from bridge_em.gerber_export import export_pcb_gerber_bundle
+from bridge_em.primitives_3d import FilterKind
 from bridge_em.solvers import (
     BridgeJobManager,
     build_openems_palace_bundle,
@@ -43,21 +44,7 @@ app = FastAPI(
 class GeometryBuildRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    filter_kind: Literal[
-        "coaxial_cavity",
-        "microstrip_coupled_line",
-        "microstrip_hairpin",
-        "microstrip_open_loop",
-        "microstrip_interdigital",
-        "microstrip_stub_lc",
-        "microstrip_stepped_lpf",
-        "microstrip_radial_stub",
-        "microstrip_spiral_lc",
-        "siw_cavity",
-        "waveguide_iris",
-        "dielectric_resonator",
-        "diplexer_manifold",
-    ] = "coaxial_cavity"
+    filter_kind: FilterKind = "coaxial_cavity"
     order: int = Field(default=4, ge=2, le=20)
     # Coaxial parameters
     cavity_width_mm: float = 24.0
@@ -166,7 +153,7 @@ class GeometryBuildRequest(BaseModel):
     shield_air_height_mm: float = 6.0
     # SIW parameters
     siw_cavity_shape: Literal["rectangular", "circular", "hexagonal"] = "rectangular"
-    siw_layout: Literal["inline", "folded_cq", "triplet_ct"] = "inline"
+    siw_layout: Literal["inline", "folded_cq", "triplet_ct", "box_grid", "cul_de_sac"] = "inline"
     siw_feed_type: Literal["microstrip_taper", "gcpw_taper", "coax_probe"] = "microstrip_taper"
     via_diameter_mm: float = 0.30
     via_pitch_mm: float = 0.55
@@ -204,21 +191,7 @@ class GeometryExportRequest(GeometryBuildRequest):
 
 class SimulateJobRequest(BaseModel):
     solver: Literal["surrogate", "pyaedt", "openems", "palace"] = "surrogate"
-    filter_kind: Literal[
-        "coaxial_cavity",
-        "waveguide_iris",
-        "dielectric_resonator",
-        "diplexer_manifold",
-        "microstrip_coupled_line",
-        "microstrip_hairpin",
-        "microstrip_open_loop",
-        "microstrip_interdigital",
-        "microstrip_stub_lc",
-        "microstrip_stepped_lpf",
-        "microstrip_radial_stub",
-        "microstrip_spiral_lc",
-        "siw_cavity",
-    ] = "coaxial_cavity"
+    filter_kind: FilterKind = "coaxial_cavity"
     center_freq_mhz: float = 2400.0
     bandwidth_mhz: float = 100.0
     study_type: Literal["driven_modal", "eigenmode"] = "driven_modal"
@@ -235,7 +208,13 @@ def build_coax_params_from_req(req: GeometryBuildRequest) -> CoaxialCavity3DPara
 def _build_model_from_req(req: GeometryBuildRequest) -> Any:
     from bridge_em.model_factory import build_model_from_payload
 
-    if req.filter_kind in ("waveguide_iris", "dielectric_resonator", "diplexer_manifold"):
+    if req.filter_kind in (
+        "waveguide_iris",
+        "waveguide_circular",
+        "bandstop_notch",
+        "dielectric_resonator",
+        "diplexer_manifold",
+    ):
         # Preserve caller-supplied family fields without injecting coaxial defaults over unset keys
         payload = {**req.model_dump(exclude_unset=True, exclude_none=True), "filter_kind": req.filter_kind}
         return build_model_from_payload(payload)

@@ -21,8 +21,10 @@ from bridge_em.geometry_3d import (
     CylinderPrimitive3D,
     Filter3DModel,
     PartMesh3D,
+    PolygonPrismPrimitive3D,
     _append_panel_with_circular_holes,
     _compute_model_bbox,
+    _hex_polygon_xy,
     _make_part,
 )
 
@@ -75,14 +77,76 @@ class DielectricResonator3DParams:
             )
 
 
+def _resolve_dr_port_probe_dims(
+    *,
+    cw: float,
+    ch: float,
+    z_port: float,
+    h_sup: float,
+    r_puck: float,
+    r_sup: float,
+) -> dict[str, float]:
+    """Compute 50-Ohm PTFE feedthrough and planar-contact TE01d crossbar probe dims with strict puck clearance."""
+    ptfe_50_ratio = math.exp(-50.0 * math.sqrt(2.1) / 59.9584916)
+    wall_to_puck_gap = 0.5 * cw - r_puck
+    min_air_gap = max(0.03, min(0.18, 0.22 * wall_to_puck_gap))
+    max_total_reach = max(0.04, wall_to_puck_gap - min_air_gap)
+    if r_sup > r_puck and (z_port - 0.65 <= h_sup + 0.03):
+        sup_gap = 0.5 * cw - r_sup
+        sup_air = max(0.03, min(0.18, 0.22 * sup_gap))
+        max_total_reach = min(max_total_reach, max(0.04, sup_gap - sup_air))
+
+    min_dim = min(cw, ch)
+    z_margin = min(0.15, 0.12 * min(z_port, ch - z_port))
+    port_r_nom = min(2.1, max(min(0.25, 0.25 * min_dim), 0.30 * min_dim))
+    # Cap r_pin so crossbar_x_thickness = 2*r_pin <= 0.72 * max_total_reach, leaving >= 0.28 * max_total_reach for pin_protrusion
+    r_ptfe_lim = min(
+        0.74 * port_r_nom,
+        0.36 * min_dim,
+        max(0.03, z_port - z_margin),
+        max(0.03, ch - z_port - z_margin),
+        (0.36 * max_total_reach) / ptfe_50_ratio,
+    )
+    r_pin = min(0.65, ptfe_50_ratio * r_ptfe_lim)
+    r_ptfe = r_pin / ptfe_50_ratio
+    barrel_wall = min(0.25, max(0.04, 0.35 * r_ptfe))
+    port_r = min(0.45 * min_dim, max(port_r_nom, r_ptfe + barrel_wall))
+    barrel_len = min(5.0, max(min(1.2, 0.45 * cw), 0.45 * cw))
+
+    crossbar_x_thickness = 2.0 * r_pin
+    min_protrusion = min(0.04, 0.20 * max_total_reach)
+    target_reach = min(
+        max_total_reach,
+        max(crossbar_x_thickness + min_protrusion, min(max_total_reach, 0.58 * wall_to_puck_gap)),
+    )
+    pin_protrusion = max(0.01, target_reach - crossbar_x_thickness)
+    probe_pen = pin_protrusion + crossbar_x_thickness
+
+    arm_half_z = max(r_pin, min(1.08 * r_pin, z_port - z_margin, ch - z_port - z_margin))
+    y_wall_margin = min(0.30, 0.12 * cw)
+    arm_half_y = max(1.35 * r_pin, min(0.36 * cw, 0.65 * r_puck, 0.5 * cw - y_wall_margin))
+    return {
+        "port_r": port_r,
+        "r_ptfe": r_ptfe,
+        "r_pin": r_pin,
+        "barrel_len": barrel_len,
+        "pin_protrusion": pin_protrusion,
+        "crossbar_x_thickness": crossbar_x_thickness,
+        "probe_pen": probe_pen,
+        "arm_half_y": arm_half_y,
+        "arm_half_z": arm_half_z,
+        "min_air_gap": min_air_gap,
+    }
+
+
 def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter3DModel:
     """Build watertight 2-row U-folded TE01δ dielectric resonator cavity filter with central cross-coupling."""
     n = int(params.order)
     n_cols = n // 2
     cw = float(params.cavity_width_mm)
     ch = float(params.cavity_height_mm)
-    tw = max(1.5, float(params.wall_thickness_mm))
-    ti = max(0.8, float(params.iris_thickness_mm))
+    tw = max(min(1.5, 0.25 * cw), float(params.wall_thickness_mm))
+    ti = max(min(0.8, 0.15 * cw), float(params.iris_thickness_mm))
 
     inner_len_x = n_cols * cw + (n_cols - 1) * ti
     inner_len_y = 2.0 * cw + ti
@@ -98,14 +162,18 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
     r_puck = 0.5 * float(params.puck_diameter_mm)
     h_puck = float(params.puck_height_mm)
     z_port = h_sup + 0.5 * h_puck
-    port_r = min(2.1, max(0.25, 0.30 * min(cw, ch)))
-    ptfe_50_ratio = math.exp(-50.0 * math.sqrt(2.1) / 59.9584916)
-    r_ptfe_lim = max(0.16, min(0.74 * port_r, 0.36 * min(cw, ch), z_port - 0.15, ch - z_port - 0.15))
-    r_pin = min(0.65, ptfe_50_ratio * r_ptfe_lim)
-    r_ptfe = max(0.16, min(r_ptfe_lim, r_pin / ptfe_50_ratio))
-    r_pin = r_ptfe * ptfe_50_ratio
-    port_r = max(port_r, r_ptfe + 0.25)
-    barrel_len = min(5.0, max(1.2, 0.45 * cw))
+    pdims = _resolve_dr_port_probe_dims(
+        cw=cw, ch=ch, z_port=z_port, h_sup=h_sup, r_puck=r_puck, r_sup=r_sup
+    )
+    port_r = pdims["port_r"]
+    r_ptfe = pdims["r_ptfe"]
+    r_pin = pdims["r_pin"]
+    barrel_len = pdims["barrel_len"]
+    pin_protrusion = pdims["pin_protrusion"]
+    crossbar_x_thickness = pdims["crossbar_x_thickness"]
+    probe_pen = pdims["probe_pen"]
+    arm_half_y = pdims["arm_half_y"]
+    arm_half_z = pdims["arm_half_z"]
 
     parts: list[PartMesh3D] = [
         _make_part(
@@ -130,6 +198,7 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
             category="housing",
             material="silver",
             color="#cbd5e1",
+            cutaway_hide=True,
             primitives=[BoxPrimitive3D(ix0, oy0, 0.0, ix1, iy0, ch, dxf_layer="CAVITY_WALLS")],
         ),
         _make_part(
@@ -139,15 +208,6 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
             material="silver",
             color="#cbd5e1",
             primitives=[BoxPrimitive3D(ix0, iy1, 0.0, ix1, oy1, ch, dxf_layer="CAVITY_WALLS")],
-        ),
-        _make_part(
-            part_id="dr_housing_lid",
-            name="Folded DR Removable Top Shield Cover",
-            category="lid",
-            material="silver",
-            color="#94a3b8",
-            cutaway_hide=True,
-            primitives=[BoxPrimitive3D(ox0, oy0, ch, ox1, oy1, ch + tw, dxf_layer="OUTLINE", dxf_emit=False)],
         ),
     ]
 
@@ -170,13 +230,22 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
         dxf_layer="CAVITY_WALLS",
     )
 
-    # Cavity centers & quartz supports + ceramic pucks + tuning discs
+    # Cavity centers & quartz supports + ceramic pucks + tuning discs/stems + lid bores
     z_puck_top = h_sup + h_puck
     tune_gap = max(0.3, 0.45 * (ch - z_puck_top))
     disc_r = min(0.65 * r_puck, 0.42 * cw)
     disc_t = min(0.8, 0.35 * (ch - z_puck_top))
+    stem_r = min(1.5, 0.22 * r_puck)
+    stem_bore_r = stem_r / math.cos(math.pi / 16.0) + 0.02
+    z_lid_top = ch + tw
+    nut_h = min(1.2, max(0.45, 0.4 * tw))
+    z_nut_1 = z_lid_top + nut_h
+    z_stem_top = z_nut_1 + (0.5 if stem_r < 0.6 else 0.8)
+    r_hex = stem_r * 1.65
     col_x_spans = [(ix0 + c * (cw + ti), ix0 + c * (cw + ti) + cw) for c in range(n_cols)]
     centers_xy: list[list[float]] = []
+    lid_holes_xy: list[tuple[float, float, float]] = []
+    tuner_depths_mm: list[float] = []
 
     for i in range(n):
         c = i if i < n_cols else (n - 1 - i)
@@ -206,6 +275,9 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
         )
         z_disc_bot = ch - tune_gap - disc_t
         if z_disc_bot > z_puck_top + 0.25:
+            tuner_depths_mm.append(round(ch - z_disc_bot, 4))
+            lid_holes_xy.append((cx, cy, stem_bore_r))
+            z_stem_bot = z_disc_bot + disc_t
             parts.append(
                 _make_part(
                     part_id=f"dr_tuner_disc_{i + 1}",
@@ -213,7 +285,7 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
                     category="tuning_screw",
                     material=params.screw_material,
                     color="#eab308",
-                    cutaway_hide=True,
+                    cutaway_hide=False,
                     primitives=[CylinderPrimitive3D((cx, cy, z_disc_bot), "z", disc_t, disc_r, segments=20, dxf_emit=False)],
                 )
             )
@@ -224,21 +296,66 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
                     category="tuning_screw",
                     material=params.screw_material,
                     color="#eab308",
-                    cutaway_hide=True,
+                    cutaway_hide=False,
                     primitives=[
                         CylinderPrimitive3D(
-                            (cx, cy, z_disc_bot + disc_t), "z", max(0.2, ch - (z_disc_bot + disc_t)), min(1.5, 0.22 * r_puck), segments=14, dxf_emit=False
-                        )
+                            (cx, cy, z_stem_bot),
+                            "z",
+                            max(0.2, z_lid_top - z_stem_bot),
+                            stem_r,
+                            segments=16,
+                            dxf_emit=False,
+                        ),
+                        PolygonPrismPrimitive3D(
+                            points_xy=_hex_polygon_xy(cx, cy, r_hex),
+                            z_min=z_lid_top,
+                            z_max=z_nut_1,
+                            dxf_layer="TUNING_SCREWS",
+                            dxf_emit=False,
+                        ),
+                        CylinderPrimitive3D(
+                            (cx, cy, z_nut_1),
+                            "z",
+                            z_stem_top - z_nut_1,
+                            stem_r,
+                            segments=16,
+                            dxf_emit=False,
+                        ),
                     ],
                 )
             )
+        else:
+            tuner_depths_mm.append(0.0)
+
+    _append_panel_with_circular_holes(
+        parts=parts,
+        part_id_prefix="dr_housing_lid",
+        name_prefix="Folded DR Removable Top Shield Cover",
+        category="lid",
+        material="silver",
+        color="#94a3b8",
+        axis="z",
+        u_min=ox0,
+        u_max=ox1,
+        v_min=oy0,
+        v_max=oy1,
+        w_min=ch,
+        w_max=ch + tw,
+        holes_uvr=lid_holes_xy,
+        opacity=0.34,
+        cutaway_hide=True,
+        dxf_layer="OUTLINE",
+        dxf_emit=False,
+    )
 
     # Inter-column sequential irises (back row + front row + center pillars)
+    iris_margin = min(0.6, 0.20 * cw)
+    iris_min = min(1.0, 0.15 * cw)
     for c in range(n_cols - 1):
         wx0 = col_x_spans[c][1]
         wx1 = wx0 + ti
         # Back row iris c (R_{c+1} - R_{c+2})
-        w_b = min(cw - 0.6, max(1.0, float(params.iris_widths_mm[c])))
+        w_b = min(cw - iris_margin, max(iris_min, float(params.iris_widths_mm[c])))
         parts.append(
             _make_part(
                 part_id=f"dr_iris_{c + 1}_{c + 2}",
@@ -254,7 +371,7 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
         )
         # Front row iris n-2-c
         ir_f = n - 2 - c
-        w_f = min(cw - 0.6, max(1.0, float(params.iris_widths_mm[ir_f])))
+        w_f = min(cw - iris_margin, max(iris_min, float(params.iris_widths_mm[ir_f])))
         parts.append(
             _make_part(
                 part_id=f"dr_iris_{ir_f + 1}_{ir_f + 2}",
@@ -291,7 +408,7 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
         cx0, cx1 = col_x_spans[c]
         cx_mid = 0.5 * (cx0 + cx1)
         if c == n_cols - 1:
-            w_t = min(cw - 0.6, max(1.0, float(params.iris_widths_mm[n_cols - 1])))
+            w_t = min(cw - iris_margin, max(iris_min, float(params.iris_widths_mm[n_cols - 1])))
             parts.append(
                 _make_part(
                     part_id=f"dr_iris_{n_cols}_{n_cols + 1}",
@@ -306,7 +423,7 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
                 )
             )
         elif c in cross_map:
-            w_cr = min(cw - 0.6, max(1.0, cross_map[c]))
+            w_cr = min(cw - iris_margin, max(iris_min, cross_map[c]))
             is_neg = (c, n - 1 - c) in neg_set
             parts.append(
                 _make_part(
@@ -322,19 +439,50 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
                 )
             )
             if is_neg:
-                # Capacitive flyover coupling probe bridging facing DR cavities for negative cross-coupling
-                probe_len_y = min(cw - 2.0 * r_puck + ti, 0.45 * cw + ti)
-                probe_r = min(0.55, max(0.18, 0.06 * cw))
+                # Capacitive flyover coupling probe seated inside a zero-gap floor-mounted PTFE bushing bore
+                puck_wall_gap_y = 0.5 * cw - r_puck
+                min_air_y = max(0.03, min(0.18, 0.22 * puck_wall_gap_y))
+                probe_protrude_y = min(0.55 * puck_wall_gap_y, max(0.02, puck_wall_gap_y - min_air_y))
+                probe_len_y = ti + 2.0 * probe_protrude_y
+
+                half_bush_x = min(0.46 * w_cr, max(0.32 * w_cr, min(1.5, 0.20 * cw)))
+                z_top_clr = min(0.15, 0.06 * ch)
+                z_bush_max = ch - z_top_clr
+                avail_r = max(0.025, min(half_bush_x, z_port, z_bush_max - z_port))
+                bush_wall_min = min(0.12, 0.28 * avail_r)
+                max_probe_r = max(0.012, avail_r - bush_wall_min)
+                probe_r = min(0.55, max(min(0.18, 0.04 * cw), 0.06 * cw), 0.55 * avail_r, max_probe_r)
+                z_bush_top = min(z_bush_max, max(z_port + probe_r + bush_wall_min, z_port + 2.2 * probe_r))
+
+                _append_panel_with_circular_holes(
+                    parts=parts,
+                    part_id_prefix=f"dr_cross_bushing_{c + 1}_{n - c}",
+                    name_prefix=f"DR Cross-Coupling PTFE Support Bushing {c + 1}-{n - c}",
+                    category="substrate",
+                    material="ptfe",
+                    color="#f8fafc",
+                    axis="y",
+                    u_min=0.0,
+                    u_max=z_bush_top,
+                    v_min=cx_mid - half_bush_x,
+                    v_max=cx_mid + half_bush_x,
+                    w_min=-0.5 * ti,
+                    w_max=0.5 * ti,
+                    holes_uvr=[(z_port, cx_mid, probe_r)],
+                    opacity=0.84,
+                    dxf_layer="PORTS",
+                    dxf_emit=False,
+                )
                 parts.append(
                     _make_part(
                         part_id=f"dr_cross_probe_{c + 1}_{n - c}",
                         name=f"DR Capacitive Cross-Coupling Probe {c + 1}-{n - c}",
-                        category="resonator",
+                        category="iris_wall",
                         material="gold",
                         color="#facc15",
                         primitives=[
                             CylinderPrimitive3D(
-                                (cx_mid, -0.5 * probe_len_y, z_port), "y", probe_len_y, probe_r, segments=14, dxf_emit=False
+                                (cx_mid, -0.5 * probe_len_y, z_port), "y", probe_len_y, probe_r, segments=16, dxf_emit=False
                             )
                         ],
                     )
@@ -351,13 +499,11 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
                 )
             )
 
-    # Port 1 (+Y back) & Port 2 (-Y front) on -X end wall with TE01δ tangential coupling arms
-    wall_to_puck_gap = max(0.25, 0.5 * cw - r_puck)
-    probe_pen = max(0.15, min(0.55 * wall_to_puck_gap, wall_to_puck_gap - max(0.18, 0.22 * wall_to_puck_gap) - r_pin))
-    arm_half_y = max(2.0 * r_pin, min(0.36 * cw, 0.65 * r_puck, 0.5 * cw - 0.30))
+    # Port 1 (+Y back) & Port 2 (-Y front) on -X end wall with planar-contact TE01δ tangential crossbar arms
     for p_idx, py_c in ((1, cy_back), (2, cy_front)):
         x_b0 = ox0 - barrel_len
-        x_probe_tip = ix0 + probe_pen
+        x_join = ix0 + pin_protrusion
+        x_arm_end = x_join + crossbar_x_thickness
         parts.append(
             _make_part(
                 part_id=f"dr_port{p_idx}_barrel",
@@ -386,7 +532,7 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
                 category="port",
                 material="gold",
                 color="#facc15",
-                primitives=[CylinderPrimitive3D((x_b0, py_c, z_port), "x", barrel_len + tw + probe_pen, r_pin, segments=14, dxf_layer="PORTS")],
+                primitives=[CylinderPrimitive3D((x_b0, py_c, z_port), "x", barrel_len + tw + pin_protrusion, r_pin, segments=16, dxf_layer="PORTS")],
             )
         )
         parts.append(
@@ -396,7 +542,17 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
                 category="port",
                 material="gold",
                 color="#facc15",
-                primitives=[CylinderPrimitive3D((x_probe_tip, py_c - arm_half_y, z_port), "y", 2.0 * arm_half_y, r_pin, segments=14, dxf_layer="PORTS")],
+                primitives=[
+                    BoxPrimitive3D(
+                        x_join,
+                        py_c - arm_half_y,
+                        z_port - arm_half_z,
+                        x_arm_end,
+                        py_c + arm_half_y,
+                        z_port + arm_half_z,
+                        dxf_layer="PORTS",
+                    )
+                ],
             )
         )
 
@@ -416,10 +572,12 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
             "wall_thickness_mm": tw,
             "puck_diameter_mm": params.puck_diameter_mm,
             "puck_height_mm": params.puck_height_mm,
+            "support_diameter_mm": params.support_diameter_mm,
             "support_height_mm": params.support_height_mm,
             "cavity_width_mm": cw,
             "cavity_height_mm": ch,
             "iris_widths_mm": list(params.iris_widths_mm),
+            "tuning_screw_depths_mm": tuner_depths_mm,
             "cross_iris": [list(c) for c in params.cross_iris],
             "cavity_centers_xy_mm": centers_xy,
             "housing_bounds_mm": ((round(ox0, 5), round(oy0, 5), round(-tw, 5)), (round(ox1, 5), round(oy1, 5), round(ch + tw, 5))),
@@ -443,8 +601,8 @@ def build_dr_cavity_model(params: DielectricResonator3DParams) -> Filter3DModel:
     n = int(params.order)
     cw = float(params.cavity_width_mm)
     ch = float(params.cavity_height_mm)
-    tw = max(1.5, float(params.wall_thickness_mm))
-    ti = max(0.8, float(params.iris_thickness_mm))
+    tw = max(min(1.5, 0.25 * cw), float(params.wall_thickness_mm))
+    ti = max(min(0.8, 0.15 * cw), float(params.iris_thickness_mm))
 
     inner_len_x = n * cw + (n - 1) * ti
     ix0, ix1 = -0.5 * inner_len_x, +0.5 * inner_len_x
@@ -460,15 +618,18 @@ def build_dr_cavity_model(params: DielectricResonator3DParams) -> Filter3DModel:
     r_puck = 0.5 * float(params.puck_diameter_mm)
     h_puck = float(params.puck_height_mm)
     z_port = h_sup + 0.5 * h_puck
-    port_r = min(2.1, max(0.25, 0.30 * min(cw, ch)))
-    # Lock exact 50-Ohm PTFE (er=2.1) coaxial ratio: r_pin / r_ptfe = exp(-50 * sqrt(2.1) / 59.9584916)
-    ptfe_50_ratio = math.exp(-50.0 * math.sqrt(2.1) / 59.9584916)
-    r_ptfe_lim = max(0.16, min(0.74 * port_r, 0.36 * min(cw, ch), z_port - 0.15, ch - z_port - 0.15))
-    r_pin = min(0.65, ptfe_50_ratio * r_ptfe_lim)
-    r_ptfe = max(0.16, min(r_ptfe_lim, r_pin / ptfe_50_ratio))
-    r_pin = r_ptfe * ptfe_50_ratio
-    port_r = max(port_r, r_ptfe + 0.25)
-    barrel_len = min(5.0, max(1.2, 0.45 * cw))
+    pdims = _resolve_dr_port_probe_dims(
+        cw=cw, ch=ch, z_port=z_port, h_sup=h_sup, r_puck=r_puck, r_sup=r_sup
+    )
+    port_r = pdims["port_r"]
+    r_ptfe = pdims["r_ptfe"]
+    r_pin = pdims["r_pin"]
+    barrel_len = pdims["barrel_len"]
+    pin_protrusion = pdims["pin_protrusion"]
+    crossbar_x_thickness = pdims["crossbar_x_thickness"]
+    probe_pen = pdims["probe_pen"]
+    arm_half_y = pdims["arm_half_y"]
+    arm_half_z = pdims["arm_half_z"]
 
     # 1. Metallic housing floor, side walls, perforated end walls (circular coaxial bores), and top cover
     parts.append(
@@ -510,28 +671,27 @@ def build_dr_cavity_model(params: DielectricResonator3DParams) -> Filter3DModel:
                 category="housing",
                 material="silver",
                 color="#cbd5e1",
+                cutaway_hide=(w_tag == "y_neg"),
                 primitives=[w_prim],
             )
         )
-    parts.append(
-        _make_part(
-            part_id="dr_housing_lid",
-            name="DR Removable Top Shield Cover",
-            category="lid",
-            material="silver",
-            color="#94a3b8",
-            cutaway_hide=True,
-            primitives=[BoxPrimitive3D(x_min=ox0, y_min=oy0, z_min=ch, x_max=ox1, y_max=oy1, z_max=ch + tw, dxf_layer="OUTLINE", dxf_emit=False)],
-        )
-    )
 
-    # 2. Cavities: quartz support spacer + ceramic puck + top tuning disc
+    # 2. Cavities: quartz support spacer + ceramic puck + top tuning disc/stem + perforated top cover
     z_puck_top = h_sup + h_puck
     tune_gap = max(0.3, 0.45 * (ch - z_puck_top))
     disc_r = min(0.65 * r_puck, 0.42 * cw)
     disc_t = min(0.8, 0.35 * (ch - z_puck_top))
+    stem_r = min(1.5, 0.22 * r_puck)
+    stem_bore_r = stem_r / math.cos(math.pi / 16.0) + 0.02
+    z_lid_top = ch + tw
+    nut_h = min(1.2, max(0.45, 0.4 * tw))
+    z_nut_1 = z_lid_top + nut_h
+    z_stem_top = z_nut_1 + (0.5 if stem_r < 0.6 else 0.8)
+    r_hex = stem_r * 1.65
 
     cav_centers_x: list[float] = []
+    lid_holes_xy: list[tuple[float, float, float]] = []
+    tuner_depths_mm: list[float] = []
     for k in range(n):
         cx = ix0 + (k + 0.5) * cw + k * ti
         cav_centers_x.append(round(cx, 4))
@@ -574,9 +734,12 @@ def build_dr_cavity_model(params: DielectricResonator3DParams) -> Filter3DModel:
                 ],
             )
         )
-        # Top frequency tuning screw + disc suspended from ceiling lid
+        # Top frequency tuning screw + disc extending cleanly through perforated ceiling lid with external hex locknut
         z_disc_bot = ch - tune_gap - disc_t
         if z_disc_bot > z_puck_top + 0.25:
+            tuner_depths_mm.append(round(ch - z_disc_bot, 4))
+            lid_holes_xy.append((cx, 0.0, stem_bore_r))
+            z_stem_bot = z_disc_bot + disc_t
             parts.append(
                 _make_part(
                     part_id=f"dr_tuner_disc_{k + 1}",
@@ -584,7 +747,7 @@ def build_dr_cavity_model(params: DielectricResonator3DParams) -> Filter3DModel:
                     category="tuning_screw",
                     material=params.screw_material,
                     color="#eab308",
-                    cutaway_hide=True,
+                    cutaway_hide=False,
                     primitives=[
                         CylinderPrimitive3D(
                             center_start=(cx, 0.0, z_disc_bot),
@@ -605,24 +768,44 @@ def build_dr_cavity_model(params: DielectricResonator3DParams) -> Filter3DModel:
                     category="tuning_screw",
                     material=params.screw_material,
                     color="#eab308",
-                    cutaway_hide=True,
+                    cutaway_hide=False,
                     primitives=[
                         CylinderPrimitive3D(
-                            center_start=(cx, 0.0, z_disc_bot + disc_t),
+                            center_start=(cx, 0.0, z_stem_bot),
                             axis="z",
-                            length=max(0.2, ch - (z_disc_bot + disc_t)),
-                            radius=min(1.5, 0.22 * r_puck),
-                            segments=14,
+                            length=max(0.2, z_lid_top - z_stem_bot),
+                            radius=stem_r,
+                            segments=16,
                             dxf_layer="TUNING_SCREWS",
                             dxf_emit=False,
-                        )
+                        ),
+                        PolygonPrismPrimitive3D(
+                            points_xy=_hex_polygon_xy(cx, 0.0, r_hex),
+                            z_min=z_lid_top,
+                            z_max=z_nut_1,
+                            dxf_layer="TUNING_SCREWS",
+                            dxf_emit=False,
+                        ),
+                        CylinderPrimitive3D(
+                            center_start=(cx, 0.0, z_nut_1),
+                            axis="z",
+                            length=z_stem_top - z_nut_1,
+                            radius=stem_r,
+                            segments=16,
+                            dxf_layer="TUNING_SCREWS",
+                            dxf_emit=False,
+                        ),
                     ],
                 )
             )
+        else:
+            tuner_depths_mm.append(0.0)
 
         # Inter-cavity inductive coupling iris wall
         if k < n - 1:
-            w_ir = min(cw - 0.6, max(1.0, float(params.iris_widths_mm[k])))
+            iris_margin = min(0.6, 0.20 * cw)
+            iris_min = min(1.0, 0.15 * cw)
+            w_ir = min(cw - iris_margin, max(iris_min, float(params.iris_widths_mm[k])))
             half_w = 0.5 * w_ir
             wx0 = ix0 + (k + 1) * cw + k * ti
             wx1 = wx0 + ti
@@ -640,18 +823,38 @@ def build_dr_cavity_model(params: DielectricResonator3DParams) -> Filter3DModel:
                 )
             )
 
-    # 3. Input / Output hollow annular coaxial barrels + full-length annular PTFE + continuous feed pins
-    #    + tangential Y-axis TE01δ coupling arms (aligned with azimuthal E_phi != 0 at y=0!)
-    wall_to_puck_gap = max(0.25, 0.5 * cw - r_puck)
-    probe_pen = max(0.15, min(0.55 * wall_to_puck_gap, wall_to_puck_gap - max(0.18, 0.22 * wall_to_puck_gap) - r_pin))
-    arm_half_y = max(2.0 * r_pin, min(0.36 * cw, 0.65 * r_puck, 0.5 * cw - 0.30))
+    _append_panel_with_circular_holes(
+        parts=parts,
+        part_id_prefix="dr_housing_lid",
+        name_prefix="DR Removable Top Shield Cover",
+        category="lid",
+        material="silver",
+        color="#94a3b8",
+        axis="z",
+        u_min=ox0,
+        u_max=ox1,
+        v_min=oy0,
+        v_max=oy1,
+        w_min=ch,
+        w_max=ch + tw,
+        holes_uvr=lid_holes_xy,
+        opacity=0.34,
+        cutaway_hide=True,
+        dxf_layer="OUTLINE",
+        dxf_emit=False,
+    )
+
+    # 3. Input / Output hollow annular coaxial barrels + full-length annular PTFE + planar-contact feed pins
+    #    + tangential Y-axis TE01δ rectangular crossbar coupling arms (zero mesh gap, zero puck penetration!)
     for p_idx, (px_out, px_in, ext_dir) in enumerate(((ox0, ix0, -1.0), (ox1, ix1, +1.0)), start=1):
         x_barrel_start = (px_out - barrel_len) if ext_dir < 0 else px_out
         x_ptfe_start = (px_out - barrel_len) if ext_dir < 0 else px_in
-        x_pin_start = (px_out - barrel_len) if ext_dir < 0 else (px_in - probe_pen)
-        x_probe_tip = (px_in + probe_pen) if ext_dir < 0 else (px_in - probe_pen)
+        x_join = (px_in + pin_protrusion) if ext_dir < 0 else (px_in - pin_protrusion)
+        x_arm_0 = x_join if ext_dir < 0 else (x_join - crossbar_x_thickness)
+        x_arm_1 = (x_join + crossbar_x_thickness) if ext_dir < 0 else x_join
+        x_pin_start = (px_out - barrel_len) if ext_dir < 0 else x_join
         ptfe_len = barrel_len + tw
-        pin_len = barrel_len + tw + probe_pen
+        pin_len = barrel_len + tw + pin_protrusion
         parts.append(
             _make_part(
                 part_id=f"dr_port{p_idx}_barrel",
@@ -706,13 +909,13 @@ def build_dr_cavity_model(params: DielectricResonator3DParams) -> Filter3DModel:
                         axis="x",
                         length=pin_len,
                         radius=r_pin,
-                        segments=14,
+                        segments=16,
                         dxf_layer="PORTS",
                     )
                 ],
             )
         )
-        # Tangential Y-axis coupling probe arm (parallel to TE01δ azimuthal E_phi at y=0, strictly clear of puck)
+        # Tangential Y-axis crossbar coupling arm (flush 2D planar contact with feed_pin, strictly clear of puck)
         parts.append(
             _make_part(
                 part_id=f"dr_port{p_idx}_te01d_probe_arm",
@@ -721,12 +924,13 @@ def build_dr_cavity_model(params: DielectricResonator3DParams) -> Filter3DModel:
                 material="gold",
                 color="#facc15",
                 primitives=[
-                    CylinderPrimitive3D(
-                        center_start=(x_probe_tip, -arm_half_y, z_port),
-                        axis="y",
-                        length=2.0 * arm_half_y,
-                        radius=r_pin,
-                        segments=14,
+                    BoxPrimitive3D(
+                        x_min=x_arm_0,
+                        y_min=-arm_half_y,
+                        z_min=z_port - arm_half_z,
+                        x_max=x_arm_1,
+                        y_max=arm_half_y,
+                        z_max=z_port + arm_half_z,
                         dxf_layer="PORTS",
                     )
                 ],
@@ -748,10 +952,12 @@ def build_dr_cavity_model(params: DielectricResonator3DParams) -> Filter3DModel:
             "wall_thickness_mm": tw,
             "puck_diameter_mm": params.puck_diameter_mm,
             "puck_height_mm": params.puck_height_mm,
+            "support_diameter_mm": params.support_diameter_mm,
             "support_height_mm": params.support_height_mm,
             "cavity_width_mm": cw,
             "cavity_height_mm": ch,
             "iris_widths_mm": list(params.iris_widths_mm),
+            "tuning_screw_depths_mm": tuner_depths_mm,
             "cavity_centers_x_mm": cav_centers_x,
             "housing_bounds_mm": ((round(ox0, 5), round(oy0, 5), round(-tw, 5)), (round(ox1, 5), round(oy1, 5), round(ch + tw, 5))),
             "coax_feedthroughs": [

@@ -106,7 +106,7 @@ def api_synthesize_matrix(req: SynthesizeRequest) -> ApiEnvelope[SynthesizeRespo
             unloaded_q=spec.unloaded_q,
             filter_type=spec.filter_type,
         )
-    except ValueError as exc:
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # Unitarity residual when lossless
@@ -240,6 +240,8 @@ def api_synth_custom_topology(req: CustomTopologyRequest) -> ApiEnvelope[Synthes
     spec = req.spec
     tzs = [complex(z.real, z.imag) for z in spec.transmission_zeros]
     try:
+        pre_f0 = 1.0 if spec.filter_type == "lowpass" else spec.center_freq_mhz
+        pre_bw = 1.0 if spec.filter_type == "lowpass" else spec.bandwidth_mhz
         out = synthesize_coupling_matrix(
             order=spec.order,
             return_loss_db=spec.return_loss_db,
@@ -249,6 +251,9 @@ def api_synth_custom_topology(req: CustomTopologyRequest) -> ApiEnvelope[Synthes
             stopband_attenuation_db=spec.stopband_attenuation_db,
             custom_mask=np.asarray(req.mask, dtype=bool),
             seed=req.seed,
+            predistort_qu=req.predistort_qu,
+            center_freq_mhz=pre_f0,
+            bandwidth_mhz=pre_bw,
         )
         sim = simulate_coupling_matrix(
             out.matrix,
@@ -259,7 +264,7 @@ def api_synth_custom_topology(req: CustomTopologyRequest) -> ApiEnvelope[Synthes
             unloaded_q=spec.unloaded_q,
             filter_type=spec.filter_type,
         )
-    except ValueError as exc:
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     poly = out.polynomials
@@ -322,7 +327,7 @@ def api_synthesize_diplexer(req: DiplexerRequest) -> ApiEnvelope[DiplexerRespons
         res = synthesize_diplexer(
             c1, c2, optimize_junction=req.optimize_junction, num_points=req.num_points
         )
-    except ValueError as exc:
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     r = res.response
@@ -353,16 +358,26 @@ def api_synthesize_diplexer(req: DiplexerRequest) -> ApiEnvelope[DiplexerRespons
 
 
 _WS_ALLOWED_ORIGIN_RE = re.compile(
-    r"^(?:https?://(?:localhost|127\.0\.0\.1)(?::\d+)?|tauri://localhost|https://tauri\.localhost)$",
+    r"^(?:https?://(?:localhost|127\.0\.0\.1)(?::\d+)?|tauri://localhost|https?://tauri\.localhost)$",
     re.IGNORECASE,
 )
+
+
+def _is_ws_origin_allowed(origin: str) -> bool:
+    if not origin:
+        return True
+    if _WS_ALLOWED_ORIGIN_RE.match(origin):
+        return True
+    extra_raw = os.environ.get("RF_CORS_ORIGINS", "")
+    extra = {o.strip().rstrip("/").lower() for o in extra_raw.split(",") if o.strip()}
+    return origin.rstrip("/").lower() in extra
 
 
 @router.websocket("/ws/tune")
 async def websocket_tune(websocket: WebSocket) -> None:
     """Real-time WebSocket channel supporting latency probe and live matrix tuning."""
     origin = (websocket.headers.get("origin") or "").strip()
-    if origin and not _WS_ALLOWED_ORIGIN_RE.match(origin):
+    if origin and not _is_ws_origin_allowed(origin):
         await websocket.close(code=1008, reason="Forbidden Origin")
         return
     expected_token = os.environ.get("RF_API_TOKEN", "").strip()
@@ -496,33 +511,36 @@ async def websocket_tune(websocket: WebSocket) -> None:
         while True:
             try:
                 payload = await websocket.receive_json()
-            except WebSocketDisconnect:
+            except (WebSocketDisconnect, RuntimeError):
                 return
-            except (json.JSONDecodeError, ValueError, KeyError, RuntimeError):
-                await _send_json_safe(
+            except (json.JSONDecodeError, ValueError, KeyError):
+                if not await _send_json_safe(
                     {
                         "type": "error",
                         "detail": "Invalid WebSocket JSON message.",
                     }
-                )
+                ):
+                    return
                 continue
             if not isinstance(payload, dict):
-                await _send_json_safe(
+                if not await _send_json_safe(
                     {
                         "type": "error",
                         "detail": "WebSocket message payload must be a JSON object.",
                     }
-                )
+                ):
+                    return
                 continue
             msg_type = payload.get("type", "ping")
             if msg_type == "ping":
-                await _send_json_safe(
+                if not await _send_json_safe(
                     {
                         "type": "pong",
                         "client_ts": payload.get("client_ts"),
                         "server_ts": time.time() * 1000.0,
                     }
-                )
+                ):
+                    return
             elif msg_type == "simulate":
                 latest_sim_payload = payload
                 sim_event.set()

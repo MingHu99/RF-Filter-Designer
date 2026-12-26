@@ -77,11 +77,25 @@ export function useEmStageCalibration(args: UseEmStageCalibrationArgs) {
   } = args
 
   const [unitSimBusy, setUnitSimBusy] = useState(false)
+  const [unitSimErr, setUnitSimErr] = useState<string | null>(null)
+  const [unitSimRetryNonce, setUnitSimRetryNonce] = useState(0)
+  const [tapSweepErr, setTapSweepErr] = useState<string | null>(null)
+  const [tapSweepRetryNonce, setTapSweepRetryNonce] = useState(0)
   const [solvingRod, setSolvingRod] = useState(false)
   const [miniaturizeSummary, setMiniaturizeSummary] = useState<MiniaturizeSolveSummary | null>(null)
   const [calBusy, setCalBusy] = useState(false)
   const calAbortRef = useRef<AbortController | null>(null)
   const calDebounceRef = useRef<number | null>(null)
+
+  const retryUnitSim = () => {
+    setUnitSimErr(null)
+    setUnitSimRetryNonce((n) => n + 1)
+  }
+
+  const retryTapSweep = () => {
+    setTapSweepErr(null)
+    setTapSweepRetryNonce((n) => n + 1)
+  }
 
   useEffect(() => {
     return () => {
@@ -139,6 +153,7 @@ export function useEmStageCalibration(args: UseEmStageCalibrationArgs) {
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
       setUnitSimBusy(true)
+      setUnitSimErr(null)
       const safeCavH = Math.max(cavityConfig.cavityHeightMm, cavityConfig.rodLengthMm + 0.35)
       const safeScrew = Math.min(cavityConfig.tuningScrewDepthMm, maxScrewDepth)
       void fetch('/api/v1/dimension/unit-sim', {
@@ -175,10 +190,24 @@ export function useEmStageCalibration(args: UseEmStageCalibrationArgs) {
         signal: controller.signal,
       })
         .then(async (r) => {
-          const json = await r.json()
-          if (r.ok && json.ok) setUnitSim(json.data as SingleUnitSimData)
+          const json = await r.json().catch(() => null)
+          if (r.ok && json?.ok) {
+            setUnitSim(json.data as SingleUnitSimData)
+            setUnitSimErr(null)
+          } else if (!controller.signal.aborted) {
+            const detail =
+              typeof json?.detail === 'string'
+                ? json.detail
+                : typeof json?.error === 'string'
+                  ? json.error
+                  : `单腔本征模仿真失败 (HTTP ${r.status})`
+            setUnitSimErr(detail)
+          }
         })
-        .catch(() => {})
+        .catch((e: unknown) => {
+          if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+          setUnitSimErr(e instanceof Error ? e.message : '单腔本征模仿真请求失败')
+        })
         .finally(() => {
           if (!controller.signal.aborted) setUnitSimBusy(false)
         })
@@ -193,6 +222,7 @@ export function useEmStageCalibration(args: UseEmStageCalibrationArgs) {
     filterKind,
     isOpenChannel,
     maxScrewDepth,
+    unitSimRetryNonce,
     cavityConfig.material,
     cavityConfig.resonatorMaterial,
     cavityConfig.screwMaterial,
@@ -229,6 +259,7 @@ export function useEmStageCalibration(args: UseEmStageCalibrationArgs) {
     if (hydratedCaches.tapSweep && cachedTap) return
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
+      setTapSweepErr(null)
       const isBeadOnly =
         cavityConfig.feedthroughPreset === 'conn_185_ptfe_030' ||
         cavityConfig.feedthroughPreset === 'bead_020_mmwave'
@@ -272,10 +303,24 @@ export function useEmStageCalibration(args: UseEmStageCalibrationArgs) {
         signal: controller.signal,
       })
         .then(async (r) => {
-          const json = await r.json()
-          if (r.ok && json.ok) setTapSweep(json.data as TapQeSweepData)
+          const json = await r.json().catch(() => null)
+          if (r.ok && json?.ok) {
+            setTapSweep(json.data as TapQeSweepData)
+            setTapSweepErr(null)
+          } else if (!controller.signal.aborted) {
+            const detail =
+              typeof json?.detail === 'string'
+                ? json.detail
+                : typeof json?.error === 'string'
+                  ? json.error
+                  : `外部 Qe 扫参失败 (HTTP ${r.status})`
+            setTapSweepErr(detail)
+          }
         })
-        .catch(() => {})
+        .catch((e: unknown) => {
+          if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+          setTapSweepErr(e instanceof Error ? e.message : '外部 Qe 扫参请求失败')
+        })
     }, 60)
 
     return () => {
@@ -288,6 +333,7 @@ export function useEmStageCalibration(args: UseEmStageCalibrationArgs) {
     wizardStep,
     physViewportMode,
     stage2CalTab,
+    tapSweepRetryNonce,
     cavityConfig.tapStyle,
     cavityConfig.portFace,
     cavityConfig.cavityWidthMm,
@@ -743,6 +789,10 @@ export function useEmStageCalibration(args: UseEmStageCalibrationArgs) {
 
   return {
     unitSimBusy,
+    unitSimErr,
+    retryUnitSim,
+    tapSweepErr,
+    retryTapSweep,
     solvingRod,
     miniaturizeSummary,
     calBusy,

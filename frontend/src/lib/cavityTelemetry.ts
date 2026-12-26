@@ -110,6 +110,22 @@ export function computeMaxSafeScrewDepth(
 }
 
 /**
+ * Clamp a CME/CAT recommended screw depth consistently across Stage ④ preview and store writeback:
+ * allows full retraction to `0 mm` (rawDepth <= 0.005) and preserves mmWave `< 0.2 mm` targets.
+ */
+export function clampCmeScrewDepth(
+  cavityConfig: CavityDesignConfig,
+  maxSafeDepthMm: number,
+  rawDepthMm: number,
+): number {
+  if (!Number.isFinite(rawDepthMm) || !Number.isFinite(maxSafeDepthMm)) return 0
+  if (maxSafeDepthMm <= 0.005 || rawDepthMm <= 0.005) return 0
+  const isMmW = cavityConfig.cavityWidthMm < 5.0 || cavityConfig.cavityHeightMm < 5.0
+  const minD = Math.min(maxSafeDepthMm, isMmW ? 0.05 : 0.2)
+  return Number(Math.max(minD, Math.min(maxSafeDepthMm, rawDepthMm)).toFixed(3))
+}
+
+/**
  * Single source of truth for coaxial cavity screw-to-post air gap across App, Stage ②, Stage ④, and Stage ⑤.
  * Always incorporates converged emSmData.final_design + emLiveTuneOverrides.
  */

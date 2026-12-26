@@ -56,6 +56,7 @@ export function CoaxStage2Workbench() {
     kcal3dW,
     kcalRowRef,
     kcalRowWidth,
+    liveIrisScrewDepthsMap,
     liveTuneState,
     loading,
     matrixTargets,
@@ -73,6 +74,8 @@ export function CoaxStage2Workbench() {
     resetEmInspW,
     resetKcal3dW,
     resetLiveTune,
+    retryTapSweep,
+    retryUnitSim,
     runCalibrationWizard,
     runSpaceMapping,
     s2HostRef,
@@ -113,8 +116,10 @@ export function CoaxStage2Workbench() {
     step3Dual3DSpec,
     symTuneLock,
     tapSweep,
+    tapSweepErr,
     unitSim,
     unitSimBusy,
+    unitSimErr,
     updateIrisScrewDepthLive,
     updateIrisScrewDiameter,
     updateIrisWidthLive,
@@ -456,7 +461,26 @@ export function CoaxStage2Workbench() {
 
               <div className="flex-1 min-h-0 relative" style={{ background: 'var(--s0)' }}>
                 {physViewportMode === 'assembly3d' && (
-                  <LazyFilter3DViewer sceneData={sceneData} className="h-full w-full" />
+                  <LazyFilter3DViewer
+                    sceneData={sceneData}
+                    className="h-full w-full"
+                    hoveredResonatorIdx={hoveredResonatorIdx}
+                    liveScrewDepthsMm={liveTuneState?.screwDepths ?? null}
+                    liveIrisScrewDepthsMm={liveIrisScrewDepthsMap}
+                    onHoverResonator={setHoveredResonatorIdx}
+                    onPickTarget={(target) => {
+                      if (!target) return
+                      if (target.kind === 'resonator') {
+                        setHoveredResonatorIdx(target.index)
+                      } else if (target.kind === 'coupling') {
+                        setSelectedPairKey(`${target.pair[0]}-${target.pair[1]}`)
+                        navigateWizardStep(5)
+                      } else if (target.kind === 'port') {
+                        setStep2PreviewPort(target.index === 2 ? 'out' : 'in')
+                        navigateWizardStep(2)
+                      }
+                    }}
+                  />
                 )}
                 {physViewportMode === 'lid_bore' && (
                   <TopLidBoreSvg
@@ -506,7 +530,14 @@ export function CoaxStage2Workbench() {
                       </div>
                       <div className={`flex-1 overflow-hidden ${isKcalStacked ? 'min-h-[150px]' : 'min-h-0'}`}>
                         {stage2CalTab === 'unit' ? (
-                          unitSim ? (
+                          unitSimErr ? (
+                            <div className="h-full flex flex-col items-center justify-center gap-2 text-xs px-4 text-center" style={{ color: 'var(--er-tx)' }}>
+                              <span>{unitSimErr}</span>
+                              <button type="button" onClick={retryUnitSim} className="rf-btn sm ghost">
+                                重试单腔本征模
+                              </button>
+                            </div>
+                          ) : unitSim ? (
                             <EChartBox key="kcal-unit" option={step1UnitChart} className="h-full w-full" />
                           ) : (
                             <div className="h-full flex items-center justify-center text-xs" style={{ color: 'var(--t3)' }}>
@@ -514,7 +545,14 @@ export function CoaxStage2Workbench() {
                             </div>
                           )
                         ) : stage2CalTab === 'qe' ? (
-                          tapSweep ? (
+                          tapSweepErr ? (
+                            <div className="h-full flex flex-col items-center justify-center gap-2 text-xs px-4 text-center" style={{ color: 'var(--er-tx)' }}>
+                              <span>{tapSweepErr}</span>
+                              <button type="button" onClick={retryTapSweep} className="rf-btn sm ghost">
+                                重试外部 Qe 扫参
+                              </button>
+                            </div>
+                          ) : tapSweep ? (
                             <EChartBox
                               key={`kcal-qe-${cavityConfig.tapStyle}`}
                               option={step2QeChart}

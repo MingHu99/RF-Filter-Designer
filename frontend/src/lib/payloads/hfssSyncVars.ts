@@ -21,8 +21,13 @@ export function buildHfssComVariables(input: BuildHfssComVariablesInput): Record
   const irisWidths = (geomPayload.iris_widths_mm as number[] | undefined) ?? []
   const tapHs = (geomPayload.tap_heights_mm as number[] | undefined) ?? []
   const portHs = (geomPayload.port_heights_mm as number[] | undefined) ?? []
+  const cavW = Number(geomPayload.cavity_width_mm ?? cavityConfig.cavityWidthMm)
   const cavH = Number(geomPayload.cavity_height_mm ?? cavityConfig.cavityHeightMm)
   const rodD = Number(geomPayload.rod_diameter_mm ?? cavityConfig.rodDiameterMm)
+  const irisT = Number(geomPayload.iris_thickness_mm ?? cavityConfig.irisThicknessMm)
+  const screwDGlobal = Number(
+    geomPayload.tuning_screw_diameter_mm ?? cavityConfig.tuningScrewDiameterMm,
+  )
   const hatD = Number(geomPayload.top_hat_diameter_mm ?? cavityConfig.topHatDiameterMm)
   const hatT = Number(geomPayload.top_hat_thickness_mm ?? cavityConfig.topHatThicknessMm)
   const boreD = Number(geomPayload.hollow_bore_diameter_mm ?? cavityConfig.hollowBoreDiameterMm)
@@ -32,10 +37,15 @@ export function buildHfssComVariables(input: BuildHfssComVariablesInput): Record
   )
 
   const vars: Record<string, string> = {
+    cav_w: `${cavW.toFixed(4)}mm`,
     cav_h: `${cavH.toFixed(4)}mm`,
     rod_d: `${rodD.toFixed(4)}mm`,
+    screw_d: `${screwDGlobal.toFixed(4)}mm`,
     hat_d: `${hatD.toFixed(4)}mm`,
     hat_t: `${hatT.toFixed(4)}mm`,
+  }
+  if (!isOpenChannel && Number.isFinite(irisT) && irisT > 0.05) {
+    vars.iris_t = `${irisT.toFixed(4)}mm`
   }
   if (cavityConfig.postStyle === 'hollow_post') {
     vars.bore_d = `${boreD.toFixed(4)}mm`
@@ -114,11 +124,24 @@ export function buildHfssComVariables(input: BuildHfssComVariablesInput): Record
       : Number(rodLens[i])
     vars[`rod_L${i + 1}`] = `${vRod.toFixed(4)}mm`
   }
+  const screwDiamsRaw = geomPayload.tuning_screw_diameters_mm as number[] | undefined
   for (let i = 0; i < Math.min(halfCount, screwDepths.length); i += 1) {
     const vSd = isHalfTarget
       ? 0.5 * (Number(screwDepths[i]) + Number(screwDepths[nOrder - 1 - i] ?? screwDepths[i]))
       : Number(screwDepths[i])
     vars[`screw_depth_${i + 1}`] = `${vSd.toFixed(4)}mm`
+    const dThis = Number(
+      screwDiamsRaw?.[i] ?? cavityConfig.tuningScrewDiametersByCavity?.[i + 1] ?? screwDGlobal,
+    )
+    const dMir = Number(
+      screwDiamsRaw?.[nOrder - 1 - i] ??
+        cavityConfig.tuningScrewDiametersByCavity?.[nOrder - i] ??
+        dThis,
+    )
+    const vDiam = isHalfTarget ? 0.5 * (dThis + dMir) : dThis
+    if (Number.isFinite(vDiam) && vDiam > 0.2) {
+      vars[`screw_d_${i + 1}`] = `${vDiam.toFixed(4)}mm`
+    }
   }
 
   const crossIrisList = (geomPayload.cross_iris as [number, number, number][] | undefined) ?? []
@@ -227,6 +250,10 @@ export function buildHfssComVariables(input: BuildHfssComVariablesInput): Record
       vars[`iris_w_${i + 1}_${i + 2}`] = `${vIw.toFixed(4)}mm`
     }
     const irisScrewDepths = (geomPayload.iris_screw_depths_mm as number[] | undefined) ?? []
+    const irisScrewDiams = (geomPayload.iris_screw_diameters_mm as number[] | undefined) ?? []
+    const defIrisScrewD = Number(
+      geomPayload.iris_screw_diameter_mm ?? cavityConfig.irisScrewDiameterMm ?? screwDGlobal,
+    )
     for (let i = 0; i < Math.min(halfIrisCount, irisScrewDepths.length); i += 1) {
       const mIdx = nOrder - 2 - i
       const vIw =
@@ -240,6 +267,23 @@ export function buildHfssComVariables(input: BuildHfssComVariablesInput): Record
           ? 0.5 * (Number(irisScrewDepths[i]) + Number(irisScrewDepths[mIdx]))
           : Number(irisScrewDepths[i])
       vars[`iris_screw_${i + 1}_${i + 2}`] = `${depth.toFixed(4)}mm`
+      const dThis = Number(
+        irisScrewDiams[i] ??
+          cavityConfig.irisScrewDiametersByPair?.[`${i + 1}-${i + 2}`] ??
+          defIrisScrewD,
+      )
+      const dMir =
+        isHalfTarget && mIdx !== i && mIdx >= 0
+          ? Number(
+              irisScrewDiams[mIdx] ??
+                cavityConfig.irisScrewDiametersByPair?.[`${mIdx + 1}-${mIdx + 2}`] ??
+                dThis,
+            )
+          : dThis
+      const vIrisD = isHalfTarget ? 0.5 * (dThis + dMir) : dThis
+      if (Number.isFinite(vIrisD) && vIrisD > 0.2) {
+        vars[`iris_screw_d_${i + 1}_${i + 2}`] = `${vIrisD.toFixed(4)}mm`
+      }
     }
   }
 

@@ -45,7 +45,12 @@ from app.core.response import (
     solve_port_columns_schur_eigh,
 )
 from app.core.synth import transform_topology, transversal_to_folded
-from app.core.topology_opt import box_section_mask, extended_box_mask
+from app.core.topology_opt import (
+    box_section_mask,
+    dual_ct_mask,
+    extended_box_mask,
+    multi_cq_mask,
+)
 
 LossFitMode = Literal["none", "uniform", "nonuniform"]
 VALID_TOPOLOGIES = frozenset(
@@ -56,7 +61,7 @@ VALID_LOSS_MODES = frozenset({"none", "uniform", "nonuniform"})
 
 @dataclass(frozen=True)
 class PortPhaseEstimate:
-    """Estimated linear port phase loading model phi_p(Omega) = phi0 + tau * Omega."""
+    """Estimated linear port phase loading model phi_p(u) = phi0 + tau * u."""
 
     port1_phase_rad: float
     port1_slope_rad_per_omega: float
@@ -66,6 +71,7 @@ class PortPhaseEstimate:
     port2_phase_deg: float
     port1_delay_ns: float
     port2_delay_ns: float
+    phase_basis: Literal["u_phys", "omega"] = "u_phys"
 
 
 @dataclass(frozen=True)
@@ -193,9 +199,22 @@ def apply_time_domain_gating(
     s11_c = np.asarray(s11, dtype=np.complex128)
     s21_c = np.asarray(s21, dtype=np.complex128)
     s22_c = np.asarray(s22, dtype=np.complex128)
+    if f.ndim != 1 or s11_c.ndim != 1 or s21_c.ndim != 1 or s22_c.ndim != 1:
+        raise ValueError("Time-domain gating inputs must be 1-D arrays.")
     n_pts = len(f)
+    if not (len(s11_c) == len(s21_c) == len(s22_c) == n_pts):
+        raise ValueError("freq_mhz, s11, s21, and s22 must have identical lengths.")
     if n_pts < 11:
         raise ValueError("Time-domain gating requires at least 11 frequency points.")
+    if not (
+        np.all(np.isfinite(f))
+        and np.all(np.isfinite(s11_c))
+        and np.all(np.isfinite(s21_c))
+        and np.all(np.isfinite(s22_c))
+    ):
+        raise ValueError("Time-domain gating inputs must contain only finite values.")
+    if not np.all(np.diff(f) > 0.0):
+        raise ValueError("freq_mhz must be strictly increasing for time-domain gating.")
 
     f_span = float(f[-1] - f[0])
     if f_span <= 1e-6:
@@ -247,6 +266,8 @@ def apply_time_domain_gating(
 
     g_start = sugg_start if gate_start_ns is None else float(gate_start_ns)
     g_stop = sugg_stop if gate_stop_ns is None else float(gate_stop_ns)
+    if not (math.isfinite(g_start) and math.isfinite(g_stop)):
+        raise ValueError("gate_start_ns and gate_stop_ns must be finite numbers.")
     if g_stop <= g_start:
         raise ValueError(f"gate_stop_ns ({g_stop}) must be greater than gate_start_ns ({g_start}).")
 
@@ -409,17 +430,15 @@ def _estimate_single_port_phase(
     omega: np.ndarray,
     s_pp: np.ndarray,
     init_m_sq: float = 1.0,
-) -> tuple[float, float]:
-    """Estimate (phi0, tau) in S_pp_meas(Omega) = exp(j*2*(phi0 + tau*Omega)) * S_pp_int(Omega).
+    u_phys: np.ndarray | None = None,
+) -> tuple[float, float, float]:
+    """Estimate (phi0, tau, oob_cost) in S_pp_meas(f) = exp(j*2*(phi0 + tau*u_coord)) * S_pp_int(Omega).
 
-    Uses the exact physical out-of-band asymptote under response.py's convention:
-      -S_pp_int(Omega) ~= (Omega + j*m_p^2) / (Omega - j*m_p^2)
-                       = exp(j * 2 * arctan(m_p^2 / Omega)),  where m_p^2 = ||M_p||^2 > 0.
-
-    Pre-compensating 2*arctan(m0^2 / Omega) eliminates the collinearity between linear slope
-    2*tau*Omega and 1/Omega curvature before unwrapping left/right stopbands independently,
-    followed by constrained circular Gauss-Newton refinement with m_p^2 in [0.05, 5.0].
+    Parameterizing electrical cable/feed delay in physical normalized frequency
+    ``u_phys = 2 * (f - f0) / BW`` makes ``phi(f) = phi0 - 2*pi*t_d*(f - f0)`` exact for
+    arbitrary fractional bandwidths and long VNA cables (zero quadratic Omega distortion).
     """
+    u_coord = omega if u_phys is None else np.asarray(u_phys, dtype=np.float64)
     mag = np.abs(s_pp)
     # Select out-of-band points with strong reflection (well outside passband |w| >= 1.45)
     oob = (np.abs(omega) >= 1.45) & (mag >= 0.78)
@@ -442,9 +461,10 @@ def _estimate_single_port_phase(
         oob[far_idx] = True
         oob &= np.abs(omega) >= 1e-4
         if not np.any(oob):
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
     w_oob = omega[oob]
+    u_oob = u_coord[oob]
     s_oob = s_pp[oob]
     m_oob = np.maximum(np.abs(s_oob), 1e-12)
     z_oob = -s_oob / m_oob
@@ -458,42 +478,53 @@ def _estimate_single_port_phase(
     k_sq_0 = min(0.55, 0.5 * k_sq_max)
     z_lin = z_oob * np.exp(-2j * np.arctan(m_sq_0 / (w_oob - k_sq_0 / w_oob)))
 
+    # Gap-safe pairwise wrapped phase-difference slope estimator (immune to 2*pi unwrap jumps
+    # across stopband TZ notches or long cables where large gaps exceed pi radians).
     left = w_oob < 0.0
     right = w_oob > 0.0
     n_l = int(np.sum(left))
     n_r = int(np.sum(right))
 
-    # Wrap-immune straight-line slope b = 2*tau with separate left/right intercepts
-    b_init = 0.0
-    if n_l >= 2 and n_r >= 2:
-        wl = w_oob[left]
-        wr = w_oob[right]
+    def _side_slopes(u_s: np.ndarray, z_s: np.ndarray) -> list[float]:
+        if u_s.size < 2:
+            return []
+        du = np.diff(u_s)
+        pos_du = du[du > 1e-9]
+        if pos_du.size == 0:
+            return []
+        med_du = float(np.median(pos_du))
+        adj = (du > 1e-9) & (du <= max(2.5 * med_du, 1e-6))
+        if not np.any(adj):
+            adj = du > 1e-9
+        dphi = np.angle(z_s[1:][adj] * np.conj(z_s[:-1][adj]))
+        return (dphi / du[adj]).tolist()
+
+    local_slopes = _side_slopes(u_oob[left], z_lin[left]) + _side_slopes(u_oob[right], z_lin[right])
+    if local_slopes:
+        b_init = float(np.median(np.asarray(local_slopes, dtype=np.float64)))
+    elif n_l >= 2 and n_r >= 2:
+        ul = u_oob[left]
+        ur = u_oob[right]
         psi_l = np.unwrap(np.angle(z_lin[left]))
         psi_r = np.unwrap(np.angle(z_lin[right]))
         rows = np.zeros((n_l + n_r, 3), dtype=np.float64)
         rows[:n_l, 0] = 1.0
         rows[n_l:, 1] = 1.0
-        rows[:n_l, 2] = wl
-        rows[n_l:, 2] = wr
+        rows[:n_l, 2] = ul
+        rows[n_l:, 2] = ur
         rhs = np.concatenate([psi_l, psi_r])
         sw = np.sqrt(np.concatenate([weights[left], weights[right]]))
         sol, *_ = np.linalg.lstsq(rows * sw[:, None], rhs * sw, rcond=None)
         b_init = float(sol[2])
-    elif n_l >= 2 or n_r >= 2:
-        side = left if n_l >= n_r else right
-        ws = w_oob[side]
-        psi_s = np.unwrap(np.angle(z_lin[side]))
-        rows = np.column_stack([np.ones_like(ws), ws])
-        sw = np.sqrt(weights[side])
-        sol, *_ = np.linalg.lstsq(rows * sw[:, None], psi_s * sw, rcond=None)
-        b_init = float(sol[1])
+    else:
+        b_init = 0.0
 
     # Circular mean for 2*phi0 modulo 2*pi across both stopbands simultaneously
     if not math.isfinite(b_init):
         b_init = 0.0
-    b_bound = max(20.0, min(200.0, abs(b_init) + 8.0))
+    b_bound = max(40.0, min(600.0, abs(b_init) + 20.0))
     b_init = float(np.clip(b_init, -b_bound + 1e-3, b_bound - 1e-3))
-    de_rotated = z_lin * np.exp(-1j * (b_init * w_oob))
+    de_rotated = z_lin * np.exp(-1j * (b_init * u_oob))
     a_init = float(np.angle(np.sum(weights * de_rotated)))
     if not math.isfinite(a_init):
         a_init = 0.0
@@ -507,7 +538,7 @@ def _estimate_single_port_phase(
 
     def _res(p: np.ndarray) -> np.ndarray:
         denom = w_oob - p[3] * inv_w
-        phase = p[0] + p[1] * w_oob + 2.0 * np.arctan(p[2] / denom)
+        phase = p[0] + p[1] * u_oob + 2.0 * np.arctan(p[2] / denom)
         diff = sw_oob * (np.exp(1j * phase) - z_oob)
         return np.concatenate([diff.real, diff.imag])
 
@@ -519,7 +550,48 @@ def _estimate_single_port_phase(
     )
     two_phi0 = _wrap_angle_pi(float(opt.x[0]))
     two_tau = float(opt.x[1])
-    return 0.5 * two_phi0, 0.5 * two_tau
+    oob_rms = float(np.sqrt(np.mean(opt.fun**2))) if opt.fun.size else 0.0
+    return 0.5 * two_phi0, 0.5 * two_tau, oob_rms
+
+
+def _select_phase_coordinate(
+    omega: np.ndarray,
+    s11: np.ndarray,
+    s22: np.ndarray,
+    u_phys: np.ndarray,
+    init_ms_sq: float = 1.0,
+    init_ml_sq: float = 1.0,
+    use_s22: bool = True,
+) -> tuple[np.ndarray, tuple[float, float], tuple[float, float]]:
+    """Select exact physical-frequency TEM delay basis (u_phys) unless OOB phase strongly prefers Omega."""
+    phi1_u, tau1_u, rms1_u = _estimate_single_port_phase(
+        omega, s11, init_m_sq=init_ms_sq, u_phys=u_phys
+    )
+    if use_s22:
+        phi2_u, tau2_u, rms2_u = _estimate_single_port_phase(
+            omega, s22, init_m_sq=init_ml_sq, u_phys=u_phys
+        )
+        cost_u = math.hypot(rms1_u, rms2_u)
+        slope_sum = abs(tau1_u) + abs(tau2_u)
+    else:
+        phi2_u, tau2_u, rms2_u = 0.0, 0.0, 0.0
+        cost_u = rms1_u
+        slope_sum = abs(tau1_u)
+    if slope_sum > 0.05 and cost_u > 2e-3:
+        phi1_w, tau1_w, rms1_w = _estimate_single_port_phase(
+            omega, s11, init_m_sq=init_ms_sq, u_phys=omega
+        )
+        if use_s22:
+            phi2_w, tau2_w, rms2_w = _estimate_single_port_phase(
+                omega, s22, init_m_sq=init_ml_sq, u_phys=omega
+            )
+            cost_w = math.hypot(rms1_w, rms2_w)
+        else:
+            phi2_w, tau2_w = 0.0, 0.0
+            cost_w = rms1_w
+        if cost_w < 0.65 * cost_u:
+            return omega, (phi1_w, tau1_w), (phi2_w, tau2_w)
+    return u_phys, (phi1_u, tau1_u), (phi2_u, tau2_u)
 
 
 def estimate_and_remove_port_phase(
@@ -531,13 +603,35 @@ def estimate_and_remove_port_phase(
     target_s21: np.ndarray | None = None,
     init_ms_sq: float = 1.0,
     init_ml_sq: float = 1.0,
+    u_phys: np.ndarray | None = None,
+    use_s22: bool = True,
 ) -> tuple[PortPhaseEstimate, np.ndarray, np.ndarray, np.ndarray]:
     """Estimate port phase loading and return de-embedded (S11, S21, S22)."""
-    phi10, tau1 = _estimate_single_port_phase(omega, s11, init_m_sq=init_ms_sq)
-    phi20, tau2 = _estimate_single_port_phase(omega, s22, init_m_sq=init_ml_sq)
+    u_coord = omega if u_phys is None else np.asarray(u_phys, dtype=np.float64)
+    phi10, tau1, _ = _estimate_single_port_phase(omega, s11, init_m_sq=init_ms_sq, u_phys=u_coord)
+    phi1 = phi10 + tau1 * u_coord
+    if use_s22:
+        phi20, tau2, _ = _estimate_single_port_phase(omega, s22, init_m_sq=init_ml_sq, u_phys=u_coord)
+    elif target_s21 is not None:
+        # 1-path T/R VNA (no measured S22): derive Port-2 phase strictly from S21 after removing phi1
+        s21_rem = s21 * np.exp(-1j * phi1)
+        pb = (np.abs(omega) <= 1.25) & (np.abs(s21_rem) > 1e-3) & (np.abs(target_s21) > 1e-3)
+        if np.count_nonzero(pb) >= 3:
+            ratio = s21_rem[pb] / target_s21[pb]
+            u_pb = u_coord[pb]
+            w_pb = np.abs(s21_rem[pb]) * np.abs(target_s21[pb])
+            ang_pb = np.unwrap(np.angle(ratio))
+            A = np.column_stack([np.ones_like(u_pb), u_pb])
+            sw = np.sqrt(np.maximum(w_pb, 1e-12))
+            sol, *_ = np.linalg.lstsq(A * sw[:, None], ang_pb * sw, rcond=None)
+            phi20 = _wrap_angle_pi(float(sol[0])) if math.isfinite(float(sol[0])) else 0.0
+            tau2 = float(np.clip(float(sol[1]), -60.0, 60.0)) if math.isfinite(float(sol[1])) else 0.0
+        else:
+            phi20, tau2 = 0.0, 0.0
+    else:
+        phi20, tau2 = 0.0, 0.0
 
-    phi1 = phi10 + tau1 * omega
-    phi2 = phi20 + tau2 * omega
+    phi2 = phi20 + tau2 * u_coord
 
     s11_d = s11 * np.exp(-2j * phi1)
     s22_d = s22 * np.exp(-2j * phi2)
@@ -551,8 +645,8 @@ def estimate_and_remove_port_phase(
             phi20 = _wrap_angle_pi(phi20 + math.pi)
             s21_d = -s21_d
 
-    # Electrical delay t_d [ns]: phi(Omega) = phi0 + tau*Omega ~ phi0 - 2*pi*t_d*(f-f0)
-    # Since Omega ~ 2*(f-f0)/BW_Hz => tau * (2/BW_Hz) = -2*pi*t_d => t_d = -tau / (pi*BW_Hz)
+    # Exact electrical delay t_d [ns]: phi(f) = phi0 + tau * [2*(f-f0)/BW] = phi0 - 2*pi*t_d*(f-f0)
+    # => t_d = -tau / (pi * BW_Hz)
     delay1_ns = (-tau1 / (math.pi * bandwidth_mhz * 1e6)) * 1e9
     delay2_ns = (-tau2 / (math.pi * bandwidth_mhz * 1e6)) * 1e9
 
@@ -697,11 +791,11 @@ def extract_transversal_via_vf(
     # Stage A: Fit bounded S-parameters with N stable poles
     p_s, r_s, d_s = vector_fit_rational(s_meas, s_cols, order=order, n_iter=14, enforce_stable=True)
 
-    # Stage B: Evaluate denoised S_tilde(s) on a shifted line s = sigma_shift + j*Omega
-    # safely away from the j*Omega-axis poles of Y(s)
+    # Stage B: Evaluate denoised S_tilde(s) on a shifted line s = sigma_shift + j*Omega.
+    # Scale sigma_shift inversely with order for N >= 8 so closely-spaced poles (~2/N) do not blur.
     w_span = max(1.6, min(float(np.max(np.abs(omega))), 4.0))
     w_grid = np.linspace(-w_span, w_span, max(161, 20 * order + 1))
-    sigma_shift = 0.28
+    sigma_shift = min(0.28, 0.85 / max(3, order))
     s_shifted = sigma_shift + 1j * w_grid
     s_fit = _eval_vf(s_shifted, p_s, r_s, d_s)
 
@@ -875,13 +969,21 @@ def _default_topology_mask(
         if order >= 3:
             mask[1, order + 1] = mask[order + 1, 1] = True
     elif topology == "cq" and order >= 4:
-        mid = order // 2
-        if mid >= 2 and mid + 2 <= order:
-            mask[mid - 1, mid + 2] = mask[mid + 2, mid - 1] = True
-        else:
-            mask[1, 4] = mask[4, 1] = True
+        mask = multi_cq_mask(order)
     elif topology == "ct" and order >= 3:
-        mask[1, 3] = mask[3, 1] = True
+        mask = dual_ct_mask(order)
+    elif topology == "cul_de_sac" and order >= 4 and order % 2 == 0:
+        half = order // 2
+        # True Cul-de-Sac canonical pocket pattern (breaks direct half <-> half+1 link and
+        # couples center pocket edges around the symmetry plane).
+        mask[half, half + 1] = mask[half + 1, half] = False
+        for r_p, c_p in (
+            (half - 1, half + 1),
+            (half, half + 2),
+            (half - 1, half + 2),
+        ):
+            if 1 <= r_p < c_p <= order:
+                mask[r_p, c_p] = mask[c_p, r_p] = True
     elif topology == "cul_de_sac" and order >= 4:
         mask[0, order] = mask[order, 0] = True
         mask[1, order + 1] = mask[order + 1, 1] = True
@@ -917,8 +1019,11 @@ def _refine_lossy_lm(
     fit_loss: LossFitMode,
     fit_port_phase: bool,
     max_nfev: int = 120,
+    u_phys: np.ndarray | None = None,
+    use_s22: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float, float], float, bool]:
     """Refine active coupling entries, loss sigma, and port phase via TRF with exact Jacobian."""
+    u_coord = omega if u_phys is None else np.asarray(u_phys, dtype=np.float64)
     n2 = init_matrix.shape[0]
     n = n2 - 2
     n_f = len(omega)
@@ -1042,7 +1147,17 @@ def _refine_lossy_lm(
             a_batch[:, diag_idx, diag_idx] += omega[:, None]
 
             # X[:, :, 0] = G[:, :, 0] (column 0), X[:, :, 1] = G[:, :, N+1] (column N+1)
-            g_cols = np.linalg.solve(a_batch, rhs)
+            try:
+                g_cols = np.linalg.solve(a_batch, rhs)
+            except np.linalg.LinAlgError:
+                a_reg = a_batch.copy()
+                a_reg[:, diag_idx, diag_idx] -= 1e-12j
+                try:
+                    g_cols = np.linalg.solve(a_reg, rhs)
+                except np.linalg.LinAlgError:
+                    g_cols = np.empty_like(rhs)
+                    for k_f in range(n_f):
+                        g_cols[k_f], *_ = np.linalg.lstsq(a_reg[k_f], rhs[k_f], rcond=None)
             g0 = g_cols[:, :, 0]  # (Nf, N+2)
             gl = g_cols[:, :, 1]  # (Nf, N+2)
 
@@ -1050,8 +1165,8 @@ def _refine_lossy_lm(
         s21_int = -2j * g0[:, n + 1]
         s22_int = 1.0 + 2j * gl[:, n + 1]
 
-        phi1 = ph[0] + ph[1] * omega
-        phi2 = ph[2] + ph[3] * omega
+        phi1 = ph[0] + ph[1] * u_coord
+        phi2 = ph[2] + ph[3] * u_coord
         e11 = np.exp(2j * phi1)
         e21 = np.exp(1j * (phi1 + phi2))
         e22 = np.exp(2j * phi2)
@@ -1061,12 +1176,23 @@ def _refine_lossy_lm(
         _last_forward = res
         return res
 
+    # Mild Tikhonov regularization on non-uniform loss variance prevents symmetric
+    # resonator pairs (sigma_k, sigma_{N+1-k}) from splitting erratically under noise.
+    _q_reg_lam = 0.015 if (fit_loss == "nonuniform" and n >= 2) else 0.0
+
     def _residuals(x: np.ndarray) -> np.ndarray:
         _, _, _, _, _, s11_m, s21_m, s22_m = _forward_cols_for_x(x)
         r11 = weights * (s11_m - s11_meas)
         r21 = weights * (s21_m - s21_meas)
-        r22 = weights * (s22_m - s22_meas)
-        return np.concatenate([r11.real, r11.imag, r21.real, r21.imag, r22.real, r22.imag])
+        if use_s22:
+            r22 = weights * (s22_m - s22_meas)
+            parts = [r11.real, r11.imag, r21.real, r21.imag, r22.real, r22.imag]
+        else:
+            parts = [r11.real, r11.imag, r21.real, r21.imag]
+        if _q_reg_lam > 0.0:
+            sig_v = x[n_m : n_m + n]
+            parts.append(_q_reg_lam * (sig_v - float(np.mean(sig_v))))
+        return np.concatenate(parts)
 
     def _jacobian(x: np.ndarray) -> np.ndarray:
         g0, gl, e11, e21, e22, s11_m, s21_m, s22_m = _forward_cols_for_x(x)
@@ -1074,7 +1200,7 @@ def _refine_lossy_lm(
         # Complex Jacobians dS/dx of shape (Nf, n_params)
         j11 = np.zeros((n_f, n_params), dtype=np.complex128)
         j21 = np.zeros((n_f, n_params), dtype=np.complex128)
-        j22 = np.zeros((n_f, n_params), dtype=np.complex128)
+        j22 = np.zeros((n_f, n_params), dtype=np.complex128) if use_s22 else None
 
         # 1. Coupling matrix entries M_ij:
         # dG_{p,q}/dM_{ii} = -G_{p,i}*G_{q,i}
@@ -1086,11 +1212,11 @@ def _refine_lossy_lm(
 
         dg00 = np.where(is_diag[None, :], -(g0_i * g0_i), -2.0 * g0_i * g0_j)
         dgl0 = np.where(is_diag[None, :], -(gl_i * g0_i), -(gl_i * g0_j + gl_j * g0_i))
-        dgll = np.where(is_diag[None, :], -(gl_i * gl_i), -2.0 * gl_i * gl_j)
-
         j11[:, :n_m] = (2j * e11[:, None]) * dg00
         j21[:, :n_m] = (-2j * e21[:, None]) * dgl0
-        j22[:, :n_m] = (2j * e22[:, None]) * dgll
+        if j22 is not None:
+            dgll = np.where(is_diag[None, :], -(gl_i * gl_i), -2.0 * gl_i * gl_j)
+            j22[:, :n_m] = (2j * e22[:, None]) * dgll
 
         # 2. Loss sigma: dA/dsigma_r = -j * e_r e_r^T => dG_{p,q}/dsigma_r = +j * G_{p,r} * G_{q,r}
         if fit_loss == "uniform":
@@ -1098,35 +1224,46 @@ def _refine_lossy_lm(
             gl_r = gl[:, 1 : n + 1]
             dg00_s = 1j * np.sum(g0_r * g0_r, axis=1)
             dgl0_s = 1j * np.sum(gl_r * g0_r, axis=1)
-            dgll_s = 1j * np.sum(gl_r * gl_r, axis=1)
             j11[:, n_m] = (2j * e11) * dg00_s
             j21[:, n_m] = (-2j * e21) * dgl0_s
-            j22[:, n_m] = (2j * e22) * dgll_s
+            if j22 is not None:
+                dgll_s = 1j * np.sum(gl_r * gl_r, axis=1)
+                j22[:, n_m] = (2j * e22) * dgll_s
         elif fit_loss == "nonuniform":
             g0_r = g0[:, 1 : n + 1]
             gl_r = gl[:, 1 : n + 1]
             j11[:, n_m : n_m + n] = (2j * e11[:, None]) * (1j * g0_r * g0_r)
             j21[:, n_m : n_m + n] = (-2j * e21[:, None]) * (1j * gl_r * g0_r)
-            j22[:, n_m : n_m + n] = (2j * e22[:, None]) * (1j * gl_r * gl_r)
+            if j22 is not None:
+                j22[:, n_m : n_m + n] = (2j * e22[:, None]) * (1j * gl_r * gl_r)
 
-        # 3. Port phases (phi10, tau1, phi20, tau2)
+        # 3. Port phases (phi10, tau1, phi20, tau2) parameterized in physical u_coord = 2*(f-f0)/BW
         if fit_port_phase:
             off = n_m + n_sig
             j11[:, off] = 2j * s11_m
-            j11[:, off + 1] = 2j * omega * s11_m
+            j11[:, off + 1] = 2j * u_coord * s11_m
             j21[:, off] = 1j * s21_m
-            j21[:, off + 1] = 1j * omega * s21_m
+            j21[:, off + 1] = 1j * u_coord * s21_m
             j21[:, off + 2] = 1j * s21_m
-            j21[:, off + 3] = 1j * omega * s21_m
-            j22[:, off + 2] = 2j * s22_m
-            j22[:, off + 3] = 2j * omega * s22_m
+            j21[:, off + 3] = 1j * u_coord * s21_m
+            if j22 is not None:
+                j22[:, off + 2] = 2j * s22_m
+                j22[:, off + 3] = 2j * u_coord * s22_m
 
         w = weights[:, None]
         j11 *= w
         j21 *= w
-        j22 *= w
-        return np.vstack([j11.real, j11.imag, j21.real, j21.imag, j22.real, j22.imag])
+        blocks = [j11.real, j11.imag, j21.real, j21.imag]
+        if j22 is not None:
+            j22 *= w
+            blocks.extend([j22.real, j22.imag])
+        if _q_reg_lam > 0.0:
+            j_reg = np.zeros((n, n_params), dtype=np.float64)
+            j_reg[:, n_m : n_m + n] = _q_reg_lam * (np.eye(n) - np.full((n, n), 1.0 / n))
+            blocks.append(j_reg)
+        return np.vstack(blocks)
 
+    eff_max_nfev = max(int(max_nfev), 8 * n_params)
     res = least_squares(
         _residuals,
         x0,
@@ -1137,24 +1274,31 @@ def _refine_lossy_lm(
         ftol=1e-12,
         xtol=1e-12,
         gtol=1e-12,
-        max_nfev=max_nfev,
+        max_nfev=eff_max_nfev,
     )
     m_opt, sig_opt, ph_opt = _unpack(res.x)
     # Compute unweighted complex RMSE
     _, _, _, _, _, s11_m, s21_m, s22_m = _forward_cols_for_x(res.x)
-    rmse = float(
-        np.sqrt(
-            np.mean(
-                (
-                    np.abs(s11_m - s11_meas) ** 2
-                    + np.abs(s21_m - s21_meas) ** 2
-                    + np.abs(s22_m - s22_meas) ** 2
+    if use_s22:
+        rmse = float(
+            np.sqrt(
+                np.mean(
+                    (
+                        np.abs(s11_m - s11_meas) ** 2
+                        + np.abs(s21_m - s21_meas) ** 2
+                        + np.abs(s22_m - s22_meas) ** 2
+                    )
+                    / 3.0
                 )
-                / 3.0
             )
         )
-    )
-    return m_opt, sig_opt, ph_opt, rmse, bool(rmse < 0.05)
+    else:
+        rmse = float(
+            np.sqrt(
+                np.mean((np.abs(s11_m - s11_meas) ** 2 + np.abs(s21_m - s21_meas) ** 2) / 2.0)
+            )
+        )
+    return m_opt, sig_opt, ph_opt, rmse, bool(rmse < 0.03)
 
 
 # ---------------------------------------------------------------------------
@@ -1208,7 +1352,23 @@ def _init_vf_matrix_candidate(
             vf_arr, load_sign = align_signs_to_reference(vf_arr, ref_arr, allow_load_flip=True)
             if load_sign < 0.0:
                 load_flipped = not load_flipped
-        return np.where(mask, vf_arr, 0.0), sigma_est, load_flipped
+        masked_seed = np.where(mask, vf_arr, 0.0)
+        # Only seed zeroed rail/pocket edges for non-folded split-path topologies
+        # (box / extended_box / cul_de_sac) when measured transmission is actually present.
+        # Never overwrite legitimate zero cross-couplings in folded/cq/ct/inline masks!
+        if target_topology in ("box", "extended_box", "cul_de_sac") and (
+            float(np.max(np.abs(s21_d))) > 1e-2
+        ):
+            for r_e in range(n2):
+                for c_e in range(r_e + 1, n2):
+                    if mask[r_e, c_e] and abs(masked_seed[r_e, c_e]) < 1e-4:
+                        seed_v = (
+                            float(ref_arr[r_e, c_e])
+                            if (ref_arr is not None and abs(float(ref_arr[r_e, c_e])) > 1e-4)
+                            else (0.55 if (c_e - r_e == 2) else 0.25)
+                        )
+                        masked_seed[r_e, c_e] = masked_seed[c_e, r_e] = seed_v
+        return masked_seed, sigma_est, load_flipped
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:  # pragma: no cover
         warnings.append(f"VF analytical initialization fallback: {exc}")
         return None, 0.0, False
@@ -1268,6 +1428,8 @@ def _run_multistart_cme_candidates(
     remove_port_phase: bool,
     vf_load_flipped: bool = False,
     initial_golden_rmse: float | None = None,
+    u_phys: np.ndarray | None = None,
+    use_s22: bool = True,
 ) -> list[_CmeCandidate]:
     """Run multi-start lossy LM refinement across VF, golden, detuned-golden, and pi-flipped seeds."""
     candidates: list[_CmeCandidate] = []
@@ -1291,6 +1453,8 @@ def _run_multistart_cme_candidates(
             fit_loss=fit_loss,
             fit_port_phase=fit_phase,
             max_nfev=max_nfev,
+            u_phys=u_phys,
+            use_s22=use_s22,
         )
         candidates.append((label, m_fit, sig_fit, ph_fit, rmse_fit, ok_fit))
         return rmse_fit
@@ -1477,6 +1641,7 @@ def extract_coupling_matrix(
     crop_span_factor: float | None = None,
     smooth_window: int = 0,
     allow_corner_parasitics: bool = False,
+    use_s22: bool = True,
 ) -> CmeResult:
     """Extract an N+2 coupling matrix and diagnostic Delta-M from 2-port S-parameters.
 
@@ -1545,6 +1710,13 @@ def extract_coupling_matrix(
             allow_corner_parasitics=allow_corner_parasitics,
         )
 
+    # Exact linear physical-frequency coordinate u_phys = 2*(f - f0)/BW for cable/feed phase
+    u_phys_raw = 2.0 * (f - float(center_freq_mhz)) / max(1e-9, float(bandwidth_mhz))
+    phase_coord = u_phys_raw
+    phase_basis_used: Literal["u_phys", "omega"] = "u_phys"
+    if not use_s22:
+        warnings.append("单向 T/R 矢网（无独立 S22）：CME 仅拟合 S11 与 S21，未伪造 S22=S11。")
+
     # Step 1: Port phase loading estimation & de-embedding
     if remove_port_phase:
         init_ms_sq = (
@@ -1557,6 +1729,16 @@ def extract_coupling_matrix(
             if ref_arr is not None
             else 1.0
         )
+        phase_coord, _, _ = _select_phase_coordinate(
+            omega,
+            s11_m,
+            s22_m,
+            u_phys=u_phys_raw,
+            init_ms_sq=init_ms_sq,
+            init_ml_sq=init_ml_sq,
+            use_s22=use_s22,
+        )
+        phase_basis_used = "omega" if phase_coord is omega else "u_phys"
         phase_init, s11_d, s21_d, s22_d = estimate_and_remove_port_phase(
             omega,
             s11_m,
@@ -1566,6 +1748,8 @@ def extract_coupling_matrix(
             target_s21=target_s21_ref,
             init_ms_sq=init_ms_sq,
             init_ml_sq=init_ml_sq,
+            u_phys=phase_coord,
+            use_s22=use_s22,
         )
         init_phase_tuple = (
             phase_init.port1_phase_rad,
@@ -1596,6 +1780,8 @@ def extract_coupling_matrix(
             fit_loss=fit_loss,
             fit_port_phase=remove_port_phase,
             max_nfev=120,
+            u_phys=phase_coord,
+            use_s22=use_s22,
         )
         candidates.append(("golden+lm", m_g, sig_g, ph_g, rmse_g, ok_g))
 
@@ -1611,18 +1797,24 @@ def extract_coupling_matrix(
             fast_branch_ok = (not sign_flip) and (max_off_diff < 0.15)
 
         if not fast_branch_ok:
-            vf_matrix_init, sigma_est, vf_load_flipped = _init_vf_matrix_candidate(
-                omega=omega,
-                s11_d=s11_d,
-                s21_d=s21_d,
-                s22_d=s22_d,
-                order=order,
-                target_topology=target_topology,
-                mask=mask,
-                ref_arr=ref_arr,
-                has_explicit_mask=sparsity_mask is not None,
-                warnings=warnings,
-            )
+            if use_s22:
+                vf_matrix_init, sigma_est, vf_load_flipped = _init_vf_matrix_candidate(
+                    omega=omega,
+                    s11_d=s11_d,
+                    s21_d=s21_d,
+                    s22_d=s22_d,
+                    order=order,
+                    target_topology=target_topology,
+                    mask=mask,
+                    ref_arr=ref_arr,
+                    has_explicit_mask=sparsity_mask is not None,
+                    warnings=warnings,
+                )
+            else:
+                # 1-path T/R VNA: never invert forged S22=S11 in VF Y=(I+S)(I-S)^-1; seed from ref_arr
+                vf_matrix_init = np.where(mask, ref_arr, 0.0)
+                sigma_est = 0.005 if fit_loss != "none" else 0.0
+                vf_load_flipped = False
             init_sig_vec = np.full(order, sigma_est if fit_loss != "none" else 0.0, dtype=np.float64)
             reuse_golden_rmse = (
                 rmse_g
@@ -1644,6 +1836,8 @@ def extract_coupling_matrix(
                 remove_port_phase=remove_port_phase,
                 vf_load_flipped=vf_load_flipped,
                 initial_golden_rmse=reuse_golden_rmse,
+                u_phys=phase_coord,
+                use_s22=use_s22,
             )
             candidates.extend(extra)
     else:
@@ -1674,6 +1868,8 @@ def extract_coupling_matrix(
             fit_loss=fit_loss,
             remove_port_phase=remove_port_phase,
             vf_load_flipped=vf_load_flipped,
+            u_phys=phase_coord,
+            use_s22=use_s22,
         )
     if not candidates:
         raise ValueError("CME failed to construct any valid initialization candidate.")
@@ -1685,6 +1881,19 @@ def extract_coupling_matrix(
         order=order,
         remove_port_phase=remove_port_phase,
     )
+    # Physical dead-trace guard: all-zero / near-zero S-parameter data can never be a valid passive filter
+    max_s_mag = float(
+        max(
+            float(np.max(np.abs(s11_m))),
+            float(np.max(np.abs(s21_m))),
+            float(np.max(np.abs(s22_m))) if use_s22 else 0.0,
+        )
+    )
+    if max_s_mag < 0.05:
+        converged = False
+        warnings.append(
+            "Measured S-parameter amplitude is near zero across the sweep; check VNA connection or .s2p data."
+        )
     if not converged:
         warnings.append(
             f"CME optimization did not reach tight convergence (complex RMSE={complex_rmse:.4f}); "
@@ -1735,8 +1944,8 @@ def extract_coupling_matrix(
         freq_mhz=f,
         unloaded_q=sim_q_arg,
     )
-    phi1_f = phi10_f + tau1_f * omega
-    phi2_f = phi20_f + tau2_f * omega
+    phi1_f = phi10_f + tau1_f * phase_coord
+    phi2_f = phi20_f + tau2_f * phase_coord
     s11_rec = sim_int.s11 * np.exp(2j * phi1_f)
     s21_rec = sim_int.s21 * np.exp(1j * (phi1_f + phi2_f))
     s22_rec = sim_int.s22 * np.exp(2j * phi2_f)
@@ -1782,6 +1991,7 @@ def extract_coupling_matrix(
         port2_phase_deg=math.degrees(phi20_f),
         port1_delay_ns=(-tau1_f / (math.pi * bandwidth_mhz * 1e6)) * 1e9,
         port2_delay_ns=(-tau2_f / (math.pi * bandwidth_mhz * 1e6)) * 1e9,
+        phase_basis=phase_basis_used,
     )
 
     blind_sign_ambig = bool(remove_port_phase and ref_arr is None)
@@ -1873,8 +2083,9 @@ def generate_synthetic_measured_s2p_data(
         unloaded_q=unloaded_q,
     )
     omega = sim.omega_norm
-    phi1 = math.radians(port1_phase_deg) + port1_slope_rad * omega
-    phi2 = math.radians(port2_phase_deg) + port2_slope_rad * omega
+    u_phys = 2.0 * (sim.freq_mhz - float(center_freq_mhz)) / max(1e-9, float(bandwidth_mhz))
+    phi1 = math.radians(port1_phase_deg) + port1_slope_rad * u_phys
+    phi2 = math.radians(port2_phase_deg) + port2_slope_rad * u_phys
 
     s11 = sim.s11 * np.exp(2j * phi1)
     s21 = sim.s21 * np.exp(1j * (phi1 + phi2))

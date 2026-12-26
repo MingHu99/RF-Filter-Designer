@@ -284,6 +284,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
     setCavityConfig,
     setActiveTab,
     setActiveStage,
+    clearStageStale,
     notify,
   } = useFilterStore(
     useShallow((s) => ({
@@ -299,6 +300,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
       setCavityConfig: s.setCavityConfig,
       setActiveTab: s.setActiveTab,
       setActiveStage: s.setActiveStage,
+      clearStageStale: s.clearStageStale,
       notify: s.notify,
     })),
   )
@@ -354,6 +356,18 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
   const [assemblyBusy, setAssemblyBusy] = useState(false)
   const [assemblyErr, setAssemblyErr] = useState<string | null>(null)
   const [quickExportBusy, setQuickExportBusy] = useState<string | null>(null)
+  const quickExportAbortRef = useRef<AbortController | null>(null)
+  useEffect(() => {
+    return () => {
+      quickExportAbortRef.current?.abort()
+      quickExportAbortRef.current = null
+    }
+  }, [])
+  useEffect(() => {
+    quickExportAbortRef.current?.abort()
+    quickExportAbortRef.current = null
+    setQuickExportBusy(null)
+  }, [mode, wgMode, cavityConfig.filterKind])
 
   const microstripKind =
     cavityConfig.filterKind === 'microstrip_coupled_line' ||
@@ -593,6 +607,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
       setResult(data)
       setResultSig(nextSig)
       setLengthDeltaMm(0)
+      clearStageStale('em')
     } catch (e) {
       if (e instanceof DOMException && e.name === 'AbortError') return
       if (reqEpoch !== dimEpochRef.current) return
@@ -611,17 +626,49 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
     const f0 = Math.max(spec.center_freq_mhz || 2400, 50)
 
     if (mode === 'microstrip') {
+      const resLengths =
+        result && Array.isArray(result.resonator_lengths_mm)
+          ? (result.resonator_lengths_mm as number[]).filter(
+              (v) => typeof v === 'number' && Number.isFinite(v) && v > 0,
+            )
+          : []
+      const coupGaps =
+        result && Array.isArray(result.coupling_gaps_mm)
+          ? (result.coupling_gaps_mm as number[]).filter(
+              (v) => typeof v === 'number' && Number.isFinite(v) && v > 0,
+            )
+          : []
+      const resWidth =
+        result &&
+        typeof result.resonator_width_mm === 'number' &&
+        Number.isFinite(result.resonator_width_mm) &&
+        result.resonator_width_mm > 0
+          ? result.resonator_width_mm
+          : undefined
       const secs =
         result && Array.isArray(result.sections)
           ? (result.sections as Array<Record<string, number>>)
           : []
       const midSec = secs[Math.floor(secs.length / 2)]
+      const midResLen =
+        resLengths.length > 0 ? resLengths[Math.floor(resLengths.length / 2)] : undefined
+      const midGap =
+        coupGaps.length > 0 ? coupGaps[Math.floor(coupGaps.length / 2)] : undefined
       const erEffApprox = 0.5 * (er + 1) + 0.5 * (er - 1) * 0.82
-      const baseHalfWave = midSec
-        ? Math.max(0.4, midSec.length_mm * 2.0)
-        : Math.max(0.4, C0_MM_MHZ / (2 * f0 * Math.sqrt(erEffApprox)))
-      const wMm = midSec ? midSec.width_mm : Math.max(0.12, heightMm * (er > 6 ? 0.92 : 1.85))
-      const gMm = midSec ? midSec.gap_mm : Math.max(0.08, heightMm * 0.28)
+      const isQuarterWaveTopology =
+        microstripKind === 'microstrip_coupled_line' ||
+        microstripKind === 'microstrip_interdigital'
+      const baseHalfWave =
+        midResLen !== undefined
+          ? Math.max(0.35, isQuarterWaveTopology ? midResLen * 2.0 : midResLen)
+          : midSec
+            ? Math.max(0.35, midSec.length_mm * 2.0)
+            : Math.max(0.35, C0_MM_MHZ / (2 * f0 * Math.sqrt(erEffApprox)))
+      const wMm =
+        resWidth ??
+        (midSec ? midSec.width_mm : Math.max(0.08, heightMm * (er > 6 ? 0.92 : 1.85)))
+      const gMm =
+        midGap ?? (midSec ? midSec.gap_mm : Math.max(0.05, heightMm * 0.28))
       const feedW =
         result && typeof result.feed_width_mm === 'number' ? result.feed_width_mm : wMm * 1.05
       const tunedLen = Math.max(0.35, baseHalfWave + lengthDeltaMm)
@@ -709,7 +756,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
           : []
       const baseCavL = irises[0]?.cavity_length_mm ?? 0.5 * lambdaG
       const irisW = irises[0]?.aperture_width_mm ?? aMm * 0.44
-      const cavL = Math.max(1.0, baseCavL + lengthDeltaMm)
+      const cavL = Math.max(0.3, baseCavL + lengthDeltaMm)
 
       return {
         maxScrewDepth: 2.0,
@@ -739,7 +786,25 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
         result && typeof result.lambda_g_te11_mm === 'number'
           ? result.lambda_g_te11_mm
           : (C0_MM_MHZ / fWg) / Math.sqrt(Math.max(0.08, 1 - (fc11 / Math.max(fWg, fc11 * 1.05)) ** 2))
-      const cavL = Math.max(1.0, 0.5 * lambdaG + lengthDeltaMm)
+      const cavLens =
+        result && Array.isArray(result.cavity_lengths_mm)
+          ? (result.cavity_lengths_mm as number[])
+          : []
+      const irisDiams =
+        result && Array.isArray(result.iris_diameters_mm)
+          ? (result.iris_diameters_mm as number[])
+          : []
+      const baseCavL =
+        typeof cavLens[0] === 'number' && Number.isFinite(cavLens[0]) && cavLens[0] > 0
+          ? cavLens[0]
+          : 0.5 * lambdaG
+      const cavL = Math.max(0.35, baseCavL + lengthDeltaMm)
+      const dualMode =
+        result && typeof result.dual_mode === 'boolean' ? result.dual_mode : circDualMode
+      const irisDiam0 =
+        typeof irisDiams[0] === 'number' && Number.isFinite(irisDiams[0]) && irisDiams[0] > 0
+          ? irisDiams[0]
+          : undefined
 
       return {
         maxScrewDepth: 2.0,
@@ -748,6 +813,8 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
           material,
           radius_mm: rMm,
           cavity_length_mm: cavL,
+          dual_mode: dualMode,
+          iris_width_mm: irisDiam0,
         },
         unitSimPayload: {
           kind: 'waveguide_circular',
@@ -760,7 +827,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
 
     // SIW
     const siwEr = Math.max(1.5, er)
-    const siwH = Math.max(0.1, heightMm)
+    const siwH = Math.max(0.04, heightMm)
     const viaD = typeof result?.via_diameter_mm === 'number' ? result.via_diameter_mm : cavityConfig.siwViaDiameterMm ?? 0.4
     const viaP = typeof result?.via_pitch_mm === 'number' ? result.via_pitch_mm : cavityConfig.siwViaPitchMm ?? Math.max(0.75, viaD + 0.12)
     const firstCavity = Array.isArray(result?.cavities) ? result.cavities[0] : null
@@ -773,7 +840,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
       result && typeof result.lambda_g_mm === 'number'
         ? result.lambda_g_mm
         : (C0_MM_MHZ / (fWg * Math.sqrt(siwEr))) / Math.sqrt(1 - 0.72 * 0.72)
-    const cavL = Math.max(0.8, (firstCavity?.length_siw_mm ?? 0.5 * lambdaG) + lengthDeltaMm)
+    const cavL = Math.max(0.35, (firstCavity?.length_siw_mm ?? 0.5 * lambdaG) + lengthDeltaMm)
 
     return {
       maxScrewDepth: 2.0,
@@ -798,7 +865,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
         via_pitch_mm: viaP,
       },
     }
-  }, [mode, wgMode, currentResult, cavityConfig.siwViaDiameterMm, cavityConfig.siwViaPitchMm, spec.center_freq_mhz, spec.bandwidth_mhz, material, er, heightMm, lpfCutoffMhz, lengthDeltaMm])
+  }, [mode, microstripKind, wgMode, circDualMode, currentResult, cavityConfig.siwViaDiameterMm, cavityConfig.siwViaPitchMm, spec.center_freq_mhz, spec.bandwidth_mhz, material, er, heightMm, lpfCutoffMhz, lengthDeltaMm])
 
   // Auto-resynthesize matrix when order/spec is edited (with per-signature guard against retry storms on failure)
   const lastAutoSynthSigRef = useRef<string | null>(null)
@@ -1458,7 +1525,11 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
                   type="button"
                   disabled={quickExportBusy !== null || !matrixReady}
                   onClick={async () => {
+                    quickExportAbortRef.current?.abort()
+                    const ctrl = new AbortController()
+                    quickExportAbortRef.current = ctrl
                     setQuickExportBusy('step')
+                    setErr(null)
                     try {
                       const { data } = await postJsonEnvelope<{ export_content?: string }>(
                         '/api/v1/dimension/waveguide',
@@ -1466,19 +1537,25 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
                           ...buildCircularWaveguidePayload(spec, activeMatrix, cavityConfig),
                           export_fmt: 'step',
                         },
-                        { fallbackError: '圆波导 STEP 导出失败', timeoutMs: 45_000 },
+                        { signal: ctrl.signal, fallbackError: '圆波导 STEP 导出失败', timeoutMs: 45_000 },
                       )
-                      if (data.export_content) {
-                        downloadTextBlob(
-                          `circular_wg_te111_N${spec.order}.step`,
-                          data.export_content,
-                          'application/step;charset=utf-8',
-                        )
+                      if (ctrl.signal.aborted) return
+                      if (!data?.export_content?.trim()) {
+                        throw new Error('后端返回的圆波导 STEP 内容为空')
                       }
+                      const filename = `circular_wg_te111_N${spec.order}.step`
+                      downloadTextBlob(filename, data.export_content, 'application/step;charset=utf-8')
+                      notify('success', `已导出 ${filename}`)
                     } catch (e) {
-                      setErr(e instanceof Error ? e.message : '圆波导 STEP 导出失败')
+                      if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+                      const msg = e instanceof Error ? e.message : '圆波导 STEP 导出失败'
+                      setErr(msg)
+                      notify('error', '圆波导 STEP 导出失败', msg)
                     } finally {
-                      setQuickExportBusy(null)
+                      if (quickExportAbortRef.current === ctrl) {
+                        quickExportAbortRef.current = null
+                        setQuickExportBusy(null)
+                      }
                     }
                   }}
                   className="rf-btn sm acc justify-center w-full"
@@ -1539,6 +1616,9 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
                         type="button"
                         disabled={quickExportBusy !== null || !matrixReady}
                         onClick={async () => {
+                          quickExportAbortRef.current?.abort()
+                          const ctrl = new AbortController()
+                          quickExportAbortRef.current = ctrl
                           setQuickExportBusy(fmt)
                           setErr(null)
                           try {
@@ -1557,9 +1637,11 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
                               content?: string
                               content_b64?: string
                             }>('/api/v1/em/geometry/export', payload, {
+                              signal: ctrl.signal,
                               timeoutMs: 45_000,
                               fallbackError: `${lbl} 导出失败`,
                             })
+                            if (ctrl.signal.aborted) return
                             if (fmt === 'gerber_zip') {
                               if (!data?.content_b64?.trim()) {
                                 throw new Error('后端返回的 Gerber 制板包内容为空')
@@ -1584,11 +1666,15 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
                               )
                             }
                           } catch (e) {
+                            if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
                             const msg = e instanceof Error ? e.message : `${lbl} 导出失败`
                             setErr(msg)
                             notify('error', `${lbl} 导出失败`, msg)
                           } finally {
-                            setQuickExportBusy(null)
+                            if (quickExportAbortRef.current === ctrl) {
+                              quickExportAbortRef.current = null
+                              setQuickExportBusy(null)
+                            }
                           }
                         }}
                         className="rf-btn sm ghost justify-center text-[10px] px-1"

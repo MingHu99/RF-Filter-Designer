@@ -201,13 +201,13 @@ class PlanarAsmJobState:
             "best_rl_db": round(self.best_rl_db, 3) if self.best_rl_db >= 0.0 else None,
             "best_il_db": round(self.best_il_db, 3) if self.best_il_db < 90.0 else None,
             "best_residual": round(self.best_residual, 5) if self.best_residual < 1e8 else None,
-            "best_vars_mm": {k: round(float(v), 4) for k, v in self.best_vars_mm.items()},
+            "best_vars_mm": {k: round(float(v), 4) for k, v in list(self.best_vars_mm.items())},
             "best_payload": copy.deepcopy(self.best_payload),
             "best_s2p_path": self.best_s2p_path,
-            "best_s_params": self.best_s_params,
-            "history": [h.to_dict() for h in self.history],
-            "writeback_result": self.writeback_result,
-            "tolerance_margin_report": self.tolerance_margin_report,
+            "best_s_params": copy.deepcopy(self.best_s_params),
+            "history": [h.to_dict() for h in list(self.history)],
+            "writeback_result": copy.deepcopy(self.writeback_result),
+            "tolerance_margin_report": copy.deepcopy(self.tolerance_margin_report),
             "used_adjoint_derivatives": self.used_adjoint_derivatives,
             "used_design_centering": self.used_design_centering,
             "elapsed_s": round(max(0.0, self.updated_at - self.started_at), 2),
@@ -533,6 +533,16 @@ def build_planar_asm_var_plan(
         return plan
 
     # --- Microstrip topologies ---
+    from app.core.dfm_pcb import PROCESS_LIMITS
+
+    _tier_key = str(payload.get("process_tier") or "rf_precision_pcb").strip().lower()
+    _tier_lim = PROCESS_LIMITS.get(_tier_key, PROCESS_LIMITS["rf_precision_pcb"])
+    _raw_min_gap = payload.get("min_gap_mm")
+    _dfm_min_gap = (
+        max(0.015, float(_raw_min_gap))
+        if (_raw_min_gap is not None and float(_raw_min_gap) > 0.0)
+        else float(_tier_lim.min_gap_mm)
+    )
     lengths = [float(v) for v in (payload.get("strip_lengths_mm") or [])]
     gaps = [float(v) for v in (payload.get("gaps_mm") or [])]
     if not lengths:
@@ -668,7 +678,7 @@ def build_planar_asm_var_plan(
                     kind="gap",
                     indices=idxs,
                     init_val=g0,
-                    lo=min(g0, max(0.08, 0.45 * g0)),
+                    lo=min(g0, max(_dfm_min_gap, 0.45 * g0)),
                     hi=max(g0, min(4.0, 2.20 * g0)),
                     max_step=max(0.03, 0.12 * g0),
                     cm_pairs=cm_pairs,
@@ -688,7 +698,7 @@ def build_planar_asm_var_plan(
                     PlanarAsmVarSpec(
                         name="tap_offset",
                         kind="tap_offset",
-                        indices=(0,),
+                        indices=(0, 1),
                         init_val=t0,
                         lo=min(t0, max(0.15, 0.30 * t0)),
                         hi=max(t0, min(max_arm, 2.0 * t0)),
@@ -762,7 +772,7 @@ def build_planar_asm_var_plan(
                 kind="gap",
                 indices=idxs,
                 init_val=g0,
-                lo=min(g0, max(0.10, 0.45 * g0)),
+                lo=min(g0, max(_dfm_min_gap, 0.45 * g0)),
                 hi=max(g0, min(5.0, 2.20 * g0)),
                 max_step=max(0.04, 0.12 * g0),
                 cm_pairs=cm_pairs,
@@ -1215,9 +1225,17 @@ def apply_planar_asm_vector(
 def extract_coarse_target_vector(
     cm_mat: np.ndarray,
     plan: list[PlanarAsmVarSpec],
+    ref_mat: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Extract the coarse coupling-matrix vector corresponding 1-to-1 with ``plan``."""
+    """Extract the coarse coupling-matrix vector corresponding 1-to-1 with ``plan``.
+
+    When ``ref_mat`` is provided, off-diagonal couplings are projected along the target
+    polarity ``sign(ref_mat[r, c]) * cm_mat[r, c]`` so a sign-flipped parasitic cross-coupling
+    produces a negative value (driving ASM toward stronger target-polarity coupling) rather
+    than erroneously reversing direction via ``abs()``.
+    """
     arr = np.asarray(cm_mat, dtype=np.float64)
+    ref_arr = np.asarray(ref_mat, dtype=np.float64) if ref_mat is not None else None
     vals: list[float] = []
     for spec in plan:
         if not spec.cm_pairs:
@@ -1227,6 +1245,9 @@ def extract_coarse_target_vector(
         for r, c in spec.cm_pairs:
             if r == c:
                 samples.append(float(arr[r, c]))
+            elif ref_arr is not None and r < ref_arr.shape[0] and c < ref_arr.shape[1]:
+                sgn = 1.0 if float(ref_arr[r, c]) >= 0.0 else -1.0
+                samples.append(sgn * float(arr[r, c]))
             else:
                 samples.append(abs(float(arr[r, c])))
         vals.append(float(np.mean(samples)))
@@ -1546,8 +1567,9 @@ class PlanarAutoAsmManager:
             if st is None:
                 raise ValueError(f"Planar Auto-ASM job '{job_id}' not found or no longer active.")
             st.stop_event.set()
-            st.message = "已收到停止请求，正在等待当前求解完成并回滚至最优尺寸..."
-            st.updated_at = time.time()
+            if st.status in ("queued", "running"):
+                st.message = "已收到停止请求，正在等待当前求解完成并回滚至最优尺寸..."
+                st.updated_at = time.time()
             return st.to_dict()
 
     def resume_job(
@@ -1656,7 +1678,10 @@ class PlanarAutoAsmManager:
             job_dir.mkdir(parents=True, exist_ok=True)
             acquire_job_lease(job_dir, kind="planar_auto_asm", job_id=job_id)
             lease_acquired = True
-            prune_hfss_jobs(keep_asm_sessions=5, base_dir=self.exports_root)
+            try:
+                prune_hfss_jobs(keep_asm_sessions=5, base_dir=self.exports_root)
+            except Exception:
+                pass
 
             eff_two_stage = bool(two_stage_siw and kind == "siw_cavity")
             st = PlanarAsmJobState(
@@ -1673,6 +1698,7 @@ class PlanarAutoAsmManager:
                 status="running",
                 stage="stage1_eqwall" if eff_two_stage else "planar_fine",
             )
+            write_json_atomic(job_dir / "planar_asm_state.json", st.to_dict())
 
             base_payload = copy.deepcopy(payload)
             write_json_atomic(
@@ -1700,7 +1726,7 @@ class PlanarAutoAsmManager:
             is_lpf = kind in ("microstrip_stepped_lpf", "microstrip_radial_stub", "microstrip_spiral_lc")
             f0_ghz = float(center_freq_mhz) / 1000.0
             fbw = max(0.005, float(bandwidth_mhz) / max(1.0, float(center_freq_mhz)))
-            x_c_star = extract_coarse_target_vector(mat, plan)
+            x_c_star = extract_coarse_target_vector(mat, plan, ref_mat=mat)
             lo_vec = np.array([v.lo for v in plan], dtype=np.float64)
             hi_vec = np.array([v.hi for v in plan], dtype=np.float64)
             max_step_vec = np.array([v.max_step for v in plan], dtype=np.float64)
@@ -1726,6 +1752,18 @@ class PlanarAutoAsmManager:
                 if kind == "waveguide_iris":
                     from bridge_em.waveguide_3d import WaveguideIris3DParams, build_native_waveguide_hfss_script
 
+                    raw_ci = cur_payload.get("cross_iris") or []
+                    ci_tuple = tuple(
+                        (int(item[0]), int(item[1]), float(item[2]))
+                        for item in raw_ci
+                        if isinstance(item, (list, tuple)) and len(item) >= 3
+                    )
+                    raw_neg = cur_payload.get("negative_cross_pairs") or []
+                    neg_tuple = tuple(
+                        (int(pair[0]), int(pair[1]))
+                        for pair in raw_neg
+                        if isinstance(pair, (list, tuple)) and len(pair) >= 2
+                    )
                     wg_p = WaveguideIris3DParams(
                         order=n,
                         band_name=str(cur_payload.get("band_name") or "WR-90"),
@@ -1737,6 +1775,8 @@ class PlanarAutoAsmManager:
                         wall_thickness_mm=float(cur_payload.get("wall_thickness_mm") or 2.0),
                         port_stub_length_mm=float(cur_payload.get("port_stub_length_mm") or 10.0),
                         housing_material=str(cur_payload.get("housing_material") or "silver"),
+                        cross_iris=ci_tuple,
+                        negative_cross_pairs=neg_tuple,
                     )
                     script_text = build_native_waveguide_hfss_script(
                         wg_p,
@@ -1935,7 +1975,7 @@ class PlanarAutoAsmManager:
                         target_matrix=cm_target,
                     )
                     cme_fit_rmse = float(disp_meta["eff_rmse"])
-                    x_c = extract_coarse_target_vector(eff_ext_mat, plan)
+                    x_c = extract_coarse_target_vector(eff_ext_mat, plan, ref_mat=mat)
                     residual = float(np.linalg.norm(x_c - x_c_star) / max(1e-6, np.linalg.norm(x_c_star)))
                     eval_aux["cme_res"] = cme_res
                     eval_aux["eff_ext_cm"] = CouplingMatrix.from_array(eff_ext_mat, eff_topo)
@@ -2353,7 +2393,7 @@ class PlanarAutoAsmManager:
                                     enforce_symmetry=planar_sym,
                                 )
                                 if osm_diag.get("applied", 0.0) > 0.5:
-                                    active_target_xc = extract_coarse_target_vector(m_osm, plan)
+                                    active_target_xc = extract_coarse_target_vector(m_osm, plan, ref_mat=mat)
                                     step_note_prefix += "OSM 极小极大精修；"
 
                             f_err = xc_cur - active_target_xc
@@ -2386,7 +2426,11 @@ class PlanarAutoAsmManager:
                         actual_dx = x_cand - x_cur
                         step_norm = float(np.linalg.norm(actual_dx))
                         if step_norm < max(1e-4, 0.4 * snap_grid_mm):
-                            terminal_status = "converged" if st.best_rl_db >= target_rl_db else "completed"
+                            terminal_status = (
+                                "converged"
+                                if (st.best_rl_db >= target_rl_db and (not is_lpf or st.best_residual <= 0.12))
+                                else "completed"
+                            )
                             terminal_message = f"步长已小于 PCB 网格精度 ({snap_grid_mm} mm)，结束迭代 (最优 RL={st.best_rl_db:.2f} dB)。"
                             break
 
@@ -2684,7 +2728,11 @@ class PlanarAutoAsmManager:
                         )
 
                     if not terminal_message:
-                        terminal_status = "converged" if st.best_rl_db >= target_rl_db else "completed"
+                        terminal_status = (
+                            "converged"
+                            if (st.best_rl_db >= target_rl_db and (not is_lpf or st.best_residual <= 0.12))
+                            else "completed"
+                        )
                         terminal_message = (
                             f"自动闭环完成（共 {eval_count} 次仿真，最优 RL={st.best_rl_db:.2f} dB，IL={st.best_il_db:.2f} dB）。"
                         )

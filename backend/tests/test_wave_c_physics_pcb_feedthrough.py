@@ -163,10 +163,13 @@ def test_c2_diplexer_and_dr_coax_feedthroughs_and_hfss_ceramic_material() -> Non
         "diplexer_port3_high_feed_pin",
     ):
         assert pin_id in dip_by_id
-    # Output tap pins must penetrate strictly INSIDE the last resonator rod (non-zero electrical contact!)
+    # Output tap pin butt-joins zero-overlap ArcRootArmPrimitive3D saddle mating flush onto the last resonator rod
     low_res3 = dip_by_id["diplexer_low_res_3"].primitives[0]
+    low_arm = dip_by_id["diplexer_port2_low_tap_arm"]
     low_pin = dip_by_id["diplexer_port2_low_feed_pin"].primitives[0]
-    assert low_pin.center_start[0] < low_res3.center_start[0] + low_res3.radius - 0.1
+    assert low_pin.center_start[0] == pytest.approx(low_arm.bounds_mm[1][0], abs=1e-5)
+    assert low_arm.bounds_mm[0][0] <= low_res3.center_start[0] + low_res3.radius + 1e-5
+    assert low_pin.center_start[0] >= low_res3.center_start[0] + low_res3.radius - 1e-6
     assert len(dip.metadata["coax_feedthroughs"]) == 3
     # extract_coaxial_port_planes must find all 3 Wave Ports on the stepped diplexer with exact X-axis normals!
     dip_ports = extract_coaxial_port_planes(dip)
@@ -212,9 +215,12 @@ def test_c2_diplexer_and_dr_coax_feedthroughs_and_hfss_ceramic_material() -> Non
         assert type(dr_by_id[f"dr_port{idx}_barrel"].primitives[0]).__name__ == "AnnularCylinderPrimitive3D"
         assert dr_by_id[f"dr_port{idx}_ptfe_insulator"].material == "ptfe"
         assert f"dr_port{idx}_feed_pin" in dr_by_id
-        # Tangential Y-axis coupling arm aligned with azimuthal E_phi of TE01δ mode!
-        arm = dr_by_id[f"dr_port{idx}_te01d_probe_arm"].primitives[0]
-        assert arm.axis == "y"
+        # Tangential Y-axis rectangular crossbar aligned with azimuthal E_phi of TE01δ mode (planar 2D contact!)
+        arm_part = dr_by_id[f"dr_port{idx}_te01d_probe_arm"]
+        arm_dx = arm_part.bounds_mm[1][0] - arm_part.bounds_mm[0][0]
+        arm_dy = arm_part.bounds_mm[1][1] - arm_part.bounds_mm[0][1]
+        arm_dz = arm_part.bounds_mm[1][2] - arm_part.bounds_mm[0][2]
+        assert arm_dy > max(arm_dx, arm_dz)
     # extract_coaxial_port_planes must find both coaxial Wave Ports on the DR filter!
     dr_ports = extract_coaxial_port_planes(dr)
     assert len(dr_ports) == 2

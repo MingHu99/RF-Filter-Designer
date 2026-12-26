@@ -519,7 +519,7 @@ def build_coax_fastener_plan(
 
 
 def build_coax_fastener_3d_parts(fasteners: dict[str, Any] | None) -> list[Any]:
-    """Build 3D flush-countersunk perimeter lid bolt heads (strictly inside cover envelope)."""
+    """Build realistic socket/button cap bolt heads seated flush on the cover outer surface."""
     if not isinstance(fasteners, dict):
         return []
     from bridge_em.geometry_3d import CylinderPrimitive3D, _make_part
@@ -531,18 +531,17 @@ def build_coax_fastener_3d_parts(fasteners: dict[str, Any] | None) -> list[Any]:
         bx, by, bz = float(b["x_mm"]), float(b["y_mm"]), float(b["z_mm"])
         d_nom = float(b["diameter_mm"])
         head_r = float(b.get("head_radius_mm") or (0.65 * d_nom))
-        # Ultra-low-profile flush cap outside cover face (+0.002 mm gap, 0.035 mm thick):
-        # guarantees ZERO solid-solid overlap with housing_lid_* in STEP/HFSS AND keeps housing bbox within 0.04 mm.
-        cap_gap = 0.002
-        head_h = 0.035
+        # Seat realistic cap head flush directly on cover outer face (zero 2 um air gap, zero z-fighting shimmer,
+        # and zero solid-solid penetration into housing_lid_*).
+        head_h = max(0.35, float(b.get("head_height_mm") or (0.55 * d_nom)))
         if axis == "z":
-            z0 = (bz + cap_gap) if face == "+z" else (bz - cap_gap - head_h)
+            z0 = bz if face == "+z" else (bz - head_h)
             c_start = (bx, by, z0)
         elif axis == "y":
-            y0 = (by + cap_gap) if face == "+y" else (by - cap_gap - head_h)
+            y0 = by if face == "+y" else (by - head_h)
             c_start = (bx, y0, bz)
         else:
-            x0 = (bx + cap_gap) if face == "+x" else (bx - cap_gap - head_h)
+            x0 = bx if face == "+x" else (bx - head_h)
             c_start = (x0, by, bz)
         out_parts.append(
             _make_part(
@@ -558,7 +557,7 @@ def build_coax_fastener_3d_parts(fasteners: dict[str, Any] | None) -> list[Any]:
                         axis=axis,  # type: ignore[arg-type]
                         length=head_h,
                         radius=head_r,
-                        segments=12,
+                        segments=16,
                         dxf_layer="TUNING_SCREWS",
                         dxf_emit=False,
                     )

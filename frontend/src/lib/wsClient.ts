@@ -4,7 +4,12 @@
 
 import { formatErrorDetail } from './apiClient'
 import type { FrequencyResponse } from '../types/filter'
-import { ensureTauriApiReady, getWsTuneUrl, isTauriRuntime } from './apiBase'
+import {
+  ensureTauriApiReady,
+  getWsTuneUrl,
+  isTauriRuntime,
+  refreshTauriBackendConfig,
+} from './apiBase'
 
 export interface TuneSimRequest {
   matrix: number[][]
@@ -22,6 +27,7 @@ interface WsCallbacks {
   onPong: (rttMs: number) => void
   onResponse: (resp: FrequencyResponse, elapsedMs: number, rttMs: number, reqEpoch?: number) => void
   onError: (detail: string, reqEpoch?: number) => void
+  onSendDropped?: (req: TuneSimRequest) => void
 }
 
 export class TuneWebSocketClient {
@@ -31,10 +37,15 @@ export class TuneWebSocketClient {
   private pendingSim: TuneSimRequest | null = null
   private rafScheduled = false
   private closedManually = false
+  private consecutiveCloses = 0
 
   connect(callbacks: WsCallbacks): void {
     this.callbacks = callbacks
     this.closedManually = false
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
     this.openSocket()
   }
 
@@ -49,11 +60,17 @@ export class TuneWebSocketClient {
   }
 
   private openSocket(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return
     }
     if (isTauriRuntime()) {
-      void ensureTauriApiReady().then(() => {
+      const cfgPromise =
+        this.consecutiveCloses >= 2 ? refreshTauriBackendConfig() : ensureTauriApiReady()
+      void cfgPromise.then(() => {
         if (!this.closedManually) this.createWebSocket()
       })
       return
@@ -70,6 +87,7 @@ export class TuneWebSocketClient {
 
     ws.onopen = () => {
       if (this.ws !== ws) return
+      this.consecutiveCloses = 0
       this.callbacks?.onStatus(true)
       this.ping()
     }
@@ -96,9 +114,11 @@ export class TuneWebSocketClient {
 
     ws.onclose = () => {
       if (this.ws !== ws) return
+      this.consecutiveCloses += 1
       this.callbacks?.onStatus(false)
       if (!this.closedManually) {
-        this.reconnectTimer = window.setTimeout(() => this.openSocket(), 2000)
+        const delayMs = Math.min(5000, 1500 + this.consecutiveCloses * 500)
+        this.reconnectTimer = window.setTimeout(() => this.openSocket(), delayMs)
       }
     }
 
@@ -125,13 +145,19 @@ export class TuneWebSocketClient {
       this.pendingSim = null
       if (!payload) return
       if (this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(
-          JSON.stringify({
-            type: 'simulate',
-            client_ts: performance.now(),
-            ...payload,
-          }),
-        )
+        try {
+          this.ws.send(
+            JSON.stringify({
+              type: 'simulate',
+              client_ts: performance.now(),
+              ...payload,
+            }),
+          )
+        } catch {
+          this.callbacks?.onSendDropped?.(payload)
+        }
+      } else {
+        this.callbacks?.onSendDropped?.(payload)
       }
     })
   }

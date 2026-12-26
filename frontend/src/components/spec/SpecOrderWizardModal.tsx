@@ -9,6 +9,7 @@ import { NumericInput } from '../NumericInput'
 
 interface StopbandRow {
   freq_mhz: number
+  freq_end_mhz?: number | null
   min_atten_db: number
 }
 
@@ -26,6 +27,7 @@ interface WizardCandidate {
   passband_gd_variation_ns: number
   stopband_checks: Array<{
     freq_mhz: number
+    freq_end_mhz?: number | null
     omega_norm: number
     required_atten_db: number
     achieved_atten_db: number
@@ -100,6 +102,7 @@ export function SpecOrderWizardModal({ open, onClose }: SpecOrderWizardModalProp
 
   const prevOpenRef = useRef(false)
   const reqEpochRef = useRef(0)
+  const reqAbortRef = useRef<AbortController | null>(null)
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
@@ -110,42 +113,59 @@ export function SpecOrderWizardModal({ open, onClose }: SpecOrderWizardModalProp
   // Reset form & stale result ONLY on false -> true open transition (never on parent re-render!)
   useEffect(() => {
     if (open && !prevOpenRef.current) {
+      reqAbortRef.current?.abort()
       reqEpochRef.current += 1
       setF0(spec.center_freq_mhz)
       setBw(spec.bandwidth_mhz)
-      setRl(spec.return_loss_db)
+      setRl(Math.max(6.5, Math.min(40, spec.return_loss_db)))
       setRows(buildDefaultStopbandRows(spec.center_freq_mhz, spec.bandwidth_mhz))
       setResult(null)
       setErr(null)
       setBusy(false)
     } else if (!open && prevOpenRef.current) {
+      reqAbortRef.current?.abort()
       reqEpochRef.current += 1
     }
     prevOpenRef.current = open
   }, [open, spec.center_freq_mhz, spec.bandwidth_mhz, spec.return_loss_db])
 
+  useEffect(() => () => reqAbortRef.current?.abort(), [])
+
   useDialogFocusTrap(open, dialogRef, handleStableClose)
 
   if (!open) return null
 
-  const pbLo = f0 - bw / 2
-  const pbHi = f0 + bw / 2
-  const validPassband = Number.isFinite(f0) && f0 > 0 && Number.isFinite(bw) && bw > 0
+  const validPassband = Number.isFinite(f0) && f0 > 1.0 && Number.isFinite(bw) && bw > 0.1
+  const validRl = Number.isFinite(rl) && rl > 6.0 && rl <= 40.0
+  const lowpassOmega = (freq: number): number =>
+    (f0 / Math.max(1e-9, bw)) * (freq / Math.max(1e-9, f0) - f0 / Math.max(1e-9, freq))
   const stopbandRowErrors = rows.map((r, idx) => {
     if (!Number.isFinite(r.freq_mhz) || r.freq_mhz <= 0) {
       return `阻带点 #${idx + 1} 频率必须为正数`
     }
-    if (validPassband && r.freq_mhz >= pbLo && r.freq_mhz <= pbHi) {
-      return `阻带点 #${idx + 1} (${r.freq_mhz} MHz) 落入通带 [${pbLo.toFixed(2)}, ${pbHi.toFixed(2)}] MHz 内，请调整至通带外`
+    if (validPassband && Math.abs(lowpassOmega(r.freq_mhz)) <= 1.02) {
+      return `阻带点 #${idx + 1} (${r.freq_mhz} MHz) 过近或落入通带内 (|Ω| ≤ 1.02)，请调整至通带外`
     }
-    if (!Number.isFinite(r.min_atten_db) || r.min_atten_db <= 0) {
-      return `阻带点 #${idx + 1} 抑制值必须大于 0 dB`
+    if (r.freq_end_mhz != null) {
+      if (!Number.isFinite(r.freq_end_mhz) || r.freq_end_mhz <= r.freq_mhz) {
+        return `阻带区间 #${idx + 1} 截止频率 f₂ 必须大于起始频率 f₁`
+      }
+      if (validPassband && Math.abs(lowpassOmega(r.freq_end_mhz)) <= 1.02) {
+        return `阻带区间 #${idx + 1} 截止频率 (${r.freq_end_mhz} MHz) 落入通带内`
+      }
+      if (validPassband && r.freq_mhz < f0 && r.freq_end_mhz > f0) {
+        return `阻带区间 #${idx + 1} 不可横跨中心通带，请拆分为低阻带与高阻带两条约束`
+      }
+    }
+    if (!Number.isFinite(r.min_atten_db) || r.min_atten_db <= 0 || r.min_atten_db > 140) {
+      return `阻带点 #${idx + 1} 抑制值必须在 (0, 140] dB 范围内`
     }
     return null
   })
   const firstStopbandError = stopbandRowErrors.find((e) => e !== null) ?? null
 
   const invalidateResult = () => {
+    reqAbortRef.current?.abort()
     reqEpochRef.current += 1
     setBusy(false)
     if (result !== null) setResult(null)
@@ -157,13 +177,20 @@ export function SpecOrderWizardModal({ open, onClose }: SpecOrderWizardModalProp
       return
     }
     if (!validPassband) {
-      setErr('请输入有效的中心频率 f₀ 与带宽 BW')
+      setErr('请输入有效的中心频率 f₀ (> 1 MHz) 与带宽 BW (> 0.1 MHz)')
+      return
+    }
+    if (!validRl) {
+      setErr('通带回波损耗 RL 必须在 (6, 40] dB 范围内')
       return
     }
     if (firstStopbandError) {
       setErr(firstStopbandError)
       return
     }
+    reqAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    reqAbortRef.current = ctrl
     const myEpoch = ++reqEpochRef.current
     setBusy(true)
     setErr(null)
@@ -175,17 +202,24 @@ export function SpecOrderWizardModal({ open, onClose }: SpecOrderWizardModalProp
           center_freq_mhz: f0,
           bandwidth_mhz: bw,
           return_loss_db: rl,
-          stopband_specs: rows,
+          stopband_specs: rows.map((r) => ({
+            freq_mhz: r.freq_mhz,
+            ...(r.freq_end_mhz != null && r.freq_end_mhz > r.freq_mhz
+              ? { freq_end_mhz: r.freq_end_mhz }
+              : {}),
+            min_atten_db: r.min_atten_db,
+          })),
           max_gd_variation_ns: useGdLimit && Number.isFinite(maxGdNs) ? maxGdNs : null,
           unloaded_q: spec.unloaded_q ?? null,
           max_order: safeMaxN,
           allow_transmission_zeros: allowTz,
         },
-        { fallbackError: '指标反推计算失败', timeoutMs: 45_000 },
+        { signal: ctrl.signal, fallbackError: '指标反推计算失败', timeoutMs: 45_000 },
       )
-      if (reqEpochRef.current !== myEpoch) return
+      if (ctrl.signal.aborted || reqEpochRef.current !== myEpoch) return
       setResult(data)
     } catch (e) {
+      if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
       if (reqEpochRef.current === myEpoch) {
         setErr(e instanceof Error ? e.message : String(e))
       }
@@ -299,8 +333,8 @@ export function SpecOrderWizardModal({ open, onClose }: SpecOrderWizardModalProp
             <label className="space-y-1">
               <span className="text-[10.5px]" style={{ color: 'var(--t2)' }}>通带回损 RL (dB)</span>
               <NumericInput
-                min={3}
-                max={50}
+                min={6.5}
+                max={40}
                 step={0.5}
                 precision={1}
                 value={rl}
@@ -395,8 +429,8 @@ export function SpecOrderWizardModal({ open, onClose }: SpecOrderWizardModalProp
                 const rowErr = stopbandRowErrors[idx]
                 return (
                   <div key={idx} className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="rf-mono text-[10px] w-8" style={{ color: rowErr ? 'var(--er)' : 'var(--t3)' }}>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rf-mono text-[10px] w-7" style={{ color: rowErr ? 'var(--er)' : 'var(--t3)' }}>
                         #{idx + 1}
                       </span>
                       <NumericInput
@@ -411,12 +445,68 @@ export function SpecOrderWizardModal({ open, onClose }: SpecOrderWizardModalProp
                           )
                           invalidateResult()
                         }}
-                        className="rf-inp sm w-28"
+                        className="rf-inp sm w-24"
                       />
+                      {r.freq_end_mhz != null ? (
+                        <>
+                          <span style={{ color: 'var(--t3)' }}>~</span>
+                          <NumericInput
+                            min={0.01}
+                            max={300000}
+                            step={10}
+                            precision={3}
+                            value={r.freq_end_mhz}
+                            onChange={(v) => {
+                              setRows((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, freq_end_mhz: v } : item,
+                                ),
+                              )
+                              invalidateResult()
+                            }}
+                            className="rf-inp sm w-24"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRows((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, freq_end_mhz: null } : item,
+                                ),
+                              )
+                              invalidateResult()
+                            }}
+                            className="rf-btn sm ghost text-[10px]"
+                            title="切换回单频点约束"
+                          >
+                            单点
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const suggestedEnd =
+                              r.freq_mhz < f0
+                                ? Number(Math.max(r.freq_mhz + 10, f0 - 1.05 * bw).toFixed(2))
+                                : Number((r.freq_mhz + Math.max(50, bw)).toFixed(2))
+                            setRows((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, freq_end_mhz: suggestedEnd } : item,
+                              ),
+                            )
+                            invalidateResult()
+                          }}
+                          className="rf-btn sm ghost text-[10px]"
+                          title="扩展为阻带频段区间 [f₁, f₂]，自动 11 点密扫排查传输零点回弹旁瓣"
+                        >
+                          +区间 f₂
+                        </button>
+                      )}
                       <span style={{ color: 'var(--t2)' }}>MHz · 抑制 ≥</span>
                       <NumericInput
                         min={1}
-                        max={160}
+                        max={140}
                         step={5}
                         precision={1}
                         value={r.min_atten_db}

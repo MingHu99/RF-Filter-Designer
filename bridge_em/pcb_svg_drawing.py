@@ -151,6 +151,8 @@ def export_planar_siw_svg_string(
     # Top copper polygons (L1) + ports
     svg.append('<g id="layer-copper-top">')
     for part in model.parts:
+        if str(part.id).startswith("cpwg_gnd_pad_"):
+            continue
         if part.category in ("copper_trace", "port"):
             fill_c = port_fill if part.category == "port" else cu_fill
             for prim in part.primitives:
@@ -178,11 +180,42 @@ def export_planar_siw_svg_string(
                         f'  <polygon points="{pts_str}" fill="{bg}" fill-opacity="0.85" '
                         f'stroke="{dim_col}" stroke-dasharray="3 2" stroke-width="0.9"/>'
                     )
+    # Gerber-synced CPWG edge-launch ground pads
+    cpwg_pads_svg: list[tuple[float, float, float, float]] = []
+    cpwg_vias_svg: list[tuple[float, float, float]] = []
+    try:
+        from bridge_em.gerber_export import export_pcb_gerber_bundle
+
+        _gs = export_pcb_gerber_bundle(model).get("summary") or {}
+        cpwg_pads_svg = [
+            (float(p[0]), float(p[1]), float(p[2]), float(p[3]))
+            for p in (_gs.get("cpwg_ground_pads_xy") or ())
+            if len(p) == 4
+        ]
+        cpwg_vias_svg = [
+            (float(v[0]), float(v[1]), float(v[2]))
+            for v in (_gs.get("cpwg_vias_xy_d_mm") or ())
+            if len(v) == 3
+        ]
+    except Exception:  # noqa: BLE001
+        pass
+
+    for px0, py0, px1, py1 in cpwg_pads_svg:
+        rx0, ry0 = sx(px0), sy(py1)
+        rw = (px1 - px0) * scale
+        rh = (py1 - py0) * scale
+        svg.append(
+            f'  <rect x="{rx0:.2f}" y="{ry0:.2f}" width="{rw:.2f}" height="{rh:.2f}" '
+            f'fill="{cu_fill}" fill-opacity="0.55" stroke="{cu_stroke}" stroke-width="0.7" stroke-dasharray="2 1">'
+            f"<title>CPWG Launch Ground Pad</title></rect>"
+        )
     svg.append("</g>")
 
-    # Plated ground vias & capture pads + SIW coaxial feed probes (pin + anti-pad)
+    # Plated ground vias & capture pads + CPWG stitching vias + SIW coaxial feed probes (pin + anti-pad)
     svg.append('<g id="layer-vias">')
     for part in model.parts:
+        if str(part.id).startswith("cpwg_stitch_via_"):
+            continue
         if part.category == "via":
             for prim in part.primitives:
                 if isinstance(prim, CylinderPrimitive3D):
@@ -198,6 +231,19 @@ def export_planar_siw_svg_string(
                         f'fill="{via_fill}" stroke="{frame_stroke}" stroke-width="0.9">'
                         f"<title>{_esc(part.name)}</title></circle>"
                     )
+    for vx_mm, vy_mm, vd_mm in cpwg_vias_svg:
+        vx = sx(vx_mm)
+        vy = sy(vy_mm)
+        vr = max(2.0, 0.5 * vd_mm * scale)
+        svg.append(
+            f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="{vr + 1.2:.2f}" '
+            f'fill="{via_ring}" fill-opacity="0.60"/>'
+        )
+        svg.append(
+            f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="{vr:.2f}" '
+            f'fill="{via_fill}" stroke="{frame_stroke}" stroke-width="0.85">'
+            f"<title>CPWG Stitching Via Ø{vd_mm:.2f} mm</title></circle>"
+        )
     for pr_idx, pspec in enumerate(meta.get("probe_specs") or (), start=1):
         if isinstance(pspec, dict):
             px_val = pspec.get("cx", pspec.get("x_mm", 0.0))
@@ -322,7 +368,7 @@ def export_planar_siw_svg_string(
 
     # Right-Middle Inset: Excellon Drill Summary Table
     dr_x, dr_y, dr_w, dr_h = 740.0, 278.0, 352.0, 234.0
-    drill_rows = _collect_pcb_drill_table(model)
+    drill_rows = _collect_pcb_drill_table(model, cpwg_vias_xy_d_mm=cpwg_vias_svg)
     svg.extend(
         [
             f'<rect x="{dr_x:.0f}" y="{dr_y:.0f}" width="{dr_w:.0f}" height="{dr_h:.0f}" '

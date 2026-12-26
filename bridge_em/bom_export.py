@@ -130,6 +130,26 @@ def build_coaxial_machining_bom(
         "rod_diameter_mm": round(float(params.rod_diameter_mm), 3),
         "post_style": str(params.post_style),
         "post_cross_section": str(params.post_cross_section),
+        "top_hat_diameter_mm": (
+            round(float(params.top_hat_diameter_mm), 3)
+            if params.top_hat_diameter_mm is not None and params.post_style in ("top_hat_disk", "stepped_sir", "t_shaped_sir")
+            else None
+        ),
+        "top_hat_thickness_mm": (
+            round(float(params.top_hat_thickness_mm), 3)
+            if params.top_hat_thickness_mm is not None and params.post_style in ("top_hat_disk", "stepped_sir", "t_shaped_sir")
+            else None
+        ),
+        "hollow_bore_diameter_mm": (
+            round(float(params.hollow_bore_diameter_mm), 3)
+            if params.hollow_bore_diameter_mm is not None and params.post_style == "hollow_post"
+            else None
+        ),
+        "hollow_bore_depth_mm": (
+            round(float(params.hollow_bore_depth_mm), 3)
+            if params.hollow_bore_depth_mm is not None and params.post_style == "hollow_post"
+            else None
+        ),
         "housing_material": housing_mat,
         "resonator_material": res_mat,
         "screw_material": screw_mat,
@@ -355,7 +375,17 @@ def build_coaxial_machining_bom(
         + (f", 立铣刀内 R 角 `R{corner_r:.2f} mm`" if params.cross_section == "square" and corner_r > 0 else ", 90°直角")
         + f") × 腔高 `{params.cavity_height_mm:.2f} mm`",
         f"- **工程分面壁厚**: 谐振柱支撑壁 `{walls['t_res']:.2f} mm` · 盖板 `{walls['t_cover']:.2f} mm` · 固定侧壁 `{walls['t_side']:.2f} mm` · 端口绝缘子穿墙壁 `{walls['t_port']:.2f} mm`",
-        f"- **谐振杆**: Φ`{params.rod_diameter_mm:.2f} mm` (`{params.post_style}` / `{params.post_cross_section}`)",
+        f"- **谐振杆**: Φ`{params.rod_diameter_mm:.2f} mm` (`{params.post_style}` / `{params.post_cross_section}`)"
+        + (
+            f" · 顶部台阶/帽头 `{summary['top_hat_diameter_mm']:.2f} × {summary['top_hat_thickness_mm']:.2f} mm`"
+            if summary.get("top_hat_diameter_mm") and summary.get("top_hat_thickness_mm")
+            else ""
+        )
+        + (
+            f" · 中空盲孔 Φ`{summary['hollow_bore_diameter_mm']:.2f} × 深 {summary['hollow_bore_depth_mm']:.2f} mm`"
+            if summary.get("hollow_bore_diameter_mm") and summary.get("hollow_bore_depth_mm")
+            else ""
+        ),
         f"- **腔体材质/表面**: {summary['plating_notes']['housing']}",
         f"- **谐振杆材质/表面**: {summary['plating_notes']['resonator']}",
         f"- **螺钉材质/表面**: {summary['plating_notes']['screw']}",
@@ -604,6 +634,11 @@ def build_coaxial_machining_bom(
         csv_mount_face = (
             top_face_csv if r["screw_mount_face"] == "top_lid" else r["screw_mount_face"]
         )
+        extra_post_note = ""
+        if summary.get("top_hat_diameter_mm") and summary.get("top_hat_thickness_mm"):
+            extra_post_note = f"; head={summary['top_hat_diameter_mm']}x{summary['top_hat_thickness_mm']}mm"
+        elif summary.get("hollow_bore_diameter_mm") and summary.get("hollow_bore_depth_mm"):
+            extra_post_note = f"; bore=D{summary['hollow_bore_diameter_mm']}x{summary['hollow_bore_depth_mm']}mm"
         writer.writerow([
             "Cavity_Resonator",
             f"C{r['cavity']}",
@@ -615,7 +650,7 @@ def build_coaxial_machining_bom(
             r["tuning_screw_spec"] or "",
             r["tap_drill_diameter_mm"] if r["tap_drill_diameter_mm"] is not None else "",
             "",
-            f"depth={r['nominal_depth_mm']}mm; corner_R={r['corner_r_mm']}",
+            f"depth={r['nominal_depth_mm']}mm; corner_R={r['corner_r_mm']}{extra_post_note}",
         ])
     for r in iris_rows:
         writer.writerow([

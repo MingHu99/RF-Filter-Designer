@@ -68,7 +68,10 @@ def _classify_edm_gap(gap_mm: float) -> DfmSeverity:
     return "pass"
 
 
-def evaluate_coax_dfm_rules(params: CoaxialCavity3DParams) -> dict[str, Any]:
+def evaluate_coax_dfm_rules(
+    params: CoaxialCavity3DParams,
+    cavity_centers_xy: list[tuple[float, float]] | None = None,
+) -> dict[str, Any]:
     """Evaluate prohibited, restricted, and advisory CNC / Wire-EDM DFM rules."""
     n = int(params.order)
     cav_w = float(params.cavity_width_mm)
@@ -486,8 +489,8 @@ def evaluate_coax_dfm_rules(params: CoaxialCavity3DParams) -> dict[str, Any]:
                 )
             )
 
-    # 1g. Folded / Box-Grid capacitive cross-coupling probe to post/head clearance check
-    if (use_folded or use_box_grid) and str(params.cross_coupling_style) == "capacitive_probe":
+    # 1g. Folded / Box-Grid / Cul-de-Sac / CT capacitive cross-coupling probe to post/head clearance check
+    if (use_folded or use_box_grid or use_cul_de_sac or use_ct) and str(params.cross_coupling_style) == "capacitive_probe":
         pen_map = {
             (min(int(a), int(b)), max(int(a), int(b))): float(p_v)
             for a, b, p_v in getattr(params, "cross_probe_pens_mm", ())
@@ -514,6 +517,19 @@ def evaluate_coax_dfm_rules(params: CoaxialCavity3DParams) -> dict[str, Any]:
                         min(3.5, max(0.25 if is_mmw else 1.2, min(0.5 * cav_w - 0.5 * post_y_span - (0.25 if is_mmw else 0.8), 0.28 * cav_w))),
                     )
                     probe_checks.append((f"Box Y-Rung Probe M{rung_pair[0] + 1},{rung_pair[1] + 1}", pen_v, post_y_span))
+        elif use_cul_de_sac or use_ct:
+            for ii, jj, cw_v in params.cross_iris:
+                lo_p, hi_p = (int(ii), int(jj)) if int(ii) < int(jj) else (int(jj), int(ii))
+                if float(cw_v) <= 1e-6:
+                    continue
+                if neg_set_dfm and (lo_p, hi_p) not in neg_set_dfm:
+                    continue
+                pen_v = pen_map.get(
+                    (lo_p, hi_p),
+                    min(3.5, max(0.25 if is_mmw else 1.2, min(0.5 * cav_w - 0.5 * max(post_x_span, post_y_span) - (0.25 if is_mmw else 0.8), 0.28 * cav_w))),
+                )
+                topo_lbl = "Cul-de-Sac" if use_cul_de_sac else "CT"
+                probe_checks.append((f"{topo_lbl} Probe M{lo_p + 1},{hi_p + 1}", pen_v, max(post_x_span, post_y_span)))
         elif params.cross_iris:
             n_cols_f = n // 2
             has_facing_f = any(
@@ -874,53 +890,82 @@ def evaluate_coax_dfm_rules(params: CoaxialCavity3DParams) -> dict[str, Any]:
             )
         )
 
-    # 4c. Adjacent same-face locknut spacing (hex locknut circumscribed OD = 1.65 * screw_d)
-    # Compute cavity X positions for inline/open-channel layout to verify top/bottom locknut wrench clearance
-    if not use_folded and n >= 2:
-        if is_open_channel:
-            pitches = list(params.post_spacings_mm or (cav_w,) * (n - 1))
+    # 4c. Adjacent same-face locknut spacing across ALL layouts (2D Euclidean distance; active screws prioritized)
+    if n >= 2:
+        iris_ts = list(resolve_iris_thicknesses(params))
+        if cavity_centers_xy is not None and len(cavity_centers_xy) == n:
+            centers_2d = [(float(cx), float(cy)) for cx, cy in cavity_centers_xy]
+        elif use_folded and n % 2 == 0:
+            n_cols = n // 2
+            row_pitch = cav_w + float(params.iris_thickness_mm)
+            centers_2d = []
+            for idx_c in range(n):
+                if idx_c < n_cols:
+                    centers_2d.append((idx_c * (cav_w + float(params.iris_thickness_mm)), 0.0))
+                else:
+                    col_c = (n - 1) - idx_c
+                    centers_2d.append((col_c * (cav_w + float(params.iris_thickness_mm)), row_pitch))
+        elif use_box_grid and n % 2 == 0:
+            col_pitch = cav_w + float(params.iris_thickness_mm)
+            row_pitch = cav_w + float(params.iris_thickness_mm)
+            centers_2d = [((idx_c // 2) * col_pitch, (idx_c % 2) * row_pitch) for idx_c in range(n)]
+        elif use_cul_de_sac or use_ct:
+            # Approximate 2D staggered grid pitch for cul-de-sac / CT when explicit centers not passed
+            p_2d = cav_w + float(params.iris_thickness_mm)
+            centers_2d = [((idx_c // 2) * p_2d, (idx_c % 2) * p_2d) for idx_c in range(n)]
         else:
-            iris_ts = list(resolve_iris_thicknesses(params))
-            pitches = [cav_w + iris_ts[k] for k in range(n - 1)]
-        xs = [0.0]
-        for p_v in pitches:
-            xs.append(xs[-1] + float(p_v))
+            pitches = (
+                list(params.post_spacings_mm or (cav_w,) * (n - 1))
+                if is_open_channel
+                else [cav_w + iris_ts[k] for k in range(n - 1)]
+            )
+            xs = [0.0]
+            for p_v in pitches:
+                xs.append(xs[-1] + float(p_v))
+            centers_2d = [(x_v, 0.0) for x_v in xs]
 
-        # Group resonators by screw mounting face (upright -> top wall, inverted -> bottom wall)
-        top_indices = [i for i in range(n) if i not in inverted_posts]
-        bot_indices = [i for i in range(n) if i in inverted_posts]
+        # Build active same-face screw list: (label, x, y, screw_d, is_active)
+        top_screws: list[tuple[str, float, float, float, bool]] = []
+        bot_screws: list[tuple[str, float, float, float, bool]] = []
+        for i in range(n):
+            cx_i, cy_i = centers_2d[i]
+            is_act = tune_depths[i] > 0.005
+            entry = (f"C{i + 1}", cx_i, cy_i, tune_diams[i], is_act)
+            if i in inverted_posts:
+                bot_screws.append(entry)
+            else:
+                top_screws.append(entry)
+        if not is_open_channel:
+            for k_ir, d_ir in enumerate(iris_depths):
+                if d_ir <= 0.05 or k_ir + 1 >= n:
+                    continue
+                mx = 0.5 * (centers_2d[k_ir][0] + centers_2d[k_ir + 1][0])
+                my = 0.5 * (centers_2d[k_ir][1] + centers_2d[k_ir + 1][1])
+                top_screws.append((f"M{k_ir + 1},{k_ir + 2}", mx, my, iris_diams[k_ir], True))
+
         min_nut_clr = math.inf
         worst_nut_pair = "Top/Bottom Locknuts"
-        for face_name, idxs in (("Top", top_indices), ("Bottom", bot_indices)):
-            for k in range(len(idxs) - 1):
-                ia, ib = idxs[k], idxs[k + 1]
-                # Include coupling screw if active on top lid between ia and ib
-                nut_r_a = 0.825 * tune_diams[ia]
-                nut_r_b = 0.825 * tune_diams[ib]
-                clr_ab = abs(xs[ib] - xs[ia]) - (nut_r_a + nut_r_b)
-                if clr_ab < min_nut_clr:
-                    min_nut_clr = clr_ab
-                    worst_nut_pair = f"{face_name} C{ia + 1}-C{ib + 1}"
-            if face_name == "Top" and not is_open_channel:
-                for k_ir, d_ir in enumerate(iris_depths):
-                    if d_ir <= 0.05:
-                        continue
-                    x_ir = 0.5 * (xs[k_ir] + xs[k_ir + 1])
-                    nut_r_ir = 0.825 * iris_diams[k_ir]
-                    for adj_i in (k_ir, k_ir + 1):
-                        if adj_i in inverted_posts or tune_depths[adj_i] <= 0.005:
-                            continue
-                        clr_ir = abs(x_ir - xs[adj_i]) - (nut_r_ir + 0.825 * tune_diams[adj_i])
-                        if clr_ir < min_nut_clr:
-                            min_nut_clr = clr_ir
-                            worst_nut_pair = f"Top C{adj_i + 1}-M{k_ir + 1},{k_ir + 2}"
+        worst_pair_active = False
+        for face_name, sc_list in (("Top", top_screws), ("Bottom", bot_screws)):
+            # Prefer checking active screws; if none active on this face, still check nominal layout as advisory
+            active_only = [s for s in sc_list if s[4]]
+            check_list = active_only if len(active_only) >= 2 else sc_list
+            for ia in range(len(check_list)):
+                la, xa, ya, da, acta = check_list[ia]
+                for ib in range(ia + 1, len(check_list)):
+                    lb, xb, yb, db, actb = check_list[ib]
+                    dist_ab = math.hypot(xb - xa, yb - ya)
+                    clr_ab = dist_ab - 0.825 * (da + db)
+                    if clr_ab < min_nut_clr:
+                        min_nut_clr = clr_ab
+                        worst_nut_pair = f"{face_name} {la}-{lb}"
+                        worst_pair_active = bool(acta and actb)
         if math.isfinite(min_nut_clr):
             wrench_min = 0.25 if is_mmw else 0.60
-            has_any_active_screw = bool(active_tune_indices) or any(d > 0.05 for d in iris_depths)
             if min_nut_clr < 0.0:
-                nut_sev: DfmSeverity = "prohibited" if has_any_active_screw else "restricted"
+                nut_sev: DfmSeverity = "prohibited" if worst_pair_active else "restricted"
             elif min_nut_clr < wrench_min:
-                nut_sev = "restricted" if has_any_active_screw else "advisory"
+                nut_sev = "restricted" if worst_pair_active else "advisory"
             else:
                 nut_sev = "pass"
             rules.append(
@@ -933,7 +978,7 @@ def evaluate_coax_dfm_rules(params: CoaxialCavity3DParams) -> dict[str, Any]:
                     measured_mm=min_nut_clr,
                     limit_mm=wrench_min,
                     message=(
-                        f"{worst_nut_pair} 同面相邻六角锁紧螺母净间距 {min_nut_clr:.3f} mm "
+                        f"{worst_nut_pair} 同面相邻六角锁紧螺母 2D 净间距 {min_nut_clr:.3f} mm "
                         f"(套筒扳手建议裕量 ≥ {wrench_min:.2f} mm)。"
                     ),
                     recommendation=(
@@ -943,6 +988,36 @@ def evaluate_coax_dfm_rules(params: CoaxialCavity3DParams) -> dict[str, Any]:
                     ),
                 )
             )
+
+    # 4d. Top/bottom screw bore edge ligament (minimum metal margin from screw thread OD to cavity wall / cover edge)
+    if active_tune_indices:
+        min_bore_lig = min(
+            0.5 * cav_w - 0.5 * tune_diams[i] for i in active_tune_indices
+        )
+        bore_lig_limit = 0.40 if is_mmw else 0.80
+        if min_bore_lig < (0.20 if is_mmw else 0.45) - 1e-6:
+            bore_lig_sev: DfmSeverity = "prohibited"
+        elif min_bore_lig < bore_lig_limit - 1e-6:
+            bore_lig_sev = "restricted"
+        else:
+            bore_lig_sev = "pass"
+        rules.append(
+            _rule_entry(
+                rule_id="DFM-SCREW-04",
+                category="screw_bore_wall_ligament",
+                severity=bore_lig_sev,
+                title="调谐螺钉孔至腔壁内缘金属壁厚裕量",
+                location="Top/Bottom Tuning Screw Bores",
+                measured_mm=min_bore_lig,
+                limit_mm=bore_lig_limit,
+                message=f"调谐螺钉螺纹外缘距内腔侧壁最小净距 {min_bore_lig:.3f} mm (建议 ≥ {bore_lig_limit:.2f} mm)。",
+                recommendation=(
+                    "减小调谐螺钉公称直径或增大单腔宽度 cavity_width_mm，避免攻丝破壁或锁紧螺母越出顶盖边缘。"
+                    if bore_lig_sev != "pass"
+                    else "调谐螺钉孔距腔壁边缘安全裕量充足。"
+                ),
+            )
+        )
 
     # 5. Phase 1 Top-end localized dielectric ring DFM checks (wall clearance, screw bore, air-gap tolerance)
     if getattr(params, "top_diel_enabled", False):
@@ -1010,11 +1085,22 @@ def evaluate_coax_dfm_rules(params: CoaxialCavity3DParams) -> dict[str, Any]:
 
         air_term = td.min_residual_air_gap_mm
         diel_term = td.thickness_mm / max(td.er, 1.0)
-        gap_sev: DfmSeverity = (
-            "advisory"
-            if (td.er > 1.25 and air_term > 3.0 * diel_term) or air_term < (0.15 if is_mmw else 0.30)
-            else "pass"
-        )
+        tight_air_lim = 0.15 if is_mmw else 0.30
+        if air_term < tight_air_lim - 1e-6:
+            gap_sev: DfmSeverity = "restricted"
+            gap_lim = tight_air_lim
+            gap_rec = (
+                f"顶部残余空气隙 {air_term:.3f} mm < {tight_air_lim:.2f} mm，"
+                "对 ±0.02 mm 装配/胶层公差高度敏感且存在压碎陶瓷环风险，建议增大腔高或减薄陶瓷环。"
+            )
+        elif td.er > 1.25 and air_term > 3.0 * diel_term:
+            gap_sev = "advisory"
+            gap_lim = round(3.0 * diel_term, 3)
+            gap_rec = "残余空气隙远大于 t/εr，陶瓷加载缩杆效益被空气隙主导削弱；可适当加厚陶瓷环或缩小顶隙。"
+        else:
+            gap_sev = "pass"
+            gap_lim = tight_air_lim
+            gap_rec = "残余空气隙与介质层厚度比例合理。"
         rules.append(
             _rule_entry(
                 rule_id="DFM-DIEL-03",
@@ -1023,15 +1109,11 @@ def evaluate_coax_dfm_rules(params: CoaxialCavity3DParams) -> dict[str, Any]:
                 title="顶部残余空气隙公差敏感度与装贴间隙校核",
                 location="Post Top - Ceramic - Lid Stack",
                 measured_mm=air_term,
-                limit_mm=round(max(0.30, 3.0 * diel_term), 3),
+                limit_mm=gap_lim,
                 message=(
                     f"最小顶部残余空气隙 {air_term:.3f} mm（等效介质层厚度 t/εr={diel_term:.3f} mm，εr={td.er:.2f}）。"
                 ),
-                recommendation=(
-                    "残余空气隙偏大（削弱缩杆收益）或过小（对 ±0.02 mm 装配/胶层公差高度敏感），建议结合固定气隙小型化与公差仿真复核。"
-                    if gap_sev != "pass"
-                    else "残余空气隙与介质层厚度比例合理。"
-                ),
+                recommendation=gap_rec,
             )
         )
 

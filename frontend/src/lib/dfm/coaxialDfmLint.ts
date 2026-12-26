@@ -148,11 +148,11 @@ export function computeCoaxialDfmLint(input: CoaxialDfmLintInput): DfmLintItem[]
       const minWallGapLint =
         radialGap >= 0.85
           ? Number(Math.min(1.0, Math.max(0.45, 0.22 * radialGap)).toFixed(2))
-          : 0.25
+          : 0.4
       const recWallGapLint =
         radialGap >= 0.85
           ? Number(Math.min(1.2, Math.max(0.52, 0.30 * radialGap)).toFixed(2))
-          : Number(Math.max(0.32, 0.40 * radialGap).toFixed(2))
+          : Number(Math.max(0.42, 0.45 * radialGap).toFixed(2))
       if (cavityConfig.tapWallClearanceMm < minWallGapLint) {
         items.push({
           id: 'tap_wall_short_risk',
@@ -219,6 +219,17 @@ export function computeCoaxialDfmLint(input: CoaxialDfmLintInput): DfmLintItem[]
         },
       })
     }
+    const invertedCavsPre = resolveInvertedCoaxialCavities(
+      spec.order,
+      refMatrix,
+      cavityConfig.crossCouplingStyle,
+    )
+    const isBoxGridPre = isBoxGridCoaxialAssembly(spec.order, refMatrix)
+    const isCulDeSacPre = isCulDeSacCoaxialAssembly(spec.order, refMatrix)
+    const isFoldedPre = !isBoxGridPre && !isCulDeSacPre && isFoldedCoaxialAssembly(spec.order, refMatrix)
+    const supportsZxSplitLint =
+      !isFoldedPre && !isBoxGridPre && !isCulDeSacPre && (isOpenChannel || invertedCavsPre.size > 0)
+
     if (
       cavityConfig.postStyle === 'top_hat_disk' ||
       cavityConfig.postStyle === 'stepped_sir'
@@ -226,18 +237,34 @@ export function computeCoaxialDfmLint(input: CoaxialDfmLintInput): DfmLintItem[]
       items.push({
         id: 'undercut_post',
         level: 'warn',
-        text: '四面悬挑顶帽/SIR 在杆间与侧向均含倒扣，建议切换 T字型阶梯柱 (垂直通道Y向展宽，X向等厚无夹缝)',
-        fixLabel: '切换 T-SIR 无夹缝',
+        text: supportsZxSplitLint
+          ? '四面悬挑顶帽/SIR 在杆间与侧向均含倒扣，建议切换 T字型阶梯柱 (垂直通道Y向展宽，X向等厚无夹缝)'
+          : 'XY 顶盖三轴立铣下顶帽/阶梯柱存在底面悬挑倒扣，建议改用直柱/空心柱或采用分体装夹工艺',
+        fixLabel: supportsZxSplitLint ? '切换 T-SIR 无夹缝' : '切换直柱无倒扣',
         onFix: () => {
-          setCavityConfig({ postStyle: 't_shaped_sir', postCrossSection: 'square' })
-          notify('success', '已切换为 T字型阶梯柱 (T-SIR)：头部垂直于通道沿Y展宽，X向等厚零悬挑无夹缝')
+          if (supportsZxSplitLint) {
+            setCavityConfig({ postStyle: 't_shaped_sir', postCrossSection: 'square' })
+            notify('success', '已切换为 T字型阶梯柱 (T-SIR)：头部垂直于通道沿Y展宽，X向等厚零悬挑无夹缝')
+          } else {
+            setCavityConfig({ postStyle: 'straight_rod' })
+            notify('success', '已切换为直柱谐振杆 (straight_rod)，消除 XY 顶盖三轴立铣悬挑倒扣')
+          }
         },
       })
     } else if (cavityConfig.postStyle === 't_shaped_sir') {
       items.push({
         id: 't_sir_zx_split',
-        level: 'info',
-        text: 'T字型SIR: 头部垂直通道沿Y展宽、X向等厚零悬挑，双道慢走丝+ZX侧盖板无夹缝',
+        level: supportsZxSplitLint ? 'info' : 'warn',
+        text: supportsZxSplitLint
+          ? 'T字型SIR: 头部垂直通道沿Y展宽、X向等厚零悬挑，双道慢走丝+ZX侧盖板无夹缝'
+          : 'XY 顶盖拓扑下 T字型SIR 存在 Y 向单边悬挑倒扣，三轴立铣建议改用直柱/空心柱',
+        fixLabel: supportsZxSplitLint ? undefined : '切换直柱无倒扣',
+        onFix: supportsZxSplitLint
+          ? undefined
+          : () => {
+              setCavityConfig({ postStyle: 'straight_rod' })
+              notify('success', '已切换为直柱谐振杆 (straight_rod)，满足 XY 顶盖三轴立铣无倒扣规范')
+            },
       })
     }
     if (cavityConfig.resonatorMaterial !== cavityConfig.material) {
@@ -568,24 +595,46 @@ export function computeCoaxialDfmLint(input: CoaxialDfmLintInput): DfmLintItem[]
       : Math.min(...activeIrisWidths, 0.5 * (cavityConfig.cavityWidthMm - postXSpanDfm))
     const worstEdmGap = Math.min(sideEdmGap, endEdmGap, tapEdmGap, minPitchEdmGap)
     if (worstEdmGap < 0.4 - 1e-4) {
+      const fixTap = tapEdmGap < 0.4
+      const fixSide = sideEdmGap < 0.4
+      const fixEnd = endEdmGap < 0.4
       items.push({
         id: 'dfm_edm_01_prohibited',
         level: 'warn',
         text: `DFM-EDM-01 禁用: 最小线切割加工间隙 ${worstEdmGap.toFixed(2)} mm (<0.40 mm 红线)`,
-        fixLabel: tapEdmGap < 0.4 ? '放宽间隙 ≥0.42mm' : undefined,
-        onFix:
-          tapEdmGap < 0.4
-            ? () => {
-                setCavityConfig({
-                  tapWallClearanceMm: Math.max(0.42, cavityConfig.tapWallClearanceMm),
-                  endWallClearanceMm: Math.max(
-                    Number((0.5 * postXSpanDfm + 0.45).toFixed(2)),
-                    cavityConfig.endWallClearanceMm ?? 0,
-                  ),
-                })
-                notify('success', '已将抽头距壁间隙与端壁距放宽至 Wire-EDM ≥ 0.42 mm 安全范围')
-              }
-            : undefined,
+        fixLabel: fixTap ? '放宽抽头间隙 ≥0.42mm' : '自动扩腔/收杆 ≥0.42mm',
+        onFix: () => {
+          const patch: Partial<CavityDesignConfig> = {}
+          if (fixTap) {
+            const nextTapClr = Math.max(0.42, cavityConfig.tapWallClearanceMm)
+            patch.tapWallClearanceMm = nextTapClr
+            patch.feedthroughPinProtrusionMm = Number(
+              Math.max(cavityConfig.feedthroughPinProtrusionMm, nextTapClr + 0.55).toFixed(2),
+            )
+          }
+          if (fixEnd && isOpenChannel) {
+            patch.endWallClearanceMm = Math.max(
+              Number((0.5 * postXSpanDfm + 0.45).toFixed(2)),
+              cavityConfig.endWallClearanceMm ?? 0,
+            )
+          }
+          if (fixSide || (!fixTap && !fixEnd)) {
+            const minSafeCavW = Number((Math.max(postXSpanDfm, postYSpanDfm) + 0.9).toFixed(2))
+            if (cavityConfig.cavityWidthMm < minSafeCavW) {
+              patch.cavityWidthMm = minSafeCavW
+            } else if (
+              cavityConfig.postStyle === 'top_hat_disk' ||
+              cavityConfig.postStyle === 'stepped_sir' ||
+              cavityConfig.postStyle === 't_shaped_sir'
+            ) {
+              patch.topHatDiameterMm = Number(
+                Math.max(cavityConfig.rodDiameterMm, cavityConfig.cavityWidthMm - 0.9).toFixed(2),
+              )
+            }
+          }
+          setCavityConfig(patch)
+          notify('success', '已自动放宽最小线切割间隙至 Wire-EDM ≥ 0.42 mm 安全红线以上')
+        },
       })
     }
     // Phase 1 Top-End Dielectric Loading DFM Rules (P1-10)
@@ -674,18 +723,45 @@ export function computeCoaxialDfmLint(input: CoaxialDfmLintInput): DfmLintItem[]
         })
       }
       if (effDiel.idMm > 0.05 && 0.5 * (effDiel.odMm - effDiel.idMm) < (isMmW ? 0.25 : 0.5)) {
+        const minWallNeed = isMmW ? 0.35 : 0.65
+        const recOd = Number(
+          Math.min(cavityConfig.cavityWidthMm - (isMmW ? 0.5 : 1.1), effDiel.idMm + 2.0 * minWallNeed).toFixed(2),
+        )
         items.push({
           id: 'top_diel_thin_ring_wall',
           level: 'warn',
           text: `陶瓷环径向壁厚仅 ${(0.5 * (effDiel.odMm - effDiel.idMm)).toFixed(2)} mm (烧结/装配易碎)`,
+          fixLabel: recOd > effDiel.odMm ? `扩外径至 ${recOd}mm` : '增大腔宽+1mm',
+          onFix: () => {
+            if (recOd > effDiel.odMm) {
+              setCavityConfig({ topDielOdMm: recOd })
+              notify('success', `已将陶瓷环外径调至 ${recOd} mm 以满足径向壁厚强度`)
+            } else {
+              setCavityConfig({ cavityWidthMm: Number((cavityConfig.cavityWidthMm + 1.0).toFixed(2)) })
+              notify('success', '已将腔宽增大 1.0 mm 为陶瓷环留出壁厚空间')
+            }
+          },
         })
       }
       const odWallClr = 0.5 * (cavityConfig.cavityWidthMm - effDiel.odMm)
       if (odWallClr < (isMmW ? 0.2 : 0.5)) {
+        const recOd = Number(
+          Math.max(effDiel.idMm + (isMmW ? 0.6 : 1.2), cavityConfig.cavityWidthMm - (isMmW ? 0.5 : 1.2)).toFixed(2),
+        )
         items.push({
           id: 'top_diel_wall_clearance',
           level: 'warn',
           text: `陶瓷环外径距腔壁间隙仅 ${odWallClr.toFixed(2)} mm (装配过近)`,
+          fixLabel: recOd < effDiel.odMm ? `缩外径至 ${recOd}mm` : '增大腔宽+1mm',
+          onFix: () => {
+            if (recOd < effDiel.odMm) {
+              setCavityConfig({ topDielOdMm: recOd })
+              notify('success', `已将陶瓷环外径收窄至 ${recOd} mm，确保装配安全侧隙`)
+            } else {
+              setCavityConfig({ cavityWidthMm: Number((cavityConfig.cavityWidthMm + 1.0).toFixed(2)) })
+              notify('success', '已将腔宽增大 1.0 mm，确保陶瓷环装配侧隙')
+            }
+          },
         })
       }
     }

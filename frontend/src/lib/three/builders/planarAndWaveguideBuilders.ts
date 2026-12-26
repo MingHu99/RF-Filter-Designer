@@ -9,6 +9,7 @@ import {
   makeStandingWaveSurface,
   makeVerticalCylinder,
   resolveConductorPalette,
+  resolveScrewPalette,
   resolveSubstrateColor,
 } from './scenePrimitives'
 import type { ResonatorUnit3DSpec, SceneBuilderCtx } from './unitTypes'
@@ -20,16 +21,16 @@ import type { ResonatorUnit3DSpec, SceneBuilderCtx } from './unitTypes'
 export function buildMicrostripUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec): void {
   const palette = resolveConductorPalette(unit.material, true)
   const er = clamp(unit.er ?? 10.2, 1.0, 100)
-  const h = clamp(unit.height_mm ?? 1.27, 0.1, 20)
-  const w = clamp(unit.width_mm ?? 1.2, 0.12, 30)
-  const gap = clamp(unit.gap_mm ?? 0.28, 0.04, 15)
-  const lQuarter = clamp(unit.length_mm ?? 14.5, 1.5, 120)
-  const lRes = lQuarter * 2.0 // Half-wave open-ended resonator strip (2 * quarter-wave coupled arms)
-  const wFeed = clamp(unit.feed_width_mm ?? w * 1.05, 0.15, 25)
+  const h = clamp(unit.height_mm ?? 1.27, 0.05, 20)
+  const w = clamp(unit.width_mm ?? 1.2, 0.04, 30)
+  const gap = clamp(unit.gap_mm ?? 0.28, 0.02, 15)
+  const lRes = clamp(unit.length_mm ?? 29.0, 0.35, 240) // Half-wave open-ended resonator strip (λg/2)
+  const lQuarter = 0.5 * lRes // Quarter-wave parallel-coupled arm overlap (λg/4)
+  const wFeed = clamp(unit.feed_width_mm ?? w * 1.05, 0.05, 25)
 
-  const tCu = clamp(h * 0.065, 0.045, 0.14)
-  const lLead = Math.max(3.5, lQuarter * 0.35)
-  const marginY = Math.max(4.5, (w + gap + wFeed) * 1.8, h * 2.8)
+  const tCu = clamp(h * 0.065, Math.min(0.045, h * 0.12), 0.14)
+  const lLead = Math.max(Math.min(3.5, lRes * 0.35), lQuarter * 0.35)
+  const marginY = Math.max(Math.min(4.5, lRes * 0.3), (w + gap + wFeed) * 1.8, h * 2.8)
   const subLenX = lRes + lLead * 2
   const subWidY = w + 2 * (gap + wFeed) + marginY * 2
 
@@ -62,7 +63,7 @@ export function buildMicrostripUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DS
 
   // 4) Symmetric Input (-X, -Y) & Output (+X, +Y) Parallel-Coupled Feed Lines + 50Ω Port Pads
   const yCoupleOffset = 0.5 * w + gap + 0.5 * wFeed
-  const padLen = Math.min(lLead * 0.55, Math.max(1.8, wFeed * 1.6))
+  const padLen = Math.min(lLead * 0.55, Math.max(Math.min(1.8, lLead * 0.45), wFeed * 1.6))
   const padWid = wFeed * 1.55
 
   // Port 1 coupled arm + feed lead (-X side, -Y offset)
@@ -119,7 +120,7 @@ export function buildMicrostripUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DS
     [1, yCoupleOffset],
   ] as const) {
     const xEdge = dir * 0.5 * subLenX
-    const blockThick = Math.max(0.8, h * 0.65)
+    const blockThick = Math.max(Math.min(0.8, lLead * 0.35), h * 0.65)
     addCadPart(
       ctx,
       makeBoxZUp(
@@ -139,8 +140,8 @@ export function buildMicrostripUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DS
   }
 
   // 5) EM Standing-Wave Ribbon Overlay: |cos(pi * x' / L)| peaking at both open ends!
-  const canopyBaseZ = zSubTop + tCu + Math.max(0.06, h * 0.05)
-  const canopyPeakH = Math.max(h * 1.85, w * 1.4, 1.8)
+  const canopyBaseZ = zSubTop + tCu + Math.max(Math.min(0.06, h * 0.08), h * 0.05)
+  const canopyPeakH = Math.max(h * 1.85, w * 1.4)
   const ribbonHalfW = 0.5 * w + gap + 0.35 * wFeed
 
   const ribbonGeom = makeStandingWaveSurface(64, 14, (u, v) => {
@@ -185,8 +186,13 @@ export function buildMicrostripUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DS
   }
 
   // Central current-peak H-field magnetic loop wrapping around x = 0
-  const hLoopRadius = Math.max(w * 0.95, h * 0.85, 0.9)
-  const hTorus = new THREE.TorusGeometry(hLoopRadius, Math.max(0.1, hLoopRadius * 0.16), 16, 44)
+  const hLoopRadius = Math.max(w * 0.95, h * 0.85)
+  const hTorus = new THREE.TorusGeometry(
+    hLoopRadius,
+    Math.max(Math.min(0.1, hLoopRadius * 0.16), hLoopRadius * 0.16),
+    16,
+    44,
+  )
   hTorus.rotateY(Math.PI / 2) // Ring lies in YZ plane encircling the X-directed strip!
   addFieldPart(ctx, hTorus, {
     color: '#22d3ee',
@@ -291,7 +297,7 @@ export function buildLpfUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec): v
   // 3) EM Field Overlay:
   // (a) Cyan H-field magnetic halo + flux rings around narrow High-Z inductive strip
   const xIndMid = 0.5 * (x1 + x2)
-  const rHalo = Math.max(wHigh * 1.9, h * 0.8, 0.85)
+  const rHalo = Math.max(wHigh * 1.9, h * 0.8)
   const indTube = makeHorizontalXCylinder(rHalo, lHigh * 0.9, xIndMid, 0, 0, 32)
   addFieldPart(ctx, indTube, {
     color: '#06b6d4',
@@ -302,7 +308,12 @@ export function buildLpfUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec): v
   })
 
   for (const frac of [0.22, 0.5, 0.78]) {
-    const ring = new THREE.TorusGeometry(rHalo * 1.18, Math.max(0.09, rHalo * 0.14), 16, 40)
+    const ring = new THREE.TorusGeometry(
+      rHalo * 1.18,
+      Math.max(Math.min(0.09, rHalo * 0.14), rHalo * 0.14),
+      16,
+      40,
+    )
     ring.rotateY(Math.PI / 2)
     addFieldPart(ctx, ring, {
       color: '#22d3ee',
@@ -331,7 +342,7 @@ export function buildLpfUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec): v
     return {
       x: xCapMid + lx,
       y: ly,
-      z: zSubTop + tCu + Math.max(0.35, h * 0.55) * dome,
+      z: zSubTop + tCu + h * 0.55 * dome,
       intensity: 0.65 + 0.35 * dome,
     }
   })
@@ -349,14 +360,14 @@ export function buildLpfUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec): v
 
 export function buildWaveguideRectUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec): void {
   const palette = resolveConductorPalette(unit.material, false)
-  const a = clamp(unit.a_mm ?? 22.86, 2.0, 300) // Broad wall along Y
-  const b = clamp(unit.b_mm ?? 10.16, 1.0, 200) // Narrow wall height along Z
-  const d = clamp(unit.cavity_length_mm ?? 19.8, 2.0, 320) // Cavity length along X
+  const a = clamp(unit.a_mm ?? 22.86, 0.35, 300) // Broad wall along Y
+  const b = clamp(unit.b_mm ?? 10.16, 0.18, 200) // Narrow wall height along Z
+  const d = clamp(unit.cavity_length_mm ?? 19.8, 0.3, 320) // Cavity length along X
   const wIris = clamp(unit.iris_width_mm ?? a * 0.42, a * 0.08, a * 0.92)
 
-  const tWall = clamp(Math.min(a, b) * 0.14, 1.3, 3.4)
-  const tIris = clamp(d * 0.06, 0.9, 2.2)
-  const feedPortLen = clamp(d * 0.22, 3.2, 8.5)
+  const tWall = clamp(Math.min(a, b) * 0.14, Math.min(1.3, Math.min(a, b) * 0.18), 3.4)
+  const tIris = clamp(d * 0.06, Math.min(0.9, d * 0.08), 2.2)
+  const feedPortLen = clamp(d * 0.22, Math.min(3.2, d * 0.28), 8.5)
   const totalLenX = d + 2 * (tIris + feedPortLen)
 
   const zInnerBot = tWall
@@ -452,7 +463,7 @@ export function buildWaveguideRectUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit
   }
 
   // 4) Input / Output Rectangular Waveguide Flange Collars (z >= 0)
-  const flangeThick = clamp(tWall * 0.95, 1.4, 3.0)
+  const flangeThick = clamp(tWall * 0.95, Math.min(1.4, tWall * 0.95), 3.0)
   const flangePadY = tWall * 1.4
   const flangeTopPadZ = tWall * 1.2
   for (const signX of [-1, 1] as const) {
@@ -524,7 +535,12 @@ export function buildWaveguideRectUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit
 
   // Circulating XY-plane H-field loop inside the TE101 cavity
   const hLoopR = Math.min(d, a) * 0.34
-  const hLoop = new THREE.TorusGeometry(hLoopR, Math.max(0.18, b * 0.055), 16, 56)
+  const hLoop = new THREE.TorusGeometry(
+    hLoopR,
+    Math.max(Math.min(0.18, b * 0.055), b * 0.055),
+    16,
+    56,
+  )
   hLoop.scale(d / Math.max(1e-3, Math.min(d, a)) * 0.85, a / Math.max(1e-3, Math.min(d, a)) * 0.85, 1)
   addFieldPart(ctx, hLoop, {
     color: '#22d3ee',
@@ -536,109 +552,155 @@ export function buildWaveguideRectUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit
 }
 
 // ============================================================================
-// 5. Circular Waveguide TE111 Cylindrical Cavity Resonator
+// 5. Circular Waveguide TE111 Cylindrical Cavity Resonator (Oriented Along +X)
 // ============================================================================
 
 export function buildWaveguideCircularUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec): void {
   const palette = resolveConductorPalette(unit.material, false)
-  const rIn = clamp(unit.radius_mm ?? 11.5, 1.5, 160)
-  const cavLen = clamp(unit.cavity_length_mm ?? 26.0, 3.0, 360)
+  const screwPal = resolveScrewPalette(unit.screw_material)
+  const rIn = clamp(unit.radius_mm ?? 11.5, 0.25, 160)
+  const cavLen = clamp(unit.cavity_length_mm ?? 26.0, 0.35, 360)
   const rIris = clamp(
-    unit.iris_width_mm !== undefined ? unit.iris_width_mm * 0.5 : rIn * 0.28,
+    unit.iris_width_mm !== undefined ? unit.iris_width_mm * 0.5 : rIn * 0.36,
     rIn * 0.1,
-    rIn * 0.62,
+    rIn * 0.88,
   )
 
-  const tWall = clamp(rIn * 0.16, 1.5, 3.8)
-  const tEnd = clamp(tWall * 0.9, 1.4, 3.4)
+  const tWall = clamp(rIn * 0.16, Math.min(1.5, rIn * 0.18), 3.8)
+  const tIris = clamp(tWall * 0.85, Math.min(1.2, tWall * 0.85), 3.2)
   const rOut = rIn + tWall
-  const portNeckH = clamp(tEnd * 1.1, 1.4, 3.2)
+  const stubLen = clamp(cavLen * 0.22, Math.min(3.0, cavLen * 0.25), 8.0)
+  const flangeThick = clamp(tWall * 1.1, Math.min(1.8, tWall * 1.1), 3.8)
+  const flangeR = rOut + Math.max(Math.min(3.0, rIn * 0.45), rIn * 0.34)
+  const cradleH = Math.max(Math.min(1.5, rOut * 0.25), rOut * 0.2)
+  const zCenter = cradleH + rOut
 
-  // Z-up stack: bottom iris port collar [0, portNeckH], bottom endplate [portNeckH, zCavBot],
-  // cylindrical cavity [zCavBot, zCavTop], top endplate [zCavTop, zLidTop], top iris collar
-  const zCavBot = portNeckH + tEnd
-  const zCavTop = zCavBot + cavLen
-  const zLidTop = zCavTop + tEnd
+  // Helper: extrude a 2D (Y, Z-zCenter) THREE.Shape along +X from xStart to xStart + depth (det = +1)
+  const extrudeAlongX = (shape: THREE.Shape, depth: number, xStart: number, curveSegments = 56) => {
+    const geom = new THREE.ExtrudeGeometry(shape, {
+      depth,
+      bevelEnabled: false,
+      curveSegments,
+    })
+    const basis = new THREE.Matrix4().set(
+      0, 0, 1, xStart,
+      1, 0, 0, 0,
+      0, 1, 0, zCenter,
+      0, 0, 0, 1,
+    )
+    geom.applyMatrix4(basis)
+    geom.computeVertexNormals()
+    return geom
+  }
 
-  // 1) Bottom Coupling Port Collar + Bottom Circular Endplate (with central iris aperture)
-  const portCollarShape = new THREE.Shape()
-  portCollarShape.absarc(0, 0, rIris + tWall * 0.85, 0, Math.PI * 2, false)
-  const irisHoleBottom = new THREE.Path()
-  irisHoleBottom.absarc(0, 0, rIris, 0, Math.PI * 2, true)
-  portCollarShape.holes.push(irisHoleBottom)
+  const xCav0 = -0.5 * cavLen
+  const xCav1 = 0.5 * cavLen
+  const xIrisL0 = xCav0 - tIris
+  const xIrisR0 = xCav1
+  const xStubL0 = xIrisL0 - stubLen
+  const xStubR0 = xCav1 + tIris
+  const xFlangeL0 = xStubL0 - flangeThick
+  const xFlangeR0 = xStubR0 + stubLen
+  const bodySpanX = (xStubR0 + stubLen) - xStubL0
 
-  addCadPart(ctx, makeExtrudedShapeZUp(portCollarShape, portNeckH, 0, 48), {
+  // 1) Flat Machined Bench Mounting Cradle Rail seated at z in [0, cradleH]
+  addCadPart(ctx, makeBoxZUp(bodySpanX, rOut * 1.12, cradleH, 0, 0, cradleH * 0.5), {
     color: palette.housingColor,
     metalness: palette.metalness,
-    roughness: palette.roughness + 0.03,
+    roughness: palette.roughness + 0.04,
   })
 
-  const botPlateShape = new THREE.Shape()
-  botPlateShape.absarc(0, 0, rOut * 1.08, 0, Math.PI * 2, false)
-  const botIris = new THREE.Path()
-  botIris.absarc(0, 0, rIris, 0, Math.PI * 2, true)
-  botPlateShape.holes.push(botIris)
+  // 2) Input (-X) & Output (+X) UG Circular Flanges + Port Stub Barrels + Inductive Iris Diaphragms
+  const flangeShape = new THREE.Shape()
+  flangeShape.absarc(0, 0, flangeR, 0, Math.PI * 2, false)
+  const flangeHole = new THREE.Path()
+  flangeHole.absarc(0, 0, rIn, 0, Math.PI * 2, true)
+  flangeShape.holes.push(flangeHole)
 
-  addCadPart(ctx, makeExtrudedShapeZUp(botPlateShape, tEnd, portNeckH, 56), {
-    color: palette.housingColor,
-    metalness: palette.metalness,
-    roughness: palette.roughness,
-  })
+  for (const [fIdx, xFl0] of [
+    [0, xFlangeL0],
+    [1, xFlangeR0],
+  ] as const) {
+    addCadPart(ctx, extrudeAlongX(flangeShape, flangeThick, xFl0, 48), {
+      color: '#64748b',
+      metalness: 0.86,
+      roughness: 0.25,
+    })
+    // UG flange alignment dowels seated flush on outer flange face
+    const rBolt = 0.5 * (rOut + flangeR)
+    const boltLen = Math.min(0.6, flangeThick * 0.45)
+    const boltR = Math.max(Math.min(0.35, (flangeR - rOut) * 0.12), Math.min(0.85, (flangeR - rOut) * 0.18))
+    const xPinCenter = fIdx === 0 ? xFl0 - 0.5 * boltLen : xFl0 + flangeThick + 0.5 * boltLen
+    for (const angDeg of [45, 225]) {
+      const angRad = (angDeg * Math.PI) / 180
+      addCadPart(
+        ctx,
+        makeHorizontalXCylinder(
+          boltR,
+          boltLen,
+          xPinCenter,
+          rBolt * Math.cos(angRad),
+          zCenter + rBolt * Math.sin(angRad),
+          12,
+        ),
+        {
+          color: '#cbd5e1',
+          metalness: 0.85,
+          roughness: 0.28,
+        },
+      )
+    }
+  }
 
-  // 2a) Clean 90° Axial Cutaway Cylindrical Shell + 270° Top Endplate (cutaway === true)
+  const barrelFullShape = new THREE.Shape()
+  barrelFullShape.absarc(0, 0, rOut, 0, Math.PI * 2, false)
+  const barrelHole = new THREE.Path()
+  barrelHole.absarc(0, 0, rIn, 0, Math.PI * 2, true)
+  barrelFullShape.holes.push(barrelHole)
+
+  for (const xSt0 of [xStubL0, xStubR0]) {
+    addCadPart(ctx, extrudeAlongX(barrelFullShape, stubLen, xSt0, 52), {
+      color: palette.housingColor,
+      metalness: palette.metalness,
+      roughness: palette.roughness,
+    })
+  }
+
+  const irisShape = new THREE.Shape()
+  irisShape.absarc(0, 0, rOut, 0, Math.PI * 2, false)
+  const irisHole = new THREE.Path()
+  irisHole.absarc(0, 0, rIris, 0, Math.PI * 2, true)
+  irisShape.holes.push(irisHole)
+
+  for (const xIr0 of [xIrisL0, xIrisR0]) {
+    addCadPart(ctx, extrudeAlongX(irisShape, tIris, xIr0, 56), {
+      color: palette.resonatorColor,
+      metalness: Math.min(0.94, palette.metalness + 0.04),
+      roughness: Math.max(0.15, palette.roughness - 0.04),
+    })
+  }
+
+  // 3a) Cutaway 270° Cylindrical Cavity Barrel along +X: opens front-top (-Y, +Z) quadrant [pi/2 .. pi]
+  //     facing the Iso camera (+X, -Y, +Z) while preserving the top (+Z) ridge for the radial tuning screw!
+  const cutStart = Math.PI
+  const cutEnd = 2.5 * Math.PI
   const cutCylShape = new THREE.Shape()
-  cutCylShape.moveTo(rIn, 0)
-  cutCylShape.lineTo(rOut, 0)
-  cutCylShape.absarc(0, 0, rOut, 0, 1.5 * Math.PI, false)
-  cutCylShape.lineTo(0, -rIn)
-  cutCylShape.absarc(0, 0, rIn, 1.5 * Math.PI, 0, true)
+  cutCylShape.moveTo(rIn * Math.cos(cutStart), rIn * Math.sin(cutStart))
+  cutCylShape.lineTo(rOut * Math.cos(cutStart), rOut * Math.sin(cutStart))
+  cutCylShape.absarc(0, 0, rOut, cutStart, cutEnd, false)
+  cutCylShape.lineTo(rIn * Math.cos(cutEnd), rIn * Math.sin(cutEnd))
+  cutCylShape.absarc(0, 0, rIn, cutEnd, cutStart, true)
   cutCylShape.closePath()
 
-  addCadPart(ctx, makeExtrudedShapeZUp(cutCylShape, cavLen, zCavBot, 60), {
+  addCadPart(ctx, extrudeAlongX(cutCylShape, cavLen, xCav0, 60), {
     color: palette.housingColor,
     metalness: palette.metalness,
     roughness: palette.roughness,
     visibilityMode: 'cutaway_only',
   })
 
-  const cutTopPlate = new THREE.Shape()
-  cutTopPlate.moveTo(rIris, 0)
-  cutTopPlate.lineTo(rOut * 1.08, 0)
-  cutTopPlate.absarc(0, 0, rOut * 1.08, 0, 1.5 * Math.PI, false)
-  cutTopPlate.lineTo(0, -rIris)
-  cutTopPlate.absarc(0, 0, rIris, 1.5 * Math.PI, 0, true)
-  cutTopPlate.closePath()
-
-  addCadPart(ctx, makeExtrudedShapeZUp(cutTopPlate, tEnd, zCavTop, 56), {
-    color: palette.housingColor,
-    metalness: palette.metalness,
-    roughness: palette.roughness,
-    visibilityMode: 'cutaway_only',
-  })
-
-  const cutTopCollar = new THREE.Shape()
-  cutTopCollar.moveTo(rIris, 0)
-  cutTopCollar.lineTo(rIris + tWall * 0.85, 0)
-  cutTopCollar.absarc(0, 0, rIris + tWall * 0.85, 0, 1.5 * Math.PI, false)
-  cutTopCollar.lineTo(0, -rIris)
-  cutTopCollar.absarc(0, 0, rIris, 1.5 * Math.PI, 0, true)
-  cutTopCollar.closePath()
-
-  addCadPart(ctx, makeExtrudedShapeZUp(cutTopCollar, portNeckH, zLidTop, 48), {
-    color: palette.housingColor,
-    metalness: palette.metalness,
-    roughness: palette.roughness,
-    visibilityMode: 'cutaway_only',
-  })
-
-  // 2b) Full Closed Semi-Transparent Cylinder + Top Endplate (cutaway === false)
-  const fullCylShape = new THREE.Shape()
-  fullCylShape.absarc(0, 0, rOut, 0, Math.PI * 2, false)
-  const cylHole = new THREE.Path()
-  cylHole.absarc(0, 0, rIn, 0, Math.PI * 2, true)
-  fullCylShape.holes.push(cylHole)
-
-  addCadPart(ctx, makeExtrudedShapeZUp(fullCylShape, cavLen, zCavBot, 60), {
+  // 3b) Closed Semi-Transparent 360° Cylindrical Cavity Barrel along +X
+  addCadPart(ctx, extrudeAlongX(barrelFullShape, cavLen, xCav0, 60), {
     color: palette.housingColor,
     metalness: palette.metalness,
     roughness: palette.roughness,
@@ -646,50 +708,141 @@ export function buildWaveguideCircularUnit(ctx: SceneBuilderCtx, unit: Resonator
     visibilityMode: 'closed_only',
     renderOrder: 2,
   })
-  addCadPart(ctx, makeExtrudedShapeZUp(botPlateShape, tEnd, zCavTop, 56), {
-    color: palette.housingColor,
-    metalness: palette.metalness,
-    roughness: palette.roughness,
-    opacity: 0.32,
-    visibilityMode: 'closed_only',
-    renderOrder: 2,
-  })
 
-  // 3) EM Standing-Wave Field Overlay: TE111 Cylindrical Standing-Wave Lobe
-  const zMid = zCavBot + 0.5 * cavLen
+  // 4) Grounded Radial Tuning Screws terminating cleanly at the barrel wall (zero interpenetration into [rIn, rOut]!)
+  const isDualMode = Boolean(unit.dual_mode)
+  const rScrew = clamp(
+    (unit.tuning_screw_diameter_mm ?? rIn * 0.18) * 0.5,
+    Math.min(0.35, rIn * 0.06),
+    Math.min(2.0, rIn * 0.22),
+  )
+  const rInChord = Math.sqrt(Math.max(1e-5, (rIn * Math.cos(Math.PI / 60)) ** 2 - rScrew * rScrew))
+  const tipClr = Math.max(0.015, rScrew * 0.16)
+  const minTipRadius = isDualMode
+    ? (rScrew + tipClr) / Math.sin(Math.PI / 8)
+    : rScrew + tipClr
+  const maxSafePen = Math.max(0.02, rIn - minTipRadius)
+  const minPenFloor = Math.min(0.25, maxSafePen * 0.35)
+  const screwPen = clamp(
+    unit.tuning_screw_depth_mm !== undefined ? unit.tuning_screw_depth_mm : rIn * 0.24,
+    minPenFloor,
+    Math.min(rIn * 0.72, maxSafePen),
+  )
+  const bossR = rScrew * 1.85
+  const bossH = clamp(tWall * 0.55, Math.min(0.8, tWall * 0.55), 2.0)
+  const nutH = clamp(bossH * 0.75, Math.min(0.7, bossH * 0.75), 1.6)
+  const headExt = clamp(rIn * 0.12, Math.min(0.9, rIn * 0.16), 2.4)
 
-  // Nested TE111 dominant dipole E-field core + halo lobes peaking at zMid
+  // Helper to place a split radial grounded tuning screw assembly at angle phiRad in the YZ plane (0 = +Z, +pi/2 = +Y)
+  const addRadialScrew = (phiRad: number, penMm: number, shaftColor: string, nutColor: string) => {
+    const effPen = clamp(penMm, minPenFloor, maxSafePen)
+    const rTip = Math.max(minTipRadius, rIn - effPen)
+    const innerLen = Math.max(0.02, rInChord - rTip)
+    const innerTipGeom = makeVerticalCylinder(
+      rScrew,
+      rScrew,
+      innerLen,
+      0,
+      0,
+      rTip + 0.5 * innerLen,
+      24,
+    )
+    innerTipGeom.rotateX(-phiRad)
+    innerTipGeom.translate(0, 0, zCenter)
+    addCadPart(ctx, innerTipGeom, {
+      color: shaftColor,
+      metalness: screwPal.metalness,
+      roughness: screwPal.roughness,
+      edgeColor: screwPal.edgeColor,
+    })
+
+    const bossGeom = makeVerticalCylinder(bossR, bossR, bossH, 0, 0, rOut + 0.5 * bossH, 24)
+    bossGeom.rotateX(-phiRad)
+    bossGeom.translate(0, 0, zCenter)
+    addCadPart(ctx, bossGeom, {
+      color: palette.housingColor,
+      metalness: palette.metalness,
+      roughness: palette.roughness,
+    })
+
+    const nutGeom = makeVerticalCylinder(
+      rScrew * 1.65,
+      rScrew * 1.65,
+      nutH,
+      0,
+      0,
+      rOut + bossH + 0.5 * nutH,
+      6,
+    )
+    nutGeom.rotateX(-phiRad)
+    nutGeom.translate(0, 0, zCenter)
+    addCadPart(ctx, nutGeom, {
+      color: nutColor,
+      metalness: screwPal.metalness,
+      roughness: Math.min(0.34, screwPal.roughness + 0.05),
+      edgeColor: screwPal.edgeColor,
+    })
+
+    const outerBase = rOut + bossH + nutH
+    const outerStubGeom = makeVerticalCylinder(
+      rScrew,
+      rScrew,
+      headExt,
+      0,
+      0,
+      outerBase + 0.5 * headExt,
+      24,
+    )
+    outerStubGeom.rotateX(-phiRad)
+    outerStubGeom.translate(0, 0, zCenter)
+    addCadPart(ctx, outerStubGeom, {
+      color: shaftColor,
+      metalness: screwPal.metalness,
+      roughness: screwPal.roughness,
+      edgeColor: screwPal.edgeColor,
+    })
+  }
+
+  // Primary vertical (+Z) TE11 frequency tuning screw
+  addRadialScrew(0, screwPen, screwPal.shaftColor, screwPal.nutColor)
+  // Orthogonal horizontal (+Y) TE11 polarization screw + 45° (+Y/+Z) inter-mode coupling screw (dual-mode only!)
+  if (isDualMode) {
+    addRadialScrew(0.5 * Math.PI, screwPen * 0.85, '#38bdf8', screwPal.nutColor)
+    addRadialScrew(0.25 * Math.PI, screwPen * 0.72, '#f59e0b', screwPal.nutColor)
+  }
+
+  // 5) EM Standing-Wave Field Overlay: TE111 Cylindrical Standing-Wave Lobe along +X
   const te111Core = new THREE.SphereGeometry(1, 36, 28)
-  te111Core.scale(rIn * 0.44, rIn * 0.52, cavLen * 0.28)
+  te111Core.scale(cavLen * 0.28, rIn * 0.44, rIn * 0.52)
   addFieldPart(ctx, te111Core, {
     color: '#fb7185',
     opacity: 0.44,
     phaseOffset: 0,
-    pulseScale: [0.04, 0.04, 0.03],
-    position: [0, 0, zMid],
+    pulseScale: [0.03, 0.04, 0.04],
+    position: [0, 0, zCenter],
   })
 
   const te111Mid = new THREE.SphereGeometry(1, 36, 26)
-  te111Mid.scale(rIn * 0.72, rIn * 0.78, cavLen * 0.41)
+  te111Mid.scale(cavLen * 0.41, rIn * 0.72, rIn * 0.78)
   addFieldPart(ctx, te111Mid, {
     color: '#f59e0b',
     opacity: 0.25,
     phaseOffset: 0,
-    pulseScale: [0.045, 0.045, 0.035],
-    position: [0, 0, zMid],
+    pulseScale: [0.035, 0.045, 0.045],
+    position: [0, 0, zCenter],
   })
 
-  // Axial standing-wave cross-section meridian sheet visible cleanly in the 90° cutaway
-  const axialSheet = makeStandingWaveSurface(28, 36, (u, v) => {
-    // Diagonal meridian plane across (-0.707, +0.707) to (+0.707, -0.707) facing Iso camera
-    const radFrac = (u - 0.5) * 1.84 // [-0.92, +0.92]
+  // Axial standing-wave meridian sheet across (-Y, +Z) cutaway plane along X in [-cavLen/2, +cavLen/2]
+  const axialSheet = makeStandingWaveSurface(36, 28, (u, v) => {
+    const x = xCav0 + u * cavLen
+    const axialEnv = Math.sin(Math.PI * u)
+    const radFrac = (v - 0.5) * 1.84
     const radialEnv = Math.cos(radFrac * Math.PI * 0.5)
-    const axialEnv = Math.sin(Math.PI * v)
     const rPos = radFrac * rIn * 0.92
     return {
-      x: rPos * 0.7071,
+      x,
       y: -rPos * 0.7071,
-      z: zCavBot + v * cavLen,
+      z: zCenter + rPos * 0.7071,
       intensity: clamp(radialEnv * axialEnv, 0, 1),
     }
   })
@@ -697,21 +850,24 @@ export function buildWaveguideCircularUnit(ctx: SceneBuilderCtx, unit: Resonator
     vertexColors: true,
     opacity: 0.38,
     phaseOffset: 0,
-    pulseScale: [0.02, 0.02, 0.015],
+    pulseScale: [0.015, 0.02, 0.02],
   })
 
   // Dual axial H-field circulation loops on either side of the TE111 transverse E-field plane
   for (const sign of [-1, 1] as const) {
-    const hLoop = new THREE.TorusGeometry(cavLen * 0.28, Math.max(0.18, rIn * 0.055), 16, 48)
-    hLoop.scale(0.65, 1.0, 1.0)
-    hLoop.rotateX(Math.PI / 2)
-    hLoop.rotateZ(Math.PI * 0.25)
+    const hLoop = new THREE.TorusGeometry(
+      cavLen * 0.28,
+      Math.max(Math.min(0.18, rIn * 0.055), rIn * 0.055),
+      16,
+      48,
+    )
+    hLoop.scale(1.0, 0.65, 1.0)
     addFieldPart(ctx, hLoop, {
       color: '#22d3ee',
       opacity: 0.34,
       phaseOffset: Math.PI * 0.5,
       pulseScale: [0.03, 0.03, 0.03],
-      position: [sign * rIn * 0.36, sign * rIn * 0.36, zMid],
+      position: [0, sign * rIn * 0.42, zCenter],
     })
   }
 }
@@ -723,22 +879,26 @@ export function buildWaveguideCircularUnit(ctx: SceneBuilderCtx, unit: Resonator
 export function buildWaveguideSiwUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec): void {
   const palette = resolveConductorPalette(unit.material, true)
   const er = clamp(unit.er ?? 2.2, 1.0, 40)
-  const h = clamp(unit.height_mm ?? 0.787, 0.12, 10)
-  const aSiw = clamp(unit.a_siw_mm ?? 12.4, 2.5, 150)
-  const cavLen = clamp(unit.cavity_length_mm ?? 13.5, 2.5, 200)
-  const dVia = clamp(unit.via_diameter_mm ?? 0.8, 0.15, Math.min(5, aSiw * 0.25))
+  const h = clamp(unit.height_mm ?? 0.787, 0.04, 10)
+  const aSiw = clamp(unit.a_siw_mm ?? 12.4, 0.35, 150)
+  const cavLen = clamp(unit.cavity_length_mm ?? 13.5, 0.35, 200)
+  const dVia = clamp(unit.via_diameter_mm ?? 0.8, 0.05, Math.min(5, aSiw * 0.25))
   const pVia = clamp(unit.via_pitch_mm ?? 1.5, dVia * 1.18, Math.max(dVia * 2, 15))
   const wIris = clamp(unit.iris_width_mm ?? aSiw * 0.44, dVia * 2.2, aSiw * 0.84)
-  const w50 = clamp(unit.feed_width_mm ?? Math.max(0.8, h * 2.4), 0.25, wIris * 0.75)
+  const w50 = clamp(
+    unit.feed_width_mm ?? Math.max(Math.min(0.8, aSiw * 0.15), h * 2.4),
+    Math.min(0.25, wIris * 0.35),
+    wIris * 0.75,
+  )
 
-  const tCu = clamp(h * 0.08, 0.045, 0.12)
-  const lTaper = clamp(cavLen * 0.34, 3.0, 10.0)
-  const lFeed = clamp(cavLen * 0.2, 2.2, 6.5)
+  const tCu = clamp(h * 0.08, Math.min(0.045, h * 0.12), 0.12)
+  const lTaper = clamp(cavLen * 0.34, Math.min(3.0, cavLen * 0.38), 10.0)
+  const lFeed = clamp(cavLen * 0.2, Math.min(2.2, cavLen * 0.24), 6.5)
   const wTaperWide = clamp(wIris * 0.82, w50 * 1.35, aSiw * 0.72)
 
   const siwMetalLenX = cavLen + dVia * 2.6
   const totalBoardLenX = siwMetalLenX + 2 * (lTaper + lFeed)
-  const marginY = Math.max(2.6, dVia * 3.2)
+  const marginY = Math.max(Math.min(2.6, aSiw * 0.28), dVia * 3.2)
   const totalBoardWidY = aSiw + 2 * marginY
 
   const zGndTop = tCu
@@ -761,9 +921,13 @@ export function buildWaveguideSiwUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3
 
   // 2) Top SIW Copper Cladding:
   // Cutaway mode: central inspection window cut out of top cladding so via fence + TE101 field shine
-  const rimWidth = Math.max(dVia * 1.85, 1.35)
   const siwHalfX = 0.5 * siwMetalLenX
   const siwHalfY = 0.5 * aSiw + dVia * 1.35
+  const minHalfSpan = Math.min(siwHalfX, siwHalfY)
+  const rimWidth = Math.min(
+    Math.max(dVia * 1.85, Math.min(1.35, minHalfSpan * 0.35)),
+    minHalfSpan * 0.65,
+  )
 
   const cutCladShape = new THREE.Shape()
   cutCladShape.moveTo(-siwHalfX, -siwHalfY)
@@ -772,8 +936,8 @@ export function buildWaveguideSiwUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3
   cutCladShape.lineTo(-siwHalfX, siwHalfY)
   cutCladShape.closePath()
 
-  const winHalfX = Math.max(0.4, siwHalfX - rimWidth)
-  const winHalfY = Math.max(0.4, siwHalfY - rimWidth)
+  const winHalfX = Math.max(0.04, siwHalfX - rimWidth)
+  const winHalfY = Math.max(0.04, siwHalfY - rimWidth)
   const windowHole = new THREE.Path()
   windowHole.moveTo(-winHalfX, -winHalfY)
   windowHole.lineTo(-winHalfX, winHalfY)
@@ -834,7 +998,7 @@ export function buildWaveguideSiwUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3
     })
 
     // Edge port connector block
-    const blockThick = Math.max(0.7, h * 0.85)
+    const blockThick = Math.max(Math.min(0.7, lFeed * 0.35), h * 0.85)
     addCadPart(
       ctx,
       makeBoxZUp(
@@ -907,28 +1071,29 @@ export function buildWaveguideSiwUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3
     )
   }
 
-  // 5) EM Standing-Wave Field Overlay: Confined TE101 Mode Strictly Inside Via Fence (a_eff)
+  // 5) EM Standing-Wave Field Overlay: Confined TE101 Mode Strictly Inside Substrate [zGndTop, zSubTop] & Via Fence
   const aEff = Math.max(dVia * 1.5, aSiw - (dVia * dVia) / (0.95 * pVia))
   const lEff = Math.max(dVia * 1.5, cavLen - (dVia * dVia) / (0.95 * pVia))
-  const fieldCanopyPeak = Math.max(h * 1.65, aEff * 0.14, 1.1)
 
   const siwTe101Surface = makeStandingWaveSurface(36, 36, (u, v) => {
     const x = (u - 0.5) * (lEff - dVia * 0.7)
     const y = (v - 0.5) * (aEff - dVia * 0.7)
     const env = Math.sin(Math.PI * u) * Math.sin(Math.PI * v)
-    const z = zGndTop + h * 0.35 + fieldCanopyPeak * env
+    // Local Z centered around substrate midplane: [-0.38*h, +0.38*h] -> world [zGndTop + 0.12*h, zGndTop + 0.88*h] < zSubTop
+    const z = (-0.38 + 0.76 * env) * h
     return { x, y, z, intensity: env }
   })
   addFieldPart(ctx, siwTe101Surface, {
     vertexColors: true,
     opacity: 0.52,
     phaseOffset: 0,
-    pulseScale: [0.02, 0.02, 0.045],
+    pulseScale: [0.02, 0.02, 0.04],
+    position: [0, 0, zGndTop + h * 0.5],
   })
 
-  // Confined internal dielectric core glow
+  // Confined internal dielectric core glow strictly inside [zGndTop, zSubTop]
   const siwCore = new THREE.SphereGeometry(1, 28, 20)
-  siwCore.scale(lEff * 0.28, aEff * 0.28, h * 0.48)
+  siwCore.scale(lEff * 0.28, aEff * 0.28, h * 0.4)
   addFieldPart(ctx, siwCore, {
     color: '#fb7185',
     opacity: 0.36,
@@ -937,8 +1102,9 @@ export function buildWaveguideSiwUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3
     position: [0, 0, zGndTop + h * 0.5],
   })
 
-  // Circulating H-field loop confined inside via fence
-  const siwHLoop = new THREE.TorusGeometry(Math.min(lEff, aEff) * 0.32, Math.max(0.08, h * 0.14), 14, 48)
+  // Circulating H-field loop confined strictly inside via fence & dielectric substrate [zGndTop, zSubTop]
+  const siwHLoopTube = Math.min(h * 0.22, Math.max(h * 0.08, h * 0.14))
+  const siwHLoop = new THREE.TorusGeometry(Math.min(lEff, aEff) * 0.32, siwHLoopTube, 14, 48)
   siwHLoop.scale(
     (lEff / Math.max(1e-3, Math.min(lEff, aEff))) * 0.82,
     (aEff / Math.max(1e-3, Math.min(lEff, aEff))) * 0.82,
@@ -949,6 +1115,6 @@ export function buildWaveguideSiwUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3
     opacity: 0.38,
     phaseOffset: Math.PI * 0.5,
     pulseScale: [0.03, 0.03, 0.02],
-    position: [0, 0, zGndTop + h * 0.55],
+    position: [0, 0, zGndTop + h * 0.5],
   })
 }

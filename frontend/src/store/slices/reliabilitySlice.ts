@@ -17,6 +17,7 @@ export interface ReliabilitySliceDeps {
   getTimeDomainInvalidationId: () => number
   nextTimeDomainFetchId: () => number
   isTimeDomainFetchActive: (id: number) => boolean
+  registerInvalidator?: (fn: () => void) => void
 }
 
 export function createReliabilitySlice(
@@ -34,7 +35,21 @@ export function createReliabilitySlice(
   let pwrEpoch = 0
   let thAbort: AbortController | null = null
   let thEpoch = 0
+  let restoreAbort: AbortController | null = null
+  let restoreEpoch = 0
   let activeAnalysisCount = 0
+
+  deps.registerInvalidator?.(() => {
+    tdAbort?.abort()
+    mcAbort?.abort()
+    pwrAbort?.abort()
+    thAbort?.abort()
+    restoreAbort?.abort()
+    mcEpoch += 1
+    pwrEpoch += 1
+    thEpoch += 1
+    restoreEpoch += 1
+  })
 
   const isAbortErr = (err: unknown): boolean =>
     err instanceof DOMException && err.name === 'AbortError'
@@ -114,6 +129,7 @@ export function createReliabilitySlice(
       const controller = new AbortController()
       mcAbort = controller
       const reqEpoch = ++mcEpoch
+      const invalidationAtStart = deps.getTimeDomainInvalidationId()
       const startSig = deps.getTimeDomainSig()
       activeAnalysisCount += 1
       set({ isAnalyzing: true, error: null })
@@ -140,7 +156,12 @@ export function createReliabilitySlice(
           { signal: controller.signal, fallbackError: '蒙特卡洛分析失败', timeoutMs: 120_000 },
         )
         if (!data) throw new Error('蒙特卡洛分析失败')
-        if (controller.signal.aborted || reqEpoch !== mcEpoch || deps.getTimeDomainSig() !== startSig) {
+        if (
+          controller.signal.aborted ||
+          reqEpoch !== mcEpoch ||
+          invalidationAtStart !== deps.getTimeDomainInvalidationId() ||
+          deps.getTimeDomainSig() !== startSig
+        ) {
           return
         }
         set((s) => ({
@@ -171,6 +192,7 @@ export function createReliabilitySlice(
       const controller = new AbortController()
       pwrAbort = controller
       const reqEpoch = ++pwrEpoch
+      const invalidationAtStart = deps.getTimeDomainInvalidationId()
       const startSig = deps.getTimeDomainSig()
       activeAnalysisCount += 1
       set({ isAnalyzing: true, error: null })
@@ -210,7 +232,12 @@ export function createReliabilitySlice(
           { signal: controller.signal, fallbackError: '功率容量分析失败', timeoutMs: 45_000 },
         )
         if (!data) throw new Error('功率容量分析失败')
-        if (controller.signal.aborted || reqEpoch !== pwrEpoch || deps.getTimeDomainSig() !== startSig) {
+        if (
+          controller.signal.aborted ||
+          reqEpoch !== pwrEpoch ||
+          invalidationAtStart !== deps.getTimeDomainInvalidationId() ||
+          deps.getTimeDomainSig() !== startSig
+        ) {
           return
         }
         set((s) => ({
@@ -241,6 +268,7 @@ export function createReliabilitySlice(
       const controller = new AbortController()
       thAbort = controller
       const reqEpoch = ++thEpoch
+      const invalidationAtStart = deps.getTimeDomainInvalidationId()
       const startSig = deps.getTimeDomainSig()
       activeAnalysisCount += 1
       set({ isAnalyzing: true, error: null })
@@ -262,7 +290,12 @@ export function createReliabilitySlice(
           { signal: controller.signal, fallbackError: '热漂移分析失败', timeoutMs: 45_000 },
         )
         if (!data) throw new Error('热漂移分析失败')
-        if (controller.signal.aborted || reqEpoch !== thEpoch || deps.getTimeDomainSig() !== startSig) {
+        if (
+          controller.signal.aborted ||
+          reqEpoch !== thEpoch ||
+          invalidationAtStart !== deps.getTimeDomainInvalidationId() ||
+          deps.getTimeDomainSig() !== startSig
+        ) {
           return
         }
         set((s) => ({
@@ -295,12 +328,24 @@ export function createReliabilitySlice(
     },
 
     restoreTask: async (taskId) => {
+      restoreAbort?.abort()
+      const controller = new AbortController()
+      restoreAbort = controller
+      const myEpoch = ++restoreEpoch
+      const invalidationAtStart = deps.getTimeDomainInvalidationId()
       try {
         const { data: rec } = await getJsonEnvelope<{ id: string; kind: string; result: Record<string, unknown> }>(
           `/api/v1/tasks/${encodeURIComponent(taskId)}`,
-          { timeoutMs: 15_000 },
+          { signal: controller.signal, timeoutMs: 15_000 },
         )
-        if (!rec) return
+        if (
+          controller.signal.aborted ||
+          myEpoch !== restoreEpoch ||
+          invalidationAtStart !== deps.getTimeDomainInvalidationId() ||
+          !rec
+        ) {
+          return
+        }
         if (rec.kind === 'monte_carlo') {
           set((s) => ({
             monteCarlo: { task_id: rec.id, ...rec.result } as unknown as MonteCarloData,
@@ -343,6 +388,7 @@ export function createReliabilitySlice(
           }))
         }
       } catch (err) {
+        if (controller.signal.aborted || isAbortErr(err) || myEpoch !== restoreEpoch) return
         get().notify(
           'error',
           '恢复历史分析任务失败',

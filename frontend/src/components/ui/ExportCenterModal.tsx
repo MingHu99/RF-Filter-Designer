@@ -183,6 +183,13 @@ export function ExportCenterModal() {
     coaxAutoAsmSummary,
     wave3FamilyData,
     emLiveTuneOverrides,
+    staleSynthReason,
+    powerHandling,
+    thermalDrift,
+    monteCarlo,
+    cmeResultData,
+    catSessionData,
+    synthesize,
     exportTouchstone,
     exportProjectJson,
     triggerEmExport,
@@ -204,6 +211,13 @@ export function ExportCenterModal() {
       coaxAutoAsmSummary: s.coaxAutoAsmSummary,
       wave3FamilyData: s.wave3FamilyData,
       emLiveTuneOverrides: s.emLiveTuneOverrides,
+      staleSynthReason: s.staleStages.synth,
+      powerHandling: s.powerHandling,
+      thermalDrift: s.thermalDrift,
+      monteCarlo: s.monteCarlo,
+      cmeResultData: s.cmeResultData,
+      catSessionData: s.catSessionData,
+      synthesize: s.synthesize,
       exportTouchstone: s.exportTouchstone,
       exportProjectJson: s.exportProjectJson,
       triggerEmExport: s.triggerEmExport,
@@ -507,6 +521,32 @@ export function ExportCenterModal() {
     emLiveTuneOverrides,
   ])
 
+  const reportReliabilitySummary = useMemo<Record<string, string> | undefined>(() => {
+    const out: Record<string, string> = {}
+    if (monteCarlo) {
+      out['蒙特卡洛统计良率'] = `${monteCarlo.yield_pct.toFixed(1)}% (${monteCarlo.passed_count}/${monteCarlo.num_samples})`
+    }
+    if (powerHandling && typeof powerHandling.estimated_air_breakdown_power_w === 'number') {
+      const safeCw = Math.max(1, Math.round(powerHandling.estimated_air_breakdown_power_w * 0.25))
+      out['安全连续波功率 (CW, 6dB 降额)'] = `${safeCw} W（瓶颈腔 ${powerHandling.bottleneck_resonator}）`
+    }
+    if (thermalDrift) {
+      out['温漂频偏 / 通带 RL'] = `${thermalDrift.freq_shift_mhz >= 0 ? '+' : ''}${thermalDrift.freq_shift_mhz.toFixed(2)} MHz (ΔT=${thermalDrift.delta_temp_c}°C) · RL ${thermalDrift.shifted_passband_rl_db.toFixed(1)} dB`
+    }
+    return Object.keys(out).length > 0 ? out : undefined
+  }, [monteCarlo, powerHandling, thermalDrift])
+
+  const reportBenchSummary = useMemo<Record<string, string> | undefined>(() => {
+    const out: Record<string, string> = {}
+    if (cmeResultData && typeof cmeResultData.complex_rmse === 'number') {
+      out['CME 复数拟合 RMSE'] = `${Number(cmeResultData.complex_rmse).toFixed(4)}${cmeResultData.converged ? ' (已收敛)' : ''}`
+    }
+    if (catSessionData && typeof catSessionData.current_passband_rl_db === 'number') {
+      out['CAT 调谐步数 / 当前 RL'] = `Step ${Number(catSessionData.step ?? 0)} · ${Number(catSessionData.current_passband_rl_db).toFixed(2)} dB`
+    }
+    return Object.keys(out).length > 0 ? out : undefined
+  }, [cmeResultData, catSessionData])
+
   if (!open) return null
 
   const passCount = readiness.checks.filter((c) => c.ok).length
@@ -581,6 +621,8 @@ export function ExportCenterModal() {
           s11_db: isLpfKind ? undefined : (response?.s11_db ?? undefined),
           s21_db: isLpfKind ? undefined : (response?.s21_db ?? undefined),
           extra_checks: readiness.checks,
+          reliability_summary: reportReliabilitySummary,
+          bench_summary: reportBenchSummary,
           response_mode: 'zip',
         },
         { signal: ctrl.signal, timeoutMs: 90_000, fallbackError: 'Release Pack 打包失败' },
@@ -624,6 +666,8 @@ export function ExportCenterModal() {
           s21_db: isLpfKind ? undefined : (response?.s21_db ?? undefined),
           group_delay_ns: isLpfKind ? undefined : (response?.group_delay_ns ?? undefined),
           readiness_checks: readiness.checks,
+          reliability_summary: reportReliabilitySummary,
+          bench_summary: reportBenchSummary,
           geometry_payload: deliveryGeometry ?? undefined,
           geometry_summary: circular
             ? {
@@ -752,8 +796,8 @@ export function ExportCenterModal() {
     setTouchstoneBusy(true)
     setPackErr(null)
     try {
-      await exportTouchstone()
-      if (mountedRef.current) {
+      const ok = await exportTouchstone()
+      if (ok && mountedRef.current) {
         setOpen(false)
       }
     } finally {
@@ -918,7 +962,20 @@ export function ExportCenterModal() {
             </div>
           )}
           {!hasExportSource && (
-            <div className="rf-banner">请先综合当前指标的耦合矩阵，再导出图纸和交付包。</div>
+            <div className="rf-banner flex flex-wrap items-center justify-between gap-2">
+              <span>
+                {staleSynthReason
+                  ? `当前指标已变更（${staleSynthReason}），请重新综合后再导出图纸和交付包。`
+                  : '请先综合当前指标的耦合矩阵，再导出图纸和交付包。'}
+              </span>
+              <button
+                type="button"
+                onClick={() => void synthesize()}
+                className="rf-btn sm pri shrink-0"
+              >
+                立即重新综合
+              </button>
+            </div>
           )}
           {preview?.source === geometry && preview.error && <div className="rf-banner bad">{preview.error}</div>}
           {packErr && <div className="rf-banner bad">{packErr}</div>}

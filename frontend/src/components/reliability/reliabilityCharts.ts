@@ -116,14 +116,14 @@ export function buildPowerHandlingOption(powerHandling: PowerHandlingData | null
         name: 'Peak Voltage (Norm)',
         type: 'bar',
         yAxisIndex: 0,
-        data: powerHandling.peak_voltage_norm.map((v) => Number(v.toFixed(3))),
+        data: powerHandling.peak_voltage_norm.map((v) => (Number.isFinite(v) ? Number(v.toFixed(3)) : 0)),
         itemStyle: { color: '#22d3ee', borderRadius: [4, 4, 0, 0] },
       },
       {
         name: 'Peak Stored Energy (nJ/W)',
         type: 'line',
         yAxisIndex: 1,
-        data: powerHandling.peak_energy_nj_per_w.map((v) => Number(v.toFixed(3))),
+        data: powerHandling.peak_energy_nj_per_w.map((v) => (Number.isFinite(v) ? Number(v.toFixed(3)) : 0)),
         lineStyle: { color: '#fbbf24', width: 2 },
         itemStyle: { color: '#fbbf24' },
       },
@@ -133,7 +133,14 @@ export function buildPowerHandlingOption(powerHandling: PowerHandlingData | null
 
 export function buildThermalDriftOption(thermalDrift: ThermalDriftData | null): EChartsOption {
   if (!thermalDrift) return {}
-  const zip = (f: number[], y: number[]) => f.map((x, i) => [x, y[i]])
+  const zip = (f: number[], y: number[]) => {
+    const n = Math.min(f.length, y.length)
+    const pts: [number, number][] = []
+    for (let i = 0; i < n; i += 1) {
+      if (Number.isFinite(f[i]) && Number.isFinite(y[i])) pts.push([f[i], y[i]])
+    }
+    return pts
+  }
   return {
     backgroundColor: 'transparent',
     tooltip: {
@@ -196,8 +203,16 @@ export function buildThermalDriftOption(thermalDrift: ThermalDriftData | null): 
 
 export function buildTdrOption(timeDomain: TimeDomainData | null): EChartsOption {
   if (!timeDomain) return {}
-  const zip = (y: number[]) =>
-    timeDomain.time_ns.map((t, i) => [Number(t.toFixed(2)), Number(y[i].toFixed(2))])
+  const zip = (y: number[]) => {
+    const n = Math.min(timeDomain.time_ns.length, y.length)
+    const pts: [number, number][] = []
+    for (let i = 0; i < n; i += 1) {
+      if (Number.isFinite(timeDomain.time_ns[i]) && Number.isFinite(y[i])) {
+        pts.push([Number(timeDomain.time_ns[i].toFixed(2)), Number(y[i].toFixed(2))])
+      }
+    }
+    return pts
+  }
   return {
     animation: false,
     backgroundColor: 'transparent',

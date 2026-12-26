@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -32,10 +33,11 @@ from app.core.synth import synthesize_coupling_matrix
 
 @dataclass(frozen=True)
 class StopbandConstraint:
-    """Single stopband rejection requirement in MHz / dB."""
+    """Single point or interval stopband rejection requirement in MHz / dB."""
 
     freq_mhz: float
     min_atten_db: float
+    freq_end_mhz: float | None = None
 
 
 def _validate_finite_pos(name: str, val: float) -> float:
@@ -81,9 +83,17 @@ def _evaluate_candidate(
     except Exception:  # noqa: BLE001
         return None
 
-    # Evaluate exact S21 at each requested stopband frequency (deduplicated & sorted for simulator contract)
-    stop_freqs = np.array([c.freq_mhz for c, _ in constraints], dtype=np.float64)
-    unique_stop_freqs, inv_idx = np.unique(stop_freqs, return_inverse=True)
+    # Evaluate exact S21 at each requested stopband point or dense interval (catching rebound lobes)
+    sample_freqs: list[float] = []
+    slices: list[tuple[int, int]] = []
+    for c, _ in constraints:
+        start_i = len(sample_freqs)
+        if c.freq_end_mhz is not None and c.freq_end_mhz > c.freq_mhz:
+            sample_freqs.extend(np.linspace(c.freq_mhz, c.freq_end_mhz, 11, dtype=np.float64).tolist())
+        else:
+            sample_freqs.append(c.freq_mhz)
+        slices.append((start_i, len(sample_freqs)))
+    unique_stop_freqs, inv_idx = np.unique(np.asarray(sample_freqs, dtype=np.float64), return_inverse=True)
     sim_stop = simulate_coupling_matrix(
         synth.matrix,
         center_freq_mhz=center_freq_mhz,
@@ -94,8 +104,9 @@ def _evaluate_candidate(
     stop_checks: list[dict[str, Any]] = []
     worst_margin_db = float("inf")
     stop_all_met = True
-    for idx, (c, omega_s) in enumerate(constraints):
-        achieved_atten = float(-sim_stop.s21_db[int(inv_idx[idx])])
+    for idx, ((c, omega_s), (s_i, e_i)) in enumerate(zip(constraints, slices, strict=True)):
+        seg_s21 = sim_stop.s21_db[inv_idx[s_i:e_i]]
+        achieved_atten = float(-np.max(seg_s21))
         margin = achieved_atten - c.min_atten_db
         # Strict floating-point tolerance only (no -0.15 dB slack that fabricates order savings)
         passed = margin >= -1e-3
@@ -103,16 +114,17 @@ def _evaluate_candidate(
             stop_all_met = False
         if margin < worst_margin_db:
             worst_margin_db = margin
-        stop_checks.append(
-            {
-                "freq_mhz": round(c.freq_mhz, 3),
-                "omega_norm": round(omega_s, 4),
-                "required_atten_db": round(c.min_atten_db, 2),
-                "achieved_atten_db": round(achieved_atten, 2),
-                "margin_db": round(margin, 2),
-                "passed": passed,
-            }
-        )
+        check_row: dict[str, Any] = {
+            "freq_mhz": round(c.freq_mhz, 3),
+            "omega_norm": round(omega_s, 4),
+            "required_atten_db": round(c.min_atten_db, 2),
+            "achieved_atten_db": round(achieved_atten, 2),
+            "margin_db": round(margin, 2),
+            "passed": passed,
+        }
+        if c.freq_end_mhz is not None and c.freq_end_mhz > c.freq_mhz:
+            check_row["freq_end_mhz"] = round(c.freq_end_mhz, 3)
+        stop_checks.append(check_row)
 
     # Evaluate passband RL, IL, and group-delay variation on EXACT geometric bandpass edges Omega in [-1, +1]
     pb_omega = np.linspace(-1.0, 1.0, 121)
@@ -179,6 +191,7 @@ def recommend_filter_spec(
     unloaded_q: float | None = None,
     max_order: int = 10,
     allow_transmission_zeros: bool = True,
+    deadline_s: float = 15.0,
 ) -> dict[str, Any]:
     """Recommend minimal-order topology, transmission zeros, and GD equalization from RF specs."""
     f0 = _validate_finite_pos("center_freq_mhz", center_freq_mhz)
@@ -203,19 +216,33 @@ def recommend_filter_spec(
         if isinstance(item, StopbandConstraint):
             sc = item
         elif isinstance(item, dict):
+            f_end_raw = item.get("freq_end_mhz")
+            f_end = _validate_finite_pos(f"stopband_specs[{idx}].freq_end_mhz", f_end_raw) if f_end_raw is not None else None
             sc = StopbandConstraint(
                 freq_mhz=_validate_finite_pos(f"stopband_specs[{idx}].freq_mhz", item["freq_mhz"]),
                 min_atten_db=_validate_finite_pos(f"stopband_specs[{idx}].min_atten_db", item["min_atten_db"]),
+                freq_end_mhz=f_end,
             )
         else:
             raise ValueError(f"Invalid stopband_specs[{idx}] entry: {item!r}")
         if sc.min_atten_db > 140.0:
             raise ValueError(f"stopband_specs[{idx}].min_atten_db ({sc.min_atten_db}) exceeds 140 dB limit.")
-        omega_s = float(bandpass_to_lowpass_omega(np.array([sc.freq_mhz]), f0, bw)[0])
-        if abs(omega_s) <= 1.02:
+        omega_start = float(bandpass_to_lowpass_omega(np.array([sc.freq_mhz]), f0, bw)[0])
+        if abs(omega_start) <= 1.02:
             raise ValueError(
-                f"Stopband frequency {sc.freq_mhz} MHz (|Omega|={abs(omega_s):.3f}) lies inside the passband."
+                f"Stopband frequency {sc.freq_mhz} MHz (|Omega|={abs(omega_start):.3f}) lies inside the passband."
             )
+        omega_s = omega_start
+        if sc.freq_end_mhz is not None:
+            if sc.freq_end_mhz <= sc.freq_mhz:
+                raise ValueError(f"stopband_specs[{idx}].freq_end_mhz must exceed freq_mhz.")
+            omega_end = float(bandpass_to_lowpass_omega(np.array([sc.freq_end_mhz]), f0, bw)[0])
+            if abs(omega_end) <= 1.02 or (omega_start * omega_end <= 0.0):
+                raise ValueError(
+                    f"Stopband interval [{sc.freq_mhz}, {sc.freq_end_mhz}] MHz intersects the passband."
+                )
+            # Dominant edge of interval is the one closest to the passband
+            omega_s = omega_start if abs(omega_start) <= abs(omega_end) else omega_end
         parsed.append((sc, omega_s))
 
     cheb_orders = [_chebyshev_min_order_for_point(abs(w), c.min_atten_db, rl) for c, w in parsed]
@@ -234,8 +261,11 @@ def recommend_filter_spec(
 
     evaluated: list[dict[str, Any]] = []
     seen_keys: set[tuple[int, str, tuple[tuple[float, float], ...]]] = set()
+    t_deadline = time.monotonic() + max(1.0, float(deadline_s))
 
     def _try_add(order: int, topo: str, tzs: list[complex], rationale: str) -> None:
+        if evaluated and time.monotonic() > t_deadline:
+            return
         key = (order, topo, tuple((round(z.real, 3), round(z.imag, 3)) for z in tzs))
         if key in seen_keys:
             return
@@ -255,8 +285,10 @@ def recommend_filter_spec(
         if cand is not None:
             evaluated.append(cand)
 
-    # Search orders 2..max_n systematically
+    # Search orders 2..max_n systematically (with deadline guard against N=14..16 stalls)
     for n in range(2, max_n + 1):
+        if evaluated and time.monotonic() > t_deadline:
+            break
         # 1. Pure all-pole Chebyshev inline
         _try_add(n, "inline", [], f"N={n} 全极点切比雪夫直连（无交叉耦合，结构最简、易于装配调谐）")
 
@@ -301,6 +333,17 @@ def recommend_filter_spec(
                     [-1j * w_sym, 1j * w_sym],
                     f"N={n} 级联四元组 CQ（对称双零点 ±j{w_sym:.2f}，大幅提升带外抑制斜率）",
                 )
+
+        # 3b. Quadruple attenuation poles (N >= 6) for wide/steep dual-sided stopband masks
+        if n >= 6 and (dominant_lo is not None or dominant_hi is not None):
+            w_inner = abs(_place_j_tz(dominant_all[1]))
+            w_outer = round(min(4.5, max(w_inner + 0.35, w_inner * 1.42)), 3)
+            _try_add(
+                n,
+                "folded",
+                [-1j * w_outer, -1j * w_inner, 1j * w_inner, 1j * w_outer],
+                f"N={n} 四零点折叠 Folded（±j{w_inner:.2f}, ±j{w_outer:.2f}，压制宽阻带反弹瓣）",
+            )
 
         # 4. Real-axis group-delay equalization pair ±sigma (true linear-phase sweet spot ~1.0..1.55)
         if max_gd_variation_ns is not None and n >= 4:

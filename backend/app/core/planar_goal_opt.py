@@ -382,6 +382,7 @@ def _evaluate_bpf_candidate(
         "rejs": rejs,
         "worst_margin": worst_margin,
         "all_met": all_met and rl_ok,
+        "rl_ok": rl_ok,
         "inband_rl_db": inband_rl,
     }
 
@@ -651,7 +652,7 @@ def _build_bpf_goal_opt(
         "mode": "bpf",
         "filter_kind": filter_kind,
         "all_goals_met": bool(winner["all_met"]),
-        "passband_rl_met": bool(float(winner["inband_rl_db"]) >= return_loss_db - 0.5),
+        "passband_rl_met": bool(winner["rl_ok"]),
         "supports_tz": supports_tz,
         "before_inband_rl_db": round(before_rl, 2),
         "after_inband_rl_db": round(float(winner["inband_rl_db"]), 2),

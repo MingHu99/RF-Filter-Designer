@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, Flame, Loader2, Play, ShieldAlert, Thermometer, X } from 'lucide-react'
 import { postJsonEnvelope } from '../../lib/apiClient'
 import {
+  isPcbOrSiwFilterKind,
   isPlanarLpfKind,
   resolveEffectivePlanarFreqs,
 } from '../../lib/payloads/planarAndWaveguidePayload'
@@ -22,6 +23,7 @@ interface PcbRelData {
       preset_id: string
       name: string
       er: number
+      tan_d?: number
       tcdk_ppm_per_c: number
       total_drift_mhz: number
       drift_pct_of_bw: number
@@ -67,6 +69,9 @@ export function PcbReliabilitySection({ defaultExpanded = false }: { defaultExpa
   const cfg = useFilterStore((s) => s.cavityConfig)
   const activeMatrix = useFilterStore((s) => s.activeMatrix)
   const goldenResult = useFilterStore((s) => s.goldenResult)
+  const setCavityConfig = useFilterStore((s) => s.setCavityConfig)
+  const clearStageStale = useFilterStore((s) => s.clearStageStale)
+  const notify = useFilterStore((s) => s.notify)
 
   const [etchTolUm, setEtchTolUm] = useState(15)
   const [drillTolUm, setDrillTolUm] = useState(25)
@@ -142,7 +147,7 @@ export function PcbReliabilitySection({ defaultExpanded = false }: { defaultExpa
     mat,
   ])
 
-  if (cfg.filterKind === 'coaxial_cavity' || cfg.filterKind === 'waveguide_iris') return null
+  if (!isPcbOrSiwFilterKind(cfg.filterKind)) return null
 
   const { centerFreqMhz: effFreqMhz, bandwidthMhz: effBwMhz } = resolveEffectivePlanarFreqs(
     spec,
@@ -222,6 +227,7 @@ export function PcbReliabilitySection({ defaultExpanded = false }: { defaultExpa
       if (controller.signal.aborted || reqEpoch !== epochRef.current) return
       setData(resData)
       setLastRunTolSig(runTolSig)
+      clearStageStale('analysis')
     } catch (e) {
       if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
       if (reqEpoch !== epochRef.current) return
@@ -349,9 +355,36 @@ export function PcbReliabilitySection({ defaultExpanded = false }: { defaultExpa
               </div>
             </div>
             {data.thermal_drift.alternatives.length > 0 && (
-              <div className="text-[10px] pt-1 border-t" style={{ borderColor: 'var(--ln)', color: 'var(--t2)' }}>
-                低漂移推荐板材: <b style={{ color: 'var(--t0)' }}>{data.thermal_drift.alternatives[0].name}</b> (
-                {data.thermal_drift.alternatives[0].total_drift_mhz} MHz)
+              <div
+                className="text-[10px] pt-1.5 border-t flex flex-wrap items-center justify-between gap-1.5"
+                style={{ borderColor: 'var(--ln)', color: 'var(--t2)' }}
+              >
+                <span>
+                  低漂移推荐板材: <b style={{ color: 'var(--t0)' }}>{data.thermal_drift.alternatives[0].name}</b> (
+                  {data.thermal_drift.alternatives[0].total_drift_mhz} MHz)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const alt = data.thermal_drift.alternatives[0]
+                    setCavityConfig({
+                      substratePreset: alt.preset_id,
+                      substrateEr: alt.er,
+                      ...(typeof alt.tan_d === 'number' && Number.isFinite(alt.tan_d) && alt.tan_d > 0
+                        ? { substrateTanD: alt.tan_d }
+                        : {}),
+                    })
+                    notify(
+                      'success',
+                      `已切换基板为 ${alt.name} (εr=${alt.er}${typeof alt.tan_d === 'number' ? `, tanδ=${alt.tan_d}` : ''})`,
+                      '阶段 ② 物理尺寸与阶段 ⑤ 可靠性将自动同步该低漂移板材',
+                    )
+                  }}
+                  className="rf-btn sm acc shrink-0"
+                  title="一键将推荐低漂移高频板材写回阶段 ②"
+                >
+                  应用至阶段②
+                </button>
               </div>
             )}
           </div>

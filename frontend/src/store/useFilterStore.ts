@@ -17,6 +17,7 @@ import {
   SingleFlightCoalescer,
   type PlanarAsmConvergedState,
 } from '../lib/requestEpoch'
+import { isTauriRuntime, refreshTauriBackendConfig } from '../lib/apiBase'
 import { postJsonEnvelope } from '../lib/apiClient'
 import { waitForBackendHealth } from '../lib/backendRetry'
 import { downloadTextBlob } from '../lib/download'
@@ -432,6 +433,7 @@ export interface FilterWorkbenchState {
   synthesizedBaseline: CouplingMatrixResult | null
   goldenResult: CouplingMatrixResult | null
   activeMatrix: number[][] | null
+  customTopologyMask: boolean[][] | null
   polynomials: PolynomialSummary | null
   response: FrequencyResponse | null
   diagnostics: Diagnostics | null
@@ -516,7 +518,8 @@ export interface FilterWorkbenchState {
   error: string | null
 
   // Lifecycle & setters
-  init: () => Promise<void>
+  init: (opts?: { preserveExistingState?: boolean }) => Promise<void>
+  reconnectBackend: () => Promise<void>
   setSpec: (patch: Partial<FilterSpec>) => void
   setPredistortQu: (qu: number | null) => void
   setSpanFactor: (sf: number) => void
@@ -601,6 +604,7 @@ export interface FilterWorkbenchState {
 
   // Core synthesis & live tuning
   synthesize: () => Promise<boolean>
+  synthesizeCustomTopology: (mask: boolean[][]) => Promise<boolean>
   transformActiveTopology: (target: TopologyKind, signNodes?: number[]) => Promise<void>
   updateMatrixCell: (row: number, col: number, value: number, pushHistory?: boolean) => void
   replaceActiveMatrix: (matrix: number[][]) => { ok: boolean; error?: string }
@@ -613,7 +617,7 @@ export interface FilterWorkbenchState {
   // Snapshots & project I/O
   addSnapshot: (label?: string) => void
   removeSnapshot: (id: string) => void
-  exportTouchstone: () => Promise<void>
+  exportTouchstone: () => Promise<boolean>
   exportProjectJson: () => void
   importProjectJson: (jsonText: string) => Promise<boolean>
   setEmCncTolData: (data: Record<string, unknown> | null) => void
@@ -688,6 +692,12 @@ function createFilterStore() {
     }
   })
 
+  let reliabilityInvalidator: (() => void) | null = null
+  const invalidateReliabilityAnalyses = () => {
+    timeDomainInvalidationId += 1
+    reliabilityInvalidator?.()
+  }
+
   const getTimeDomainSig = () => {
     const s = get()
     return JSON.stringify([
@@ -698,6 +708,17 @@ function createFilterStore() {
       s.spec.unloaded_q,
       s.numPoints,
       s.spanFactor,
+      s.projectImportNonce,
+      s.cavityConfig.filterKind,
+      s.cavityConfig.material,
+      s.cavityConfig.resonatorMaterial,
+      s.cavityConfig.cavityWidthMm,
+      s.cavityConfig.cavityHeightMm,
+      s.cavityConfig.rodDiameterMm,
+      s.cavityConfig.substratePreset,
+      s.cavityConfig.substrateEr,
+      s.cavityConfig.substrateHeightMm,
+      s.masks.map((m) => [m.parameter, m.f_start_mhz, m.f_stop_mhz, m.limit_db, m.comparator]),
     ])
   }
 
@@ -750,6 +771,7 @@ function createFilterStore() {
     synthesizedBaseline: null,
     goldenResult: null,
     activeMatrix: null,
+    customTopologyMask: null,
     polynomials: null,
     response: null,
     diagnostics: null,
@@ -857,7 +879,27 @@ function createFilterStore() {
     predistortQu: null,
     error: null,
 
-    init: async () => {
+    init: async (opts) => {
+      const tauriMode = isTauriRuntime()
+      try {
+        if (tauriMode) {
+          await refreshTauriBackendConfig()
+        }
+        const { health, benchmarks } = await waitForBackendHealth(fetch, {
+          maxAttempts: tauriMode ? 24 : 8,
+          initialDelayMs: 250,
+          maxDelayMs: 1500,
+        })
+        if (health) set({ health: health as HealthResponse, error: null })
+        if (benchmarks) set({ benchmarks: benchmarks as BenchmarkCase[] })
+      } catch {
+        const msg = '无法连接后端引擎 (127.0.0.1:8000)，请点击底部状态栏「重连后端」或检查本地服务。'
+        set({ error: msg })
+        get().notify('error', msg)
+        return
+      }
+
+      // Connect real-time tuning WS AFTER backend health handshake succeeds (avoids cold-start socket races)
       tuneWsClient.connect({
         onStatus: (connected) => set({ wsConnected: connected }),
         onPong: (rttMs) => set({ wsLatencyMs: rttMs }),
@@ -874,30 +916,54 @@ function createFilterStore() {
           set({ error: detail })
           get().notify('error', detail)
         },
+        onSendDropped: (droppedReq) => {
+          if (droppedReq.req_epoch !== undefined && !simEpoch.isCurrent(droppedReq.req_epoch)) {
+            return
+          }
+          httpFallbackSimCoalescer.schedule({
+            epoch: droppedReq.req_epoch ?? simEpoch.next(),
+            body: {
+              matrix: droppedReq.matrix,
+              filter_type: droppedReq.filter_type,
+              center_freq_mhz: droppedReq.center_freq_mhz,
+              bandwidth_mhz: droppedReq.bandwidth_mhz,
+              num_points: droppedReq.num_points,
+              span_factor: droppedReq.span_factor,
+              unloaded_q: droppedReq.unloaded_q,
+            },
+          })
+        },
       })
 
-      try {
-        const { health, benchmarks } = await waitForBackendHealth(fetch, {
-          maxAttempts: 8,
-          initialDelayMs: 250,
-          maxDelayMs: 1500,
-        })
-        if (health) set({ health: health as HealthResponse })
-        if (benchmarks) set({ benchmarks: benchmarks as BenchmarkCase[] })
-      } catch {
-        const msg = '无法连接后端引擎 (127.0.0.1:8000)，请先运行 dev.ps1 或启动 uvicorn。'
-        set({ error: msg })
-        get().notify('error', msg)
-        return
+      const preserveState = Boolean(
+        opts?.preserveExistingState &&
+          (get().activeMatrix !== null || isPlanarLpfKind(get().cavityConfig.filterKind)),
+      )
+      if (preserveState) {
+        await Promise.all([get().loadRecentTasks(), get().fetchManagedProjects()])
+        const mat = get().activeMatrix
+        if (mat) {
+          triggerLiveSim(mat)
+        }
+      } else {
+        await Promise.all([
+          get().synthesize(),
+          get().loadRecentTasks(),
+          get().fetchManagedProjects(),
+        ])
       }
+    },
 
-      await get().synthesize()
-      await get().loadRecentTasks()
-      await get().fetchManagedProjects()
+    reconnectBackend: async () => {
+      set({ error: null })
+      tuneWsClient.disconnect()
+      await refreshTauriBackendConfig()
+      await get().init({ preserveExistingState: true })
     },
 
     setSpec: (patch) => {
       synthEpoch.invalidate()
+      invalidateReliabilityAnalyses()
       set((s) => ({
         isSynthesizing: false,
         spec: { ...s.spec, ...patch },
@@ -918,6 +984,10 @@ function createFilterStore() {
               activeTimelineId: null,
             }
           : {}),
+        monteCarlo: null,
+        powerHandling: null,
+        thermalDrift: null,
+        emCncTolData: null,
         planarAsmConverged: null,
         hydratedCaches: { unitSim: false, tapSweep: false, sceneData: false },
       }))
@@ -935,10 +1005,22 @@ function createFilterStore() {
           synth: '有损预失真配置已变更',
           em: '有损预失真配置已变更',
           hfss: '有损预失真配置已变更',
+          debug: '有损预失真配置已变更',
+          analysis: '有损预失真配置已变更',
         },
       }))
     },
-    setSpanFactor: (sf) => set({ spanFactor: sf }),
+    setSpanFactor: (sf) => {
+      set({ spanFactor: sf })
+      const st = get()
+      if (st.activeMatrix) {
+        triggerLiveSim(st.activeMatrix)
+      } else {
+        set((s) => ({
+          staleStages: { ...s.staleStages, synth: '扫频倍数 Span 已调整' },
+        }))
+      }
+    },
     setActiveStage: (stage) =>
       set((s) => ({
         activeStage: stage,
@@ -1036,7 +1118,17 @@ function createFilterStore() {
     clearCmeAppliedIndices: () => set({ cmeAppliedIndices: [] }),
     setCmeRecommendedDepths: (depths) => set({ cmeRecommendedDepths: depths }),
     setHoveredResonatorIdx: (idx) => set({ hoveredResonatorIdx: idx }),
-    setCoTuneSplitOpen: (open) =>
+    setCoTuneSplitOpen: (open) => {
+      const cur = get()
+      if (
+        open &&
+        cur.cavityConfig.filterKind === 'waveguide_iris' &&
+        cur.cavityConfig.waveguideMode === 'circular'
+      ) {
+        set({ coTuneSplitOpen: false })
+        cur.notify('info', '圆波导 TE111 暂不支持分屏联调', '请直接在阶段 ④ 实测/CAT 全屏界面进行诊断')
+        return
+      }
       set((s) => ({
         coTuneSplitOpen: open,
         ...(open
@@ -1051,7 +1143,8 @@ function createFilterStore() {
           : {
               hfssDrawerOpen: false,
             }),
-      })),
+      }))
+    },
     toggleZenFocusMode: () => set((s) => ({ zenFocusMode: !s.zenFocusMode, specPeekOpen: false })),
     setZenFocusMode: (enabled) => set({ zenFocusMode: enabled, specPeekOpen: false }),
     setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
@@ -1163,12 +1256,19 @@ function createFilterStore() {
         }
         const changed = changedKeys.length > 0
         const effDestructive = Boolean(destructiveChange && !opts?.preserveEmState)
+        if (effDestructive) {
+          invalidateReliabilityAnalyses()
+        }
         return {
           cavityConfig: next,
+          ...(changed && !opts?.preserveEmState ? { emCncTolData: null } : {}),
           ...(effDestructive
             ? {
                 emCalData: null,
                 emSmData: null,
+                monteCarlo: null,
+                powerHandling: null,
+                thermalDrift: null,
                 planarAsmConverged: null,
                 emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
                 cmeAppliedIndices: [],
@@ -1211,6 +1311,10 @@ function createFilterStore() {
         cavityConfig: buildResetCavityConfigFromSpec(s.cavityConfig, s.spec),
         emCalData: null,
         emSmData: null,
+        emCncTolData: null,
+        monteCarlo: null,
+        powerHandling: null,
+        thermalDrift: null,
         planarAsmConverged: null,
         coaxAutoAsmSummary: null,
         emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
@@ -1264,7 +1368,14 @@ function createFilterStore() {
             ? {
                 cavityConfig: clamped.next,
                 planarAsmConverged: null,
+                emSceneData: null,
                 hydratedCaches: { ...s.hydratedCaches, sceneData: false },
+                staleStages: {
+                  ...s.staleStages,
+                  em: '工艺结构族已切换',
+                  hfss: '工艺结构族已切换',
+                  analysis: '工艺结构族已切换',
+                },
               }
             : {}),
           activeStage: 'em',
@@ -1359,39 +1470,57 @@ function createFilterStore() {
         },
       })),
     clearEmLiveTuneOverrides: () =>
-      set({ emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES }, cmeAppliedIndices: [] }),
+      set((s) => ({
+        emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+        cmeAppliedIndices: [],
+        cmeRecommendedDepths: {},
+        staleStages: {
+          ...s.staleStages,
+          hfss: '活调覆盖已重置，待同步 HFSS',
+          debug: '活调覆盖已重置，待重新求解 S2P',
+        },
+      })),
     consumeHydratedCache: (key) =>
       set((s) => ({
         hydratedCaches: { ...s.hydratedCaches, [key]: false },
       })),
 
-    addMask: (rule) =>
+    addMask: (rule) => {
+      invalidateReliabilityAnalyses()
       set((s) => ({
         masks: [...s.masks, { ...rule, id: `mask-${Date.now()}` }],
         masksCustomized: true,
-      })),
+      }))
+    },
 
-    updateMask: (id, rule) =>
+    updateMask: (id, rule) => {
+      invalidateReliabilityAnalyses()
       set((s) => ({
         masks: s.masks.map((m) => (m.id === id ? { ...rule, id } : m)),
         masksCustomized: true,
-      })),
+      }))
+    },
 
-    removeMask: (id) =>
+    removeMask: (id) => {
+      invalidateReliabilityAnalyses()
       set((s) => ({
         masks: s.masks.filter((m) => m.id !== id),
         masksCustomized: true,
-      })),
+      }))
+    },
 
-    rebuildDefaultMasks: () =>
+    rebuildDefaultMasks: () => {
+      invalidateReliabilityAnalyses()
       set((s) => ({
         masks: deriveDefaultMasks(s.spec),
         masksCustomized: false,
-      })),
+      }))
+    },
 
     loadBenchmark: async (id) => {
       const found = get().benchmarks.find((b) => b.id === id)
       if (!found) return
+      invalidateReliabilityAnalyses()
       const nextSpec: FilterSpec = {
         ...DEFAULT_SPEC,
         ...found.spec,
@@ -1400,6 +1529,7 @@ function createFilterStore() {
       }
       set({
         currentProjectId: null,
+        customTopologyMask: null,
         spec: nextSpec,
         masks: deriveDefaultMasks(nextSpec),
         masksCustomized: false,
@@ -1428,6 +1558,7 @@ function createFilterStore() {
         monteCarlo: null,
         powerHandling: null,
         thermalDrift: null,
+        plotMarkers: [],
         wave3FamilyData: { ...EMPTY_WAVE3_FAMILY_DATA },
         hydratedCaches: { unitSim: false, tapSweep: false, sceneData: false },
         staleStages: { ...EMPTY_STALE_STAGES },
@@ -1436,7 +1567,18 @@ function createFilterStore() {
     },
 
     synthesize: async () => {
-      const preflight = validateSynthSpecPreflight(get().spec)
+      const st0 = get()
+      if (st0.spec.topology === 'custom') {
+        const expectedDim = st0.spec.order + 2
+        if (st0.customTopologyMask && st0.customTopologyMask.length === expectedDim) {
+          return st0.synthesizeCustomTopology(st0.customTopologyMask)
+        }
+        const msg = '当前为自定义稀疏拓扑，请先在右侧「自定义稀疏掩码」按新阶数生成掩码，或切换标准拓扑后再重新综合。'
+        set({ error: msg, isSynthesizing: false })
+        st0.notify('warning', '无法执行综合：缺少匹配阶数的自定义掩码', msg)
+        return false
+      }
+      const preflight = validateSynthSpecPreflight(st0.spec)
       if (preflight) {
         set({ error: preflight.message, isSynthesizing: false })
         get().notify('error', '无法执行综合：指标与拓扑约束冲突', preflight.message)
@@ -1500,6 +1642,10 @@ function createFilterStore() {
           polynomials: data.polynomials,
           response: data.response,
           timeDomain: null,
+          monteCarlo: null,
+          powerHandling: null,
+          thermalDrift: null,
+          emCncTolData: null,
           diagnostics: envDiag,
           lastSimMs: envDiag.elapsed_ms,
           history: [{ matrix: cloneMatrix(mat), golden }],
@@ -1512,6 +1658,7 @@ function createFilterStore() {
             ? {
                 emSmData: null,
                 emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+                catSessionBadge: null,
                 cmeAppliedIndices: [],
                 cmeRecommendedDepths: {},
                 hoveredResonatorIdx: null,
@@ -1534,6 +1681,106 @@ function createFilterStore() {
           error: msg,
         })
         get().notify('error', '耦合矩阵综合失败', msg)
+        return false
+      }
+    },
+
+    synthesizeCustomTopology: async (mask) => {
+      const { spec, numPoints, spanFactor, predistortQu, pinnedCells, selectedCell } = get()
+      const preflight = validateSynthSpecPreflight(spec)
+      if (preflight) {
+        set({ error: preflight.message })
+        get().notify('warning', '规格校验未通过', preflight.message)
+        return false
+      }
+      const reqEpoch = synthEpoch.next()
+      simEpoch.invalidate()
+      httpFallbackSimCoalescer.clearPending()
+      set({ isSynthesizing: true, error: null })
+      try {
+        const { data, envelope } = await postJsonEnvelope<{
+          matrix: CouplingMatrixResult
+          polynomials: PolynomialSummary
+          response: FrequencyResponse
+        }>(
+          '/api/v1/synth/custom-topology',
+          {
+            spec,
+            mask,
+            num_points: numPoints,
+            span_factor: spanFactor,
+            predistort_qu: predistortQu,
+          },
+          { timeoutMs: 45_000, fallbackError: '自定义稀疏拓扑综合失败' },
+        )
+        if (!synthEpoch.isCurrent(reqEpoch) || !data?.matrix) return false
+        const mat = cloneMatrix(data.matrix.matrix)
+        const reconciled = reconcilePinsAndSelection(
+          mat,
+          data.matrix.order,
+          pinnedCells,
+          selectedCell,
+          'topology_change',
+        )
+        const diag: Diagnostics = {
+          iterations: envelope.diagnostics?.iterations ?? 0,
+          residual: envelope.diagnostics?.residual ?? 0,
+          elapsed_ms: envelope.diagnostics?.elapsed_ms ?? 0,
+          warnings: envelope.diagnostics?.warnings ?? [],
+        }
+        set((s) => ({
+          spec: { ...s.spec, topology: 'custom' },
+          customTopologyMask: mask.map((row) => [...row]),
+          synthesizedBaseline: data.matrix,
+          goldenResult: data.matrix,
+          activeMatrix: mat,
+          polynomials: data.polynomials,
+          response: data.response,
+          diagnostics: diag,
+          selectedCell: reconciled.selectedCell,
+          pinnedCells: reconciled.pinnedCells,
+          history: [{ matrix: cloneMatrix(mat), golden: data.matrix }],
+          historyIndex: 0,
+          timeDomain: null,
+          monteCarlo: null,
+          powerHandling: null,
+          thermalDrift: null,
+          emUnitSim: null,
+          emTapSweep: null,
+          emCalData: null,
+          emSmData: null,
+          emSceneData: null,
+          emCncTolData: null,
+          planarAsmConverged: null,
+          coaxAutoAsmSummary: null,
+          emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+          cmeAppliedIndices: [],
+          cmeRecommendedDepths: {},
+          hoveredResonatorIdx: null,
+          tuningTimeline: [],
+          activeTimelineId: null,
+          hydratedCaches: { unitSim: false, tapSweep: false, sceneData: false },
+          staleStages: {
+            synth: null,
+            em: '已按自定义稀疏掩码重新综合，请刷新 3D 装配',
+            hfss: '已按自定义稀疏掩码重新综合，请重新求解',
+            debug: '已按自定义稀疏掩码重新综合，请重新核对诊断',
+            analysis: '已按自定义稀疏掩码重新综合，请重新评估可靠性',
+          },
+          error: null,
+          isSynthesizing: false,
+        }))
+        get().notify(
+          'success',
+          '自定义稀疏耦合拓扑综合完成',
+          `阶数 N=${data.matrix.order} · 残差 ${diag.residual.toExponential(2)}`,
+        )
+        return true
+      } catch (err) {
+        if (!synthEpoch.isCurrent(reqEpoch)) return false
+        const msg = err instanceof Error ? err.message : '自定义稀疏拓扑综合失败'
+        set({ isSynthesizing: false, error: msg })
+        get().notify('error', '自定义稀疏拓扑综合失败', msg)
         return false
       }
     },
@@ -1605,6 +1852,10 @@ function createFilterStore() {
               : {}),
             goldenResult: nextGolden,
             activeMatrix: nextActiveMat,
+            monteCarlo: null,
+            powerHandling: null,
+            thermalDrift: null,
+            emCncTolData: null,
             diagnostics: (activeEnv ?? goldenEnv).diagnostics,
             selectedCell: reconciled.selectedCell,
             pinnedCells: reconciled.pinnedCells,
@@ -1664,6 +1915,10 @@ function createFilterStore() {
           return {
             activeMatrix: next,
             isSynthesizing: false,
+            monteCarlo: null,
+            powerHandling: null,
+            thermalDrift: null,
+            emCncTolData: null,
             planarAsmConverged: null,
             hydratedCaches: nextHydrated,
             staleStages: nextStale,
@@ -1674,6 +1929,10 @@ function createFilterStore() {
           return {
             activeMatrix: next,
             isSynthesizing: false,
+            monteCarlo: null,
+            powerHandling: null,
+            thermalDrift: null,
+            emCncTolData: null,
             planarAsmConverged: null,
             hydratedCaches: nextHydrated,
             staleStages: nextStale,
@@ -1686,6 +1945,10 @@ function createFilterStore() {
         return {
           activeMatrix: next,
           isSynthesizing: false,
+          monteCarlo: null,
+          powerHandling: null,
+          thermalDrift: null,
+          emCncTolData: null,
           planarAsmConverged: null,
           ...histPatch,
           hydratedCaches: nextHydrated,
@@ -1736,6 +1999,10 @@ function createFilterStore() {
           return {
             activeMatrix: next,
             isSynthesizing: false,
+            monteCarlo: null,
+            powerHandling: null,
+            thermalDrift: null,
+            emCncTolData: null,
             planarAsmConverged: null,
             hydratedCaches: nextHydrated,
             staleStages: nextStale,
@@ -1748,6 +2015,10 @@ function createFilterStore() {
         return {
           activeMatrix: next,
           isSynthesizing: false,
+          monteCarlo: null,
+          powerHandling: null,
+          thermalDrift: null,
+          emCncTolData: null,
           planarAsmConverged: null,
           ...histPatch,
           hydratedCaches: nextHydrated,
@@ -1787,6 +2058,10 @@ function createFilterStore() {
         return {
           activeMatrix: mat,
           isSynthesizing: false,
+          monteCarlo: null,
+          powerHandling: null,
+          thermalDrift: null,
+          emCncTolData: null,
           planarAsmConverged: null,
           ...histPatch,
           hydratedCaches: { ...s.hydratedCaches, tapSweep: false, sceneData: false },
@@ -1823,14 +2098,27 @@ function createFilterStore() {
           )
         : {}
 
-      set((s) => ({
-        ...(topoChanged &&
-        isValidTopologyKind(entry.golden.topology) &&
-        s.spec.topology !== entry.golden.topology
-          ? { spec: { ...s.spec, topology: entry.golden.topology } }
-          : {}),
+      set((s) => {
+        const nextSpecPatch: Partial<FilterSpec> = {}
+        if (
+          topoChanged &&
+          isValidTopologyKind(entry.golden.topology) &&
+          s.spec.topology !== entry.golden.topology
+        ) {
+          nextSpecPatch.topology = entry.golden.topology
+        }
+        if (s.spec.order !== entry.golden.order) {
+          nextSpecPatch.order = entry.golden.order
+        }
+        invalidateReliabilityAnalyses()
+        return {
+        ...(Object.keys(nextSpecPatch).length > 0 ? { spec: { ...s.spec, ...nextSpecPatch } } : {}),
         activeMatrix: mat,
         isSynthesizing: false,
+        monteCarlo: null,
+        powerHandling: null,
+        thermalDrift: null,
+        emCncTolData: null,
         planarAsmConverged: null,
         goldenResult: entry.golden,
         historyIndex: nextIdx,
@@ -1859,7 +2147,8 @@ function createFilterStore() {
           analysis: '耦合矩阵已变更',
         },
         ...pinPatch,
-      }))
+        }
+      })
       triggerLiveSim(mat)
     },
 
@@ -1884,14 +2173,27 @@ function createFilterStore() {
           )
         : {}
 
-      set((s) => ({
-        ...(topoChanged &&
-        isValidTopologyKind(entry.golden.topology) &&
-        s.spec.topology !== entry.golden.topology
-          ? { spec: { ...s.spec, topology: entry.golden.topology } }
-          : {}),
+      set((s) => {
+        const nextSpecPatch: Partial<FilterSpec> = {}
+        if (
+          topoChanged &&
+          isValidTopologyKind(entry.golden.topology) &&
+          s.spec.topology !== entry.golden.topology
+        ) {
+          nextSpecPatch.topology = entry.golden.topology
+        }
+        if (s.spec.order !== entry.golden.order) {
+          nextSpecPatch.order = entry.golden.order
+        }
+        invalidateReliabilityAnalyses()
+        return {
+        ...(Object.keys(nextSpecPatch).length > 0 ? { spec: { ...s.spec, ...nextSpecPatch } } : {}),
         activeMatrix: mat,
         isSynthesizing: false,
+        monteCarlo: null,
+        powerHandling: null,
+        thermalDrift: null,
+        emCncTolData: null,
         planarAsmConverged: null,
         goldenResult: entry.golden,
         historyIndex: nextIdx,
@@ -1920,7 +2222,8 @@ function createFilterStore() {
           analysis: '耦合矩阵已变更',
         },
         ...pinPatch,
-      }))
+        }
+      })
       triggerLiveSim(mat)
     },
 
@@ -1956,11 +2259,11 @@ function createFilterStore() {
             { timeoutMs: 30_000, fallbackError: '低通 Touchstone 导出失败' },
           )
           downloadTextBlob(data.filename, data.content)
-          return
+          return true
         }
         if (!activeMatrix) {
           state.notify('error', '请先综合当前指标的耦合矩阵')
-          return
+          return false
         }
         const { data } = await postJsonEnvelope<{ filename: string; content: string }>(
           '/api/v1/export/touchstone',
@@ -1977,10 +2280,12 @@ function createFilterStore() {
           },
           { timeoutMs: 30_000, fallbackError: 'Touchstone 导出失败' },
         )
-        if (!data) return
+        if (!data) return false
         downloadTextBlob(data.filename, data.content, 'text/plain;charset=utf-8')
+        return true
       } catch (err) {
         get().notify('error', 'Touchstone 导出失败', err instanceof Error ? err.message : String(err))
+        return false
       }
     },
 
@@ -2020,7 +2325,7 @@ function createFilterStore() {
       cloneMatrix,
       triggerLiveSim,
       invalidateTimeDomain: () => {
-        timeDomainInvalidationId += 1
+        invalidateReliabilityAnalyses()
       },
       clearPendingHttpSim: () => httpFallbackSimCoalescer.clearPending(),
     }),
@@ -2030,6 +2335,9 @@ function createFilterStore() {
       getTimeDomainInvalidationId: () => timeDomainInvalidationId,
       nextTimeDomainFetchId: () => ++activeTimeDomainFetchId,
       isTimeDomainFetchActive: (id) => id === activeTimeDomainFetchId,
+      registerInvalidator: (fn) => {
+        reliabilityInvalidator = fn
+      },
     }),
   }
   })

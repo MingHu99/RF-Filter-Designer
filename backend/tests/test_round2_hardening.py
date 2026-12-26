@@ -325,8 +325,8 @@ def test_cat_session_rollback_on_capture_error_and_shutdown() -> None:
     assert sess.stop_requested
 
 
-def test_geometry_bom_bandstop_non_pcb_returns_422() -> None:
-    """POST /api/v1/em/geometry/bom rejects coax_notch cleanly with 422 instead of crashing."""
+def test_geometry_bom_bandstop_coax_notch_and_invalid_kind() -> None:
+    """POST /api/v1/em/geometry/bom supports coax_notch BOM in v0.2.0 and rejects unknown kinds with 422."""
     resp = client.post(
         "/api/v1/em/geometry/bom",
         json={
@@ -337,7 +337,20 @@ def test_geometry_bom_bandstop_non_pcb_returns_422() -> None:
             "implementation_style": "coax_notch",
         },
     )
-    assert resp.status_code == 422
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data.get("markdown") and data.get("csv")
+
+    bad_resp = client.post(
+        "/api/v1/em/geometry/bom",
+        json={
+            "filter_kind": "nonexistent_filter_family",
+            "order": 3,
+            "center_freq_mhz": 2450.0,
+            "bandwidth_mhz": 80.0,
+        },
+    )
+    assert bad_resp.status_code == 422
 
 
 def test_gerber_siw_60ghz_folded_cq_no_cpwg_short_and_deduped_vias() -> None:

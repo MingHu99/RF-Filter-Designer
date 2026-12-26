@@ -453,9 +453,9 @@ def canonicalize_signs(
     flipped: list[int] = []
     port_l_flipped = False
 
-    # Phase 1: Anchor Source->1 and all active sequential main-line / vertical-rung edges
-    # M[i, i+1] >= 0 (preserving standard hardware iris convention on inline, folded, CQ,
-    # CT, and 2xM Box-Grid topologies where vertical rungs (2k-1, 2k) must stay positive).
+    # Phase 1: Anchor Source->1 and sequential backbone edges reachable from anchored nodes.
+    # Checking `anchored[i]` prevents downstream blocks across zero-rung gaps (box, extended_box,
+    # cul_de_sac) from self-anchoring with an arbitrary relative +/-1 sign before BFS connects them.
     anchored = [False] * (n + 2)
     anchored[0] = True
     if abs(float(m[0, 1])) > tol:
@@ -466,22 +466,28 @@ def canonicalize_signs(
         anchored[1] = True
 
     for i in range(1, n):
-        if abs(float(m[i, i + 1])) > tol:
+        if anchored[i] and abs(float(m[i, i + 1])) > tol:
             if float(m[i, i + 1]) < -tol:
                 m[i + 1, :] *= -1.0
                 m[:, i + 1] *= -1.0
                 flipped.append(i + 1)
-            anchored[i] = True
             anchored[i + 1] = True
 
-    # Phase 2: For any resonator with ZERO active sequential neighbors (e.g. isolated branch
-    # in custom / generalized topologies), anchor via BFS from already-anchored nodes so no
-    # standalone resonator keeps an arbitrary sign.
+    # Phase 2: Anchor all remaining resonators via BFS from already-anchored nodes.
+    # Immediately follow any newly anchored odd node `v` with its vertical rung `v+1`
+    # when present so 2xM Box / Extended Box vertical rungs stay canonical >= 0 while
+    # eliminating the +/-1 block sign ambiguity across inter-block rails.
     queue = [idx for idx in range(n + 1) if anchored[idx]]
     while queue:
         u = queue.pop(0)
+        neighbors: list[int] = []
+        if 1 <= u < n and not anchored[u + 1]:
+            neighbors.append(u + 1)
         for v in range(1, n + 1):
-            if anchored[v] or v == u:
+            if v != u and v != u + 1 and not anchored[v]:
+                neighbors.append(v)
+        for v in neighbors:
+            if anchored[v]:
                 continue
             if abs(float(m[u, v])) > tol:
                 if float(m[u, v]) < -tol:
@@ -489,7 +495,17 @@ def canonicalize_signs(
                     m[:, v] *= -1.0
                     flipped.append(v)
                 anchored[v] = True
-                queue.append(v)
+                # Prioritize vertical rung partner v+1 immediately for odd nodes in Box grids
+                if v % 2 == 1 and v + 1 <= n and not anchored[v + 1] and abs(float(m[v, v + 1])) > tol:
+                    if float(m[v, v + 1]) < -tol:
+                        m[v + 1, :] *= -1.0
+                        m[:, v + 1] *= -1.0
+                        flipped.append(v + 1)
+                    anchored[v + 1] = True
+                    queue.append(v)
+                    queue.append(v + 1)
+                else:
+                    queue.append(v)
 
     if normalize_port_l:
         out_coupling = 0.0

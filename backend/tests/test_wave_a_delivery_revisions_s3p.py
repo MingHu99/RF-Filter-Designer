@@ -206,7 +206,7 @@ def test_circular_waveguide_delivery_matches_dimension_and_bom(dual_mode: bool) 
     response = client.post("/api/v1/em/geometry/bom", json=geometry)
     assert response.status_code == 200, response.text
     bom = response.json()["data"]
-    assert bom["tuner_count"] == (8 if dual_mode else 4)
+    assert bom["tuner_count"] == (12 if dual_mode else 4)
     assert bom["housing_material"] == "copper"
     for field in ("wall_thickness_mm", "iris_diameters_mm", "cavity_lengths_mm"):
         assert bom[field] == dims[field]

@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 import numpy as np
 from fastapi import APIRouter, HTTPException
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from app.core.dispersive_cme import extract_dispersive_coupling_matrix
 from app.core.matrix import CouplingMatrix
@@ -16,7 +16,7 @@ from app.core.pcb_reliability import (
     analyze_pcb_process_yield,
     analyze_pcb_thermal_drift,
 )
-from app.schemas import ApiEnvelope, Diagnostics, FiniteFloat, RejectionGoalItem, StrictBaseModel
+from app.schemas import ApiEnvelope, Diagnostics, FiniteFloat, RejectionGoalItem, StrictBaseModel, _validate_unloaded_q_field
 from app.services.planar_trim_tuner import (
     analyze_batch_s2p_units,
     generate_planar_revision_guidance,
@@ -66,12 +66,17 @@ class PcbReliabilityRequest(StrictBaseModel):
     drill_tol_um: FiniteFloat = Field(default=25.0, ge=0.0, le=200.0)
     min_gap_mm: FiniteFloat | None = Field(default=None, gt=0.01, le=10.0)
     target_rl_db: FiniteFloat = Field(default=16.0, gt=5.0, le=45.0)
-    unloaded_q: FiniteFloat | None = Field(default=None, gt=10.0, le=1e6)
+    unloaded_q: float | list[float] | None = Field(default=None)
     z0_ohm: FiniteFloat = Field(default=50.0, gt=5.0, le=500.0)
     input_power_w: FiniteFloat = Field(default=10.0, gt=0.001, le=1e5)
     altitude_km: FiniteFloat = Field(default=0.0, ge=0.0, le=50.0)
     num_samples: int = Field(default=250, ge=30, le=2000)
     seed: int = 42
+
+    @field_validator("unloaded_q")
+    @classmethod
+    def _check_unloaded_q(cls, v: float | list[float] | None) -> float | list[float] | None:
+        return _validate_unloaded_q_field(v)
 
 
 class DispersiveCmeRequest(StrictBaseModel):
@@ -83,6 +88,7 @@ class DispersiveCmeRequest(StrictBaseModel):
     target_matrix: list[list[FiniteFloat]] | None = None
     max_slope_ratio: FiniteFloat = Field(default=0.25, gt=0.0, le=0.8)
     max_nfev: int = Field(default=80, ge=20, le=400)
+    allow_io_dispersion: bool = False
 
 
 class PlanarTrimGuidanceRequest(StrictBaseModel):
@@ -137,6 +143,13 @@ def api_analyze_pcb_reliability(req: PcbReliabilityRequest) -> ApiEnvelope[dict]
             temp_max_c=req.temp_max_c,
             temp_ref_c=req.temp_ref_c,
         )
+        eff_qu_pcb: float | None
+        if isinstance(req.unloaded_q, list) and req.unloaded_q:
+            eff_qu_pcb = float(len(req.unloaded_q) / sum(1.0 / max(1.0, float(q)) for q in req.unloaded_q))
+        elif isinstance(req.unloaded_q, (int, float)):
+            eff_qu_pcb = float(req.unloaded_q)
+        else:
+            eff_qu_pcb = None
         mc_yield = analyze_pcb_process_yield(
             matrix=mat,
             filter_kind=req.filter_kind,
@@ -165,7 +178,7 @@ def api_analyze_pcb_reliability(req: PcbReliabilityRequest) -> ApiEnvelope[dict]
             drill_tol_um=req.drill_tol_um,
             min_gap_mm=req.min_gap_mm,
             target_rl_db=req.target_rl_db,
-            unloaded_q=req.unloaded_q,
+            unloaded_q=eff_qu_pcb,
             num_samples=req.num_samples,
             seed=req.seed,
         )
@@ -182,7 +195,7 @@ def api_analyze_pcb_reliability(req: PcbReliabilityRequest) -> ApiEnvelope[dict]
             roughness_rq_um=req.roughness_rq_um,
             min_gap_mm=req.min_gap_mm,
             z0_ohm=req.z0_ohm,
-            unloaded_q=req.unloaded_q,
+            unloaded_q=eff_qu_pcb,
             input_power_w=req.input_power_w,
             altitude_km=req.altitude_km,
         )
@@ -218,13 +231,17 @@ def api_cme_extract_dispersive(req: DispersiveCmeRequest) -> ApiEnvelope[dict]:
             target_matrix=t_mat,
             max_slope_ratio=req.max_slope_ratio,
             max_nfev=req.max_nfev,
+            allow_io_dispersion=req.allow_io_dispersion,
         )
     except (ValueError, TypeError, KeyError, IndexError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return ApiEnvelope(
         ok=True,
         data=res,
-        diagnostics=Diagnostics(elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3)),
+        diagnostics=Diagnostics(
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            warnings=list(getattr(ts, "warnings", ())),
+        ),
     )
 
 

@@ -490,44 +490,52 @@ export function buildCoaxialPortFeed(
           dielectricKind: ftDielKind,
         })
 
-        // Solid Bottom-Grounded CNC Tap Pedestal stopping clear of the floor feedthrough coax bore
-        const uArmEndFloor = Math.max(
-          postMetrics.rPostBase + 0.35,
-          Math.min(rBore - 0.35, xFloor - ftHoleR - 0.25),
+        // Suspended horizontal tap arm emerging from resonator outer wall at zTap (ZERO floor short-circuit!)
+        const minFloorClr = isMmWavePort ? 0.08 : 0.22
+        const maxSafeArmT = Math.max(
+          minArmDim,
+          2 * Math.max(0.08, hTapEff - minFloorClr),
         )
+        const tArmFloor = Math.min(tArm, maxSafeArmT)
+        const uArmEndFloor = Math.max(
+          rTarget + (isMmWavePort ? 0.2 : 0.35),
+          Math.min(rBore - 0.35, Math.max(xFloor - ftHoleR - 0.25, xFloor - ftPinR * 1.2)),
+        )
+        const armSpanFloor = Math.max(0.15, uArmEndFloor - rTarget)
         addCadPart(
           ctx,
           makeBoxZUp(
-            uArmEndFloor,
+            armSpanFloor,
             wArm,
-            hTapEff,
-            0.5 * uArmEndFloor,
+            tArmFloor,
+            0.5 * (rTarget + uArmEndFloor),
             0,
-            zFloorTop + 0.5 * hTapEff,
+            zTap,
           ),
           integralArmMat,
         )
 
-        // Short top solder bridge strap from pedestal top at zTap to vertical pin at xFloor
-        const strapT = clamp(tArm * 0.26, 0.22, 0.5)
-        const uBridge0 = Math.max(postMetrics.rPostBase + 0.2, uArmEndFloor - 0.65)
+        // Short top solder bridge strap from suspended tap arm top (zTap + 0.5*tArmFloor) to vertical pin at xFloor
+        const zArmTopFloor = zTap + 0.5 * tArmFloor
+        const strapT = clamp(tArmFloor * 0.26, 0.22, 0.5)
+        const uBridge0 = Math.max(rTarget + 0.05, Math.min(uArmEndFloor, xFloor) - 0.55)
         const uBridge1 = Math.min(rBore - 0.25, xFloor + ftPinR * 1.6)
         addCadPart(
           ctx,
           makeBoxZUp(
-            Math.max(0.4, uBridge1 - uBridge0),
+            Math.max(0.35, uBridge1 - uBridge0),
             Math.min(wArm * 0.85, Math.max(0.8, ftPinR * 3.4)),
             strapT,
             0.5 * (uBridge0 + uBridge1),
             0,
-            zTap + 0.5 * strapT,
+            zArmTopFloor + 0.5 * strapT,
           ),
           brightGoldJointMat,
         )
 
-        // Straight vertical glass-bead center pin rising cleanly to top of grounded pedestal
+        // Straight vertical glass-bead center pin rising cleanly through floor insulator to suspended tap arm
         const zPinBot = -mountInfo.flangeThick - mountInfo.barrelLen
-        const zPinTop = Math.min(zWallTop - 0.1, zTap + strapT + ftPinR)
+        const zPinTop = Math.min(zWallTop - 0.1, zArmTopFloor + strapT + ftPinR)
         addCadPart(
           ctx,
           makeVerticalCylinder(

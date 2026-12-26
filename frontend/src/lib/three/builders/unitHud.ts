@@ -249,15 +249,16 @@ export function buildUnitHudInfo(unit: ResonatorUnit3DSpec): {
       }
     }
     case 'microstrip': {
-      const w = clamp(unit.width_mm ?? 1.2, 0.12, 30)
-      const g = clamp(unit.gap_mm ?? 0.28, 0.04, 15)
-      const lQuarter = clamp(unit.length_mm ?? 14.5, 1.5, 120)
-      const h = clamp(unit.height_mm ?? 1.27, 0.1, 20)
+      const w = clamp(unit.width_mm ?? 1.2, 0.04, 30)
+      const g = clamp(unit.gap_mm ?? 0.28, 0.02, 15)
+      const lHalf = clamp(unit.length_mm ?? 29.0, 0.35, 240)
+      const h = clamp(unit.height_mm ?? 1.27, 0.05, 20)
       const er = clamp(unit.er ?? 10.2, 1.0, 100)
+      const lDec = lHalf < 5 ? 2 : 1
       return {
         kindTitle: '微带半波耦合单元',
         defaultMode: 'Quasi-TEM λ/2',
-        dimSummary: `W=${w.toFixed(2)} · S=${g.toFixed(2)} · L=${(lQuarter * 2).toFixed(1)} · h=${h.toFixed(2)} mm (εr=${er.toFixed(1)})`,
+        dimSummary: `W=${w.toFixed(2)} · S=${g.toFixed(2)} · L=${lHalf.toFixed(lDec)} · h=${h.toFixed(2)} mm (εr=${er.toFixed(1)})`,
       }
     }
     case 'lpf': {
@@ -273,9 +274,9 @@ export function buildUnitHudInfo(unit: ResonatorUnit3DSpec): {
       }
     }
     case 'waveguide_rect': {
-      const a = clamp(unit.a_mm ?? 22.86, 2.0, 300)
-      const b = clamp(unit.b_mm ?? 10.16, 1.0, 200)
-      const d = clamp(unit.cavity_length_mm ?? 19.8, 2.0, 320)
+      const a = clamp(unit.a_mm ?? 22.86, 0.35, 300)
+      const b = clamp(unit.b_mm ?? 10.16, 0.18, 200)
+      const d = clamp(unit.cavity_length_mm ?? 19.8, 0.3, 320)
       const iris = clamp(unit.iris_width_mm ?? a * 0.42, a * 0.08, a * 0.92)
       return {
         kindTitle: '矩形波导谐振腔',
@@ -284,19 +285,20 @@ export function buildUnitHudInfo(unit: ResonatorUnit3DSpec): {
       }
     }
     case 'waveguide_circular': {
-      const r = clamp(unit.radius_mm ?? 11.5, 1.5, 160)
-      const l = clamp(unit.cavity_length_mm ?? 26.0, 3.0, 360)
+      const r = clamp(unit.radius_mm ?? 11.5, 0.25, 160)
+      const l = clamp(unit.cavity_length_mm ?? 26.0, 0.35, 360)
+      const dDec = r < 2.5 ? 2 : 1
       return {
         kindTitle: '圆柱波导谐振腔',
-        defaultMode: 'TE₁₁₁',
-        dimSummary: `R=${r.toFixed(2)} (Ø${(r * 2).toFixed(1)}) · L=${l.toFixed(2)} mm`,
+        defaultMode: unit.dual_mode ? 'Dual-Mode TE₁₁₁' : 'TE₁₁₁',
+        dimSummary: `R=${r.toFixed(2)} (Ø${(r * 2).toFixed(dDec)}) · L=${l.toFixed(2)} mm`,
       }
     }
     case 'waveguide_siw': {
-      const aSiw = clamp(unit.a_siw_mm ?? 12.4, 2.5, 150)
-      const l = clamp(unit.cavity_length_mm ?? 13.5, 2.5, 200)
-      const dVia = clamp(unit.via_diameter_mm ?? 0.8, 0.15, 5)
-      const pVia = clamp(unit.via_pitch_mm ?? 1.5, dVia * 1.18, 15)
+      const aSiw = clamp(unit.a_siw_mm ?? 12.4, 0.35, 150)
+      const l = clamp(unit.cavity_length_mm ?? 13.5, 0.35, 200)
+      const dVia = clamp(unit.via_diameter_mm ?? 0.8, 0.05, Math.min(5, aSiw * 0.25))
+      const pVia = clamp(unit.via_pitch_mm ?? 1.5, dVia * 1.18, Math.max(dVia * 2, 15))
       return {
         kindTitle: 'SIW 基片集成波导腔',
         defaultMode: 'SIW TE₁₀₁',

@@ -189,18 +189,19 @@ def _validate_transmission_zeros(order: int, tzs: Sequence[complex]) -> list[com
         raise ValueError(
             f"Number of finite transmission zeros ({len(tzs)}) cannot exceed filter order ({order})."
         )
+    _IMAG_TOL = 1e-9
     cleaned = [complex(z) for z in tzs]
     for z in cleaned:
         if not (math.isfinite(z.real) and math.isfinite(z.imag)):
             raise ValueError(f"Transmission zero {z} must have finite real and imaginary parts.")
-        if abs(z.real) < 1e-12 and abs(z.imag) <= 1.0 + 1e-9:
+        if abs(z.real) < _IMAG_TOL and abs(z.imag) <= 1.0 + 1e-9:
             raise ValueError(
                 f"Imaginary-axis transmission zero {z} lies inside or on passband [-j, +j]."
             )
 
     # Non-imaginary TZs must occur in para-conjugate pairs (s, -s^*) so P(s)
     # preserves para-symmetry and yields a real passive coupling matrix.
-    non_imag = [z for z in cleaned if abs(z.real) >= 1e-10]
+    non_imag = [z for z in cleaned if abs(z.real) >= _IMAG_TOL]
     used = [False] * len(non_imag)
     for i, zi in enumerate(non_imag):
         if used[i]:

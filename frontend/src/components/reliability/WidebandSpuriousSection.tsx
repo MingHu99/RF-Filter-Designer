@@ -48,20 +48,27 @@ const FILTER_KIND_LABELS: Record<string, string> = {
   microstrip_radial_stub: '扇形/蝴蝶支节电容 LPF',
   microstrip_spiral_lc: '半集总 T 形支节 LC LPF',
   waveguide_iris: '矩形波导感性膜片',
+  waveguide_circular: '圆波导 TE111 腔体',
   siw_cavity: 'SIW 介质集成波导',
   dielectric_resonator: '介质谐振器 (TE01δ)',
+  bandstop_notch: '带阻 / 陷波滤波器',
+  diplexer_manifold: '星形结双工器 (3-Port)',
 }
 
 export function WidebandSpuriousSection({ isActiveVisible = true }: { isActiveVisible?: boolean }) {
-  const { activeMatrix, spec, cavityConfig, emSmData, theme } = useFilterStore(
-    useShallow((s) => ({
-      activeMatrix: s.activeMatrix,
-      spec: s.spec,
-      cavityConfig: s.cavityConfig,
-      emSmData: s.emSmData,
-      theme: s.theme,
-    })),
-  )
+  const { activeMatrix, spec, cavityConfig, emSmData, wave3FamilyData, diplexerConfig, theme, clearStageStale } =
+    useFilterStore(
+      useShallow((s) => ({
+        activeMatrix: s.activeMatrix,
+        spec: s.spec,
+        cavityConfig: s.cavityConfig,
+        emSmData: s.emSmData,
+        wave3FamilyData: s.wave3FamilyData,
+        diplexerConfig: s.diplexerConfig,
+        theme: s.theme,
+        clearStageStale: s.clearStageStale,
+      })),
+    )
 
   const isLpfKind = isPlanarLpfKind(cavityConfig.filterKind)
   const showFcLabel = isLpfKind || spec.filter_type === 'lowpass'
@@ -104,6 +111,10 @@ export function WidebandSpuriousSection({ isActiveVisible = true }: { isActiveVi
     }
     if (fStartMhz <= 0) {
       return `起始频率 fStart (${fStartMhz} MHz) 必须大于 0 MHz`
+    }
+    const maxAllowedFreq = effectiveBaseFreqMhz * 6.0
+    if (fStartMhz >= maxAllowedFreq) {
+      return `起始频率 fStart (${fStartMhz} MHz) 须小于后端最大扫描上限 ${maxAllowedFreq.toFixed(1)} MHz (6×基准频率)`
     }
     if (fStopMhz <= fStartMhz) {
       return `截止频率 fStop (${fStopMhz} MHz) 必须严格大于起始频率 fStart (${fStartMhz} MHz)`
@@ -190,13 +201,24 @@ export function WidebandSpuriousSection({ isActiveVisible = true }: { isActiveVi
       const reqMaxMult = Number(
         Math.max(2.2, Math.min(6.0, Math.max(maxMult, fStopMhz / Math.max(1e-6, effectiveBaseFreqMhz)))).toFixed(3),
       )
+      const effectiveFilterKind: string =
+        cavityConfig.filterKind === 'waveguide_iris' && cavityConfig.waveguideMode === 'circular'
+          ? 'waveguide_circular'
+          : cavityConfig.filterKind
+      const drObj = (wave3FamilyData.dr ?? null) as Record<string, unknown> | null
+      const wgObj = (wave3FamilyData.waveguide ?? null) as Record<string, unknown> | null
       const { data: resData } = await postJsonEnvelope<WidebandSpuriousData>(
         '/api/v1/analyze/spurious',
         {
           matrix: isLpfKind ? undefined : activeMatrix,
           order: spec.order,
-          filter_kind: cavityConfig.filterKind,
-          filter_type: isLpfKind ? 'lowpass' : spec.filter_type,
+          filter_kind: effectiveFilterKind,
+          filter_type:
+            effectiveFilterKind === 'bandstop_notch'
+              ? 'bandstop'
+              : isLpfKind
+                ? 'lowpass'
+                : spec.filter_type,
           center_freq_mhz: isLpfKind ? effF0Nominal : spec.center_freq_mhz,
           bandwidth_mhz: isLpfKind ? effF0Nominal : effBwNominal,
           return_loss_db: spec.return_loss_db,
@@ -204,7 +226,27 @@ export function WidebandSpuriousSection({ isActiveVisible = true }: { isActiveVi
           cavity_width_mm: cavityConfig.cavityWidthMm,
           cavity_height_mm: cavityConfig.cavityHeightMm,
           rod_length_mm:
-            cavityConfig.filterKind === 'coaxial_cavity' ? (rodLenOverride ?? derivedRodMm) : null,
+            effectiveFilterKind === 'coaxial_cavity' ? (rodLenOverride ?? derivedRodMm) : null,
+          radius_mm:
+            effectiveFilterKind === 'waveguide_circular' &&
+            typeof wgObj?.diameter_mm === 'number' &&
+            wgObj.diameter_mm > 1
+              ? Number((wgObj.diameter_mm / 2).toFixed(3))
+              : undefined,
+          puck_diameter_mm:
+            effectiveFilterKind === 'dielectric_resonator' &&
+            typeof drObj?.puck_diameter_mm === 'number'
+              ? drObj.puck_diameter_mm
+              : undefined,
+          puck_height_mm:
+            effectiveFilterKind === 'dielectric_resonator' &&
+            typeof drObj?.puck_height_mm === 'number'
+              ? drObj.puck_height_mm
+              : undefined,
+          ch2_center_freq_mhz:
+            effectiveFilterKind === 'diplexer_manifold' ? diplexerConfig.ch2F0Mhz : undefined,
+          ch2_bandwidth_mhz:
+            effectiveFilterKind === 'diplexer_manifold' ? diplexerConfig.ch2BwMhz : undefined,
           substrate_er: cavityConfig.substrateEr,
           substrate_h_mm: cavityConfig.substrateHeightMm,
           z0_ohm: cavityConfig.z0Ohm,
@@ -231,6 +273,7 @@ export function WidebandSpuriousSection({ isActiveVisible = true }: { isActiveVi
       )
       if (!controller.signal.aborted && resData) {
         setData(resData)
+        clearStageStale('analysis')
       }
     } catch (e) {
       if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
@@ -246,6 +289,7 @@ export function WidebandSpuriousSection({ isActiveVisible = true }: { isActiveVi
     isLpfKind,
     activeMatrix,
     cavityConfig.filterKind,
+    cavityConfig.waveguideMode,
     cavityConfig.cavityWidthMm,
     cavityConfig.cavityHeightMm,
     cavityConfig.substrateEr,
@@ -259,6 +303,11 @@ export function WidebandSpuriousSection({ isActiveVisible = true }: { isActiveVi
     cavityConfig.stubIndZOhm,
     cavityConfig.stubCapZOhm,
     cavityConfig.planarRejectionGoals,
+    wave3FamilyData.dr,
+    wave3FamilyData.waveguide,
+    diplexerConfig.ch2F0Mhz,
+    diplexerConfig.ch2BwMhz,
+    clearStageStale,
     spec,
     effF0Nominal,
     effBwNominal,
@@ -268,6 +317,21 @@ export function WidebandSpuriousSection({ isActiveVisible = true }: { isActiveVi
     maxMult,
     fStopMhz,
   ])
+
+  const spuriousOriginSig = [
+    cavityConfig.filterKind,
+    cavityConfig.waveguideMode,
+    spec.order,
+    spec.center_freq_mhz,
+    spec.bandwidth_mhz,
+  ].join('|')
+  const prevSpuriousSigRef = useRef(spuriousOriginSig)
+  useEffect(() => {
+    if (prevSpuriousSigRef.current === spuriousOriginSig) return
+    prevSpuriousSigRef.current = spuriousOriginSig
+    setData(null)
+    setErr(null)
+  }, [spuriousOriginSig])
 
   useEffect(() => {
     if (!isActiveVisible || !canRunSpurious || Boolean(rangeValidationErr)) return
@@ -280,8 +344,18 @@ export function WidebandSpuriousSection({ isActiveVisible = true }: { isActiveVi
   const chartOption = useMemo<EChartsOption>(() => {
     if (!data) return {}
     const ct = getChartTheme(theme)
-    const s21Pts = data.freq_mhz.map((f, i) => [Number(f.toFixed(1)), Number(data.s21_db[i].toFixed(2))])
-    const s11Pts = data.freq_mhz.map((f, i) => [Number(f.toFixed(1)), Number(data.s11_db[i].toFixed(2))])
+    const safeZip = (xs: number[], ys: number[]) => {
+      const n = Math.min(xs.length, ys.length)
+      const pts: [number, number][] = []
+      for (let i = 0; i < n; i += 1) {
+        if (Number.isFinite(xs[i]) && Number.isFinite(ys[i])) {
+          pts.push([Number(xs[i].toFixed(1)), Number(ys[i].toFixed(2))])
+        }
+      }
+      return pts
+    }
+    const s21Pts = safeZip(data.freq_mhz, data.s21_db)
+    const s11Pts = safeZip(data.freq_mhz, data.s11_db)
     const markLines = [
       {
         xAxis: Number(data.fundamental_mhz.toFixed(1)),
@@ -334,7 +408,11 @@ export function WidebandSpuriousSection({ isActiveVisible = true }: { isActiveVi
       xAxis: {
         type: 'value',
         scale: true,
-        ...(rangeValidationErr === null ? { min: fStartMhz, max: Math.min(fStopMhz, data.max_freq_mhz) } : {}),
+        ...(() => {
+          if (rangeValidationErr !== null) return {}
+          const xMax = Math.min(fStopMhz, data.max_freq_mhz)
+          return fStartMhz < xMax ? { min: fStartMhz, max: xMax } : {}
+        })(),
         name: 'MHz',
         axisLabel: { color: ct.axisLabel, fontSize: 10 },
         splitLine: { lineStyle: { color: ct.splitLine } },
@@ -389,7 +467,16 @@ export function WidebandSpuriousSection({ isActiveVisible = true }: { isActiveVi
         >
           <div className="flex items-center justify-between text-[11px]">
             <span style={{ color: 'var(--t2)' }}>联动物理制式</span>
-            <span className="rf-tag cy">{FILTER_KIND_LABELS[cavityConfig.filterKind] ?? cavityConfig.filterKind}</span>
+            <span className="rf-tag cy">
+              {(() => {
+                const effKind =
+                  cavityConfig.filterKind === 'waveguide_iris' &&
+                  cavityConfig.waveguideMode === 'circular'
+                    ? 'waveguide_circular'
+                    : cavityConfig.filterKind
+                return FILTER_KIND_LABELS[effKind] ?? effKind
+              })()}
+            </span>
           </div>
           <div className="flex items-center justify-between gap-2 text-[11px]">
             <span style={{ color: 'var(--t2)' }}>扫描上限倍率</span>

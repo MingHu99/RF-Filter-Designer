@@ -109,10 +109,27 @@ def _serialize_cat_session(session: CatSession) -> dict[str, Any]:
             vna_dialect = "virtual"
             cal_active = True
             binary_real64 = False
+        is_virtual = vna_dialect == "virtual"
+        supports_s22 = bool(
+            getattr(
+                session.vna,
+                "supports_s22",
+                getattr(getattr(session.vna, "dialect", None), "supports_s22", True),
+            )
+        )
         return {
             "session_id": session.session_id,
             "device_resource": session.device_resource,
             "vna_dialect": vna_dialect,
+            "is_virtual": is_virtual,
+            "supports_s22": supports_s22,
+            "can_undo": len(session.undo_stack) > 0,
+            "best_step": session.best_step,
+            "best_rl_db": session.best_rl_db if session.best_rl_db > -900.0 else None,
+            "tracked_screw_positions": {
+                sc.screw_id: round(float(session.tracked_screw_positions[i]), 3)
+                for i, sc in enumerate(session.screws)
+            },
             "calibration_active": cal_active,
             "sweep_points": session.sweep_points,
             "binary_real64": binary_real64,
@@ -157,6 +174,7 @@ def _serialize_cat_session(session: CatSession) -> dict[str, Any]:
                     "direction": g.direction,
                     "priority": g.priority,
                     "in_tolerance": g.in_tolerance,
+                    "limit_hit": g.limit_hit,
                 }
                 for g in diag.guidance
             ],
@@ -356,6 +374,42 @@ def api_cat_stop(session_id: str) -> ApiEnvelope[dict]:
     return ApiEnvelope(ok=True, data={"session_id": session_id, "stop_requested": True})
 
 
+@router.post("/api/v1/cat/session/{session_id}/undo", response_model=ApiEnvelope[dict])
+def api_cat_undo(session_id: str) -> ApiEnvelope[dict]:
+    """Roll back the previous CAT step (restores virtual VNA or returns reverse-turn guidance)."""
+    t0 = time.perf_counter()
+    try:
+        session, reverse_turns = cat_manager.undo_session(session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    payload = _serialize_cat_session(session)
+    payload["reverse_turns"] = reverse_turns
+    return ApiEnvelope(
+        ok=True,
+        data=payload,
+        diagnostics=Diagnostics(elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3)),
+    )
+
+
+@router.get("/api/v1/cat/session/{session_id}/export-s2p", response_model=ApiEnvelope[dict])
+def api_cat_export_s2p(session_id: str) -> ApiEnvelope[dict]:
+    """Export the latest measured CAT VNA sweep as Touchstone v1.0 .s2p for CME / archival."""
+    t0 = time.perf_counter()
+    try:
+        filename, content = cat_manager.export_session_s2p(session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ApiEnvelope(
+        ok=True,
+        data={"filename": filename, "content": content},
+        diagnostics=Diagnostics(elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3)),
+    )
+
+
 @router.get("/api/v1/projects/workspace", response_model=ApiEnvelope[dict])
 def api_projects_workspace_get() -> ApiEnvelope[dict]:
     """Return current active projects/exports directory paths."""
@@ -384,6 +438,8 @@ def api_projects_workspace_set(payload: dict[str, Any]) -> ApiEnvelope[dict]:
         resolved = set_projects_dir(raw_dir)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to configure projects directory: {exc}") from exc
     return ApiEnvelope(
         ok=True,
         data={
@@ -413,6 +469,8 @@ def api_project_load(project_id: str) -> ApiEnvelope[dict]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to delete project: {exc}") from exc
     return ApiEnvelope(ok=True, data=bundle)
 
 
@@ -429,6 +487,8 @@ def api_project_save(project_id: str, payload: dict[str, Any]) -> ApiEnvelope[di
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except TypeError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to save project: {exc}") from exc
     return ApiEnvelope(ok=True, data=manifest)
 
 
@@ -455,4 +515,6 @@ def api_project_delete(project_id: str) -> ApiEnvelope[dict]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to delete project: {exc}") from exc
     return ApiEnvelope(ok=True, data={"project_id": project_id, "deleted": True})

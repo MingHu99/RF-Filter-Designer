@@ -303,14 +303,45 @@ export function sanitizeCachedResults(raw: unknown, order: number): ProjectCache
     em_tap_sweep: validateCachedTapSweep(c.em_tap_sweep),
     em_calibration: validateCachedCalibration(c.em_calibration),
     em_space_mapping: validateCachedSpaceMapping(c.em_space_mapping),
-    planar_asm_converged:
-      c.planar_asm_converged &&
-      typeof c.planar_asm_converged === 'object' &&
-      !Array.isArray(c.planar_asm_converged) &&
-      typeof (c.planar_asm_converged as Record<string, unknown>).filterKind === 'string' &&
-      typeof (c.planar_asm_converged as Record<string, unknown>).order === 'number'
-        ? (c.planar_asm_converged as Record<string, unknown>)
+    coax_auto_asm_summary:
+      c.coax_auto_asm_summary &&
+      typeof c.coax_auto_asm_summary === 'object' &&
+      !Array.isArray(c.coax_auto_asm_summary) &&
+      typeof (c.coax_auto_asm_summary as Record<string, unknown>).jobId === 'string'
+        ? (c.coax_auto_asm_summary as Record<string, unknown>)
         : null,
+    planar_asm_converged: (() => {
+      const raw = c.planar_asm_converged
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+      const rec = raw as Record<string, unknown>
+      const fk = typeof rec.filterKind === 'string' ? rec.filterKind : typeof rec.filter_kind === 'string' ? rec.filter_kind : null
+      const ord =
+        typeof rec.order === 'number' && Number.isFinite(rec.order)
+          ? rec.order
+          : rec.best_payload && typeof (rec.best_payload as Record<string, unknown>).order === 'number'
+            ? Number((rec.best_payload as Record<string, unknown>).order)
+            : null
+      if (!fk || ord === null) return null
+      if (typeof rec.filterKind === 'string' && typeof rec.order === 'number') {
+        return rec
+      }
+      // Upgrade legacy snake_case workspace_sync records cleanly
+      return {
+        filterKind: fk,
+        order: ord,
+        centerFreqMhz: Number(rec.centerFreqMhz ?? rec.center_freq_mhz ?? 0),
+        bandwidthMhz: Number(rec.bandwidthMhz ?? rec.bandwidth_mhz ?? 0),
+        substratePreset: String(rec.substratePreset ?? rec.substrate_preset ?? ''),
+        matrixSig: String(rec.matrixSig ?? ''),
+        jobId: String(rec.jobId ?? rec.job_id ?? ''),
+        status: String(rec.status ?? (rec.converged ? 'converged' : 'completed')),
+        bestRlDb: typeof rec.bestRlDb === 'number' ? rec.bestRlDb : typeof rec.best_rl_db === 'number' ? rec.best_rl_db : null,
+        bestIlDb: typeof rec.bestIlDb === 'number' ? rec.bestIlDb : typeof rec.best_il_db === 'number' ? rec.best_il_db : null,
+        bestVarsMm: (rec.bestVarsMm ?? rec.best_vars_mm ?? {}) as Record<string, number>,
+        bestPayload: (rec.bestPayload ?? rec.best_payload ?? {}) as Record<string, unknown>,
+        updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : Date.now(),
+      }
+    })(),
     em_scene_data: validateCachedSceneData(c.em_scene_data),
     em_cnc_tol:
       c.em_cnc_tol && typeof c.em_cnc_tol === 'object' && !Array.isArray(c.em_cnc_tol)
@@ -326,6 +357,19 @@ export function sanitizeCachedResults(raw: unknown, order: number): ProjectCache
     cme_result:
       c.cme_result && typeof c.cme_result === 'object' && !Array.isArray(c.cme_result)
         ? (c.cme_result as Record<string, unknown>)
+        : null,
+    cme_applied_indices: Array.isArray(c.cme_applied_indices)
+      ? c.cme_applied_indices.filter((n): n is number => typeof n === 'number' && Number.isInteger(n))
+      : null,
+    cme_recommended_depths:
+      c.cme_recommended_depths &&
+      typeof c.cme_recommended_depths === 'object' &&
+      !Array.isArray(c.cme_recommended_depths)
+        ? Object.fromEntries(
+            Object.entries(c.cme_recommended_depths as Record<string, unknown>).filter(
+              ([, v]) => typeof v === 'number' && Number.isFinite(v),
+            ) as Array<[string, number]>,
+          )
         : null,
   }
 }
@@ -678,12 +722,16 @@ export function validateProjectFile(raw: unknown): ValidatedProjectFileV5 {
       if (
         typeof s?.id !== 'string' ||
         typeof s?.label !== 'string' ||
-        !Array.isArray(s?.freq_mhz) ||
-        !Array.isArray(s?.s11_db) ||
-        !Array.isArray(s?.s21_db) ||
-        !Array.isArray(s?.group_delay_ns)
+        !isFiniteNumberArray(s?.freq_mhz) ||
+        !isFiniteNumberArray(s?.s11_db) ||
+        !isFiniteNumberArray(s?.s21_db) ||
+        !isFiniteNumberArray(s?.group_delay_ns) ||
+        s.freq_mhz.length === 0 ||
+        s.s11_db.length !== s.freq_mhz.length ||
+        s.s21_db.length !== s.freq_mhz.length ||
+        s.group_delay_ns.length !== s.freq_mhz.length
       ) {
-        throw new Error('snapshots 中存在损坏的快照记录')
+        throw new Error('snapshots 中存在损坏或长度不一致的快照记录')
       }
       snapshots.push(sn as SnapshotCurve)
     }
@@ -831,11 +879,11 @@ export function validateProjectFile(raw: unknown): ValidatedProjectFileV5 {
         return undefined
       }
       return {
-        ch1F0Mhz: Math.max(10, Math.min(200_000, ch1F0Mhz)),
-        ch1BwMhz: Math.max(1, Math.min(50_000, ch1BwMhz)),
-        ch2F0Mhz: Math.max(10, Math.min(200_000, ch2F0Mhz)),
-        ch2BwMhz: Math.max(1, Math.min(50_000, ch2BwMhz)),
-        order: Math.max(2, Math.min(12, ord)),
+        ch1F0Mhz: Math.max(1, Math.min(300_000, ch1F0Mhz)),
+        ch1BwMhz: Math.max(0.1, Math.min(100_000, ch1BwMhz)),
+        ch2F0Mhz: Math.max(1, Math.min(300_000, ch2F0Mhz)),
+        ch2BwMhz: Math.max(0.1, Math.min(100_000, ch2BwMhz)),
+        order: Math.max(2, Math.min(16, ord)),
         optJunction: typeof d.optJunction === 'boolean' ? d.optJunction : true,
       } satisfies DiplexerConfig
     })(),

@@ -70,7 +70,25 @@ export function BatchS2pEnvelopeChart({
         formatter: (params: unknown) => {
           const items = Array.isArray(params) ? params : []
           if (!items.length) return ''
-          const idx = (items[0] as { dataIndex?: number }).dataIndex ?? 0
+          const primary =
+            items.find((it) => (it as { seriesName?: string }).seriesName !== '目标回损线') ?? items[0]
+          const pRec = primary as { dataIndex?: number; seriesName?: string; value?: unknown }
+          let idx = -1
+          if (pRec.seriesName !== '目标回损线' && typeof pRec.dataIndex === 'number') {
+            idx = pRec.dataIndex
+          } else {
+            const xVal = Array.isArray(pRec.value) ? Number(pRec.value[0]) : Number.NaN
+            if (Number.isFinite(xVal)) {
+              let bestDist = Infinity
+              for (let k = 0; k < n; k++) {
+                const d = Math.abs(freqs[k] - xVal)
+                if (d < bestDist) {
+                  bestDist = d
+                  idx = k
+                }
+              }
+            }
+          }
           if (idx < 0 || idx >= n) return ''
           return [
             `<b>${freqs[idx]} MHz</b>`,

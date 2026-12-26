@@ -23,7 +23,7 @@ def least_squares(*args: Any, **kwargs: Any) -> Any:
 
     return _least_squares(*args, **kwargs)
 
-from app.core.cme import extract_coupling_matrix
+from app.core.cme import _estimate_single_port_phase, extract_coupling_matrix
 from app.core.matrix import CouplingMatrix
 from app.core.response import bandpass_to_lowpass_omega
 
@@ -147,19 +147,32 @@ def extract_dispersive_coupling_matrix(
 
     w_arr = bandpass_to_lowpass_omega(f_use, center_freq_mhz, bandwidth_mhz)
     # Focus fit on passband + transition region (|Omega| <= 2.8) for clean wideband edge accuracy
+    u_phys_arr = 2.0 * (f_use - float(center_freq_mhz)) / max(1e-9, float(bandwidth_mhz))
     fit_mask = np.abs(w_arr) <= 2.8
     if int(np.sum(fit_mask)) < max(15, 3 * n_res):
         fit_mask = np.ones_like(w_arr, dtype=bool)
     w_fit = w_arr[fit_mask]
+    u_fit = u_phys_arr[fit_mask]
     s11_fit = de_s11[fit_mask]
     s21_fit = de_s21[fit_mask]
     s22_fit = de_s22[fit_mask]
 
-    # Identify active coupling pairs (upper triangle off-diagonals with |M0| > 1e-4)
+    # Identify active coupling pairs from union of m0_init and target_matrix so edges zeroed by standard CME aren't dropped
+    ref_mat_union = (
+        np.asarray(target_matrix.matrix, dtype=np.float64)
+        if isinstance(target_matrix, CouplingMatrix)
+        else (np.asarray(target_matrix, dtype=np.float64) if target_matrix is not None else None)
+    )
     active_edges: list[tuple[int, int]] = []
     for i in range(n_tot):
         for j in range(i + 1, n_tot):
-            if abs(m0_init[i, j]) > 1e-4:
+            in_init = abs(m0_init[i, j]) > 1e-4
+            in_ref = (
+                ref_mat_union is not None
+                and ref_mat_union.shape == (n_tot, n_tot)
+                and abs(ref_mat_union[i, j]) > 1e-4
+            )
+            if in_init or in_ref:
                 active_edges.append((i, j))
 
     # Evaluate standard (zero-slope) baseline RMSE on complex de-embedded residuals.
@@ -180,7 +193,15 @@ def extract_dispersive_coupling_matrix(
     )
     std_rmse = float(math.sqrt(2.0 * float(np.mean(base_diff * base_diff))))
 
-    def _run_trf_from_seed(seed_mat: np.ndarray, edges: list[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray, float, tuple[float, float, float, float], float]:
+    def _run_trf_from_seed(
+        seed_mat: np.ndarray,
+        edges: list[tuple[int, int]],
+        *,
+        phase_fit: np.ndarray = u_fit,
+        s11_target: np.ndarray = s11_fit,
+        s21_target: np.ndarray = s21_fit,
+        s22_target: np.ndarray = s22_fit,
+    ) -> tuple[np.ndarray, np.ndarray, float, tuple[float, float, float, float], float]:
         n_e_loc = len(edges)
         n_params = n_res + 2 * n_e_loc + 5
         eff_nfev = max(int(max_nfev), 6 * n_params)
@@ -197,7 +218,7 @@ def extract_dispersive_coupling_matrix(
         # caller explicitly opts into local passband I/O dispersion fitting.
         slope_cap = np.array(
             [
-                max(0.05, float(max_slope_ratio) * abs(seed_mat[i, j]))
+                max(1e-6, float(max_slope_ratio) * max(abs(seed_mat[i, j]), 1e-3))
                 if (allow_io_dispersion or (1 <= i <= n_res and 1 <= j <= n_res))
                 else 1e-12
                 for i, j in edges
@@ -284,9 +305,9 @@ def extract_dispersive_coupling_matrix(
             sol = _safe_batched_solve(a_batch, rhs_loc)
             x0 = sol[:, :, 0]
             xl = sol[:, :, 1]
-            e1 = np.exp(2j * (dp1 + dt1 * w_fit))
-            e12 = np.exp(1j * ((dp1 + dp2) + (dt1 + dt2) * w_fit))
-            e2 = np.exp(2j * (dp2 + dt2 * w_fit))
+            e1 = np.exp(2j * (dp1 + dt1 * phase_fit))
+            e12 = np.exp(1j * ((dp1 + dp2) + (dt1 + dt2) * phase_fit))
+            e2 = np.exp(2j * (dp2 + dt2 * phase_fit))
             p11 = (1.0 + 2j * x0[:, 0]) * e1
             p21 = (-2j * x0[:, n_tot - 1]) * e12
             p22 = (1.0 + 2j * xl[:, n_tot - 1]) * e2
@@ -299,12 +320,12 @@ def extract_dispersive_coupling_matrix(
             _, _, _, _, _, p11, p21, p22 = _eval_state(vec)
             return np.concatenate(
                 [
-                    (p11 - s11_fit).real,
-                    (p11 - s11_fit).imag,
-                    (p21 - s21_fit).real,
-                    (p21 - s21_fit).imag,
-                    (p22 - s22_fit).real,
-                    (p22 - s22_fit).imag,
+                    (p11 - s11_target).real,
+                    (p11 - s11_target).imag,
+                    (p21 - s21_target).real,
+                    (p21 - s21_target).imag,
+                    (p22 - s22_target).real,
+                    (p22 - s22_target).imag,
                 ]
             )
 
@@ -346,15 +367,15 @@ def extract_dispersive_coupling_matrix(
             j21[:, sig_idx] = 2.0 * sum_xl_x0 * e12
             j22[:, sig_idx] = -2.0 * sum_xl_sq * e2
 
-            # Residual port phase loading (dp1, dt1, dp2, dt2)
+            # Residual port phase loading (dp1, dt1, dp2, dt2) in selected phase coordinate
             j11[:, sig_idx + 1] = 2j * p11
-            j11[:, sig_idx + 2] = 2j * w_fit * p11
+            j11[:, sig_idx + 2] = 2j * phase_fit * p11
             j21[:, sig_idx + 1] = 1j * p21
-            j21[:, sig_idx + 2] = 1j * w_fit * p21
+            j21[:, sig_idx + 2] = 1j * phase_fit * p21
             j21[:, sig_idx + 3] = 1j * p21
-            j21[:, sig_idx + 4] = 1j * w_fit * p21
+            j21[:, sig_idx + 4] = 1j * phase_fit * p21
             j22[:, sig_idx + 3] = 2j * p22
-            j22[:, sig_idx + 4] = 2j * w_fit * p22
+            j22[:, sig_idx + 4] = 2j * phase_fit * p22
 
             return np.vstack([j11.real, j11.imag, j21.real, j21.imag, j22.real, j22.imag])
 
@@ -370,8 +391,8 @@ def extract_dispersive_coupling_matrix(
         _, ms_raw, _, _ = _unpack(opt_loc.x, clamp_pd=False)
         m0_o, ms_o, sig_o, dph_o = _unpack(opt_loc.x, clamp_pd=True)
         dp1_o, dt1_o, dp2_o, dt2_o = dph_o
-        ph1_o = dp1_o + dt1_o * w_fit
-        ph2_o = dp2_o + dt2_o * w_fit
+        ph1_o = dp1_o + dt1_o * phase_fit
+        ph2_o = dp2_o + dt2_o * phase_fit
         e1_o = np.exp(2j * ph1_o)
         e21_o = np.exp(1j * (ph1_o + ph2_o))
         e2_o = np.exp(2j * ph2_o)
@@ -387,9 +408,9 @@ def extract_dispersive_coupling_matrix(
                 np.sqrt(
                     np.mean(
                         (
-                            np.abs(p11_t - s11_fit) ** 2
-                            + np.abs(p21_t - s21_fit) ** 2
-                            + np.abs(p22_t - s22_fit) ** 2
+                            np.abs(p11_t - s11_target) ** 2
+                            + np.abs(p21_t - s21_target) ** 2
+                            + np.abs(p22_t - s22_target) ** 2
                         )
                         / 3.0
                     )
@@ -413,6 +434,7 @@ def extract_dispersive_coupling_matrix(
         rmse_o = _rmse_for_sigma(sig_o)
         return m0_o, ms_o, sig_o, dph_o, rmse_o
 
+    used_phase_full = u_phys_arr
     m0_opt, ms_opt, sig_opt, (dp1_opt, dt1_opt, dp2_opt, dt2_opt), disp_rmse = _run_trf_from_seed(
         m0_init, active_edges
     )
@@ -439,6 +461,35 @@ def extract_dispersive_coupling_matrix(
                     disp_rmse = rmse_ref
                     active_edges = ref_edges
 
+    # Waveguide / dispersive feed-line phase basis check: if linear-f TEM basis still has residual
+    # (> 1e-3) on the raw wideband sweep, test Omega-linear port phase de-embedding and adopt if
+    # it slashes residual by > 40% (eliminates quadratic Omega vs u_phys bias on dispersive ports).
+    if disp_rmse > 1e-3 and f_arr.size == f_use.size and np.allclose(f_arr, f_use, rtol=1e-6, atol=1e-6):
+        ms_sq = float(np.sum(m0_init[0, 1 : n_res + 1] ** 2)) or 1.0
+        ml_sq = float(np.sum(m0_init[n_res + 1, 1 : n_res + 1] ** 2)) or 1.0
+        p1_w, t1_w, _ = _estimate_single_port_phase(w_arr, s11_arr, init_m_sq=ms_sq, u_phys=w_arr)
+        p2_w, t2_w, _ = _estimate_single_port_phase(w_arr, s22_arr, init_m_sq=ml_sq, u_phys=w_arr)
+        ph1_w = p1_w + t1_w * w_arr
+        ph2_w = p2_w + t2_w * w_arr
+        de_s11_w = s11_arr * np.exp(-2j * ph1_w)
+        de_s21_w = s21_arr * np.exp(-1j * (ph1_w + ph2_w))
+        de_s22_w = s22_arr * np.exp(-2j * ph2_w)
+        if np.real(np.vdot(de_s21, de_s21_w)) < 0.0:
+            de_s21_w = -de_s21_w
+        m0_w, ms_w, sig_w, dph_w, rmse_w = _run_trf_from_seed(
+            m0_opt,
+            active_edges,
+            phase_fit=w_fit,
+            s11_target=de_s11_w[fit_mask],
+            s21_target=de_s21_w[fit_mask],
+            s22_target=de_s22_w[fit_mask],
+        )
+        if rmse_w < 0.6 * disp_rmse:
+            m0_opt, ms_opt, sig_opt = m0_w, ms_w, sig_w
+            dp1_opt, dt1_opt, dp2_opt, dt2_opt = dph_w
+            disp_rmse = rmse_w
+            used_phase_full = w_arr
+
     # If optimizer somehow didn't beat baseline, keep baseline cleanly
     if disp_rmse > std_rmse + 1e-6:
         m0_opt = m0_init
@@ -446,10 +497,11 @@ def extract_dispersive_coupling_matrix(
         sig_opt = sigma_init
         dp1_opt = dt1_opt = dp2_opt = dt2_opt = 0.0
         disp_rmse = std_rmse
+        used_phase_full = u_phys_arr
 
     s11_full, s21_full, _ = simulate_dispersive_coupling_matrix(m0_opt, ms_opt, omega_norm=w_arr, sigma_loss=sig_opt)
-    ph1_full = dp1_opt + dt1_opt * w_arr
-    ph2_full = dp2_opt + dt2_opt * w_arr
+    ph1_full = dp1_opt + dt1_opt * used_phase_full
+    ph2_full = dp2_opt + dt2_opt * used_phase_full
     s11_full = s11_full * np.exp(2j * ph1_full)
     s21_full = s21_full * np.exp(1j * (ph1_full + ph2_full))
 

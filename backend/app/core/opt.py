@@ -1898,6 +1898,56 @@ def run_space_mapping(
         end_wall_clearances_mm=end_wall_clearances_mm,
         top_diel=top_diel,
     )
+    has_user_geom_overrides = any(
+        ov is not None
+        for ov in (rod_lengths_mm, iris_widths_mm, tap_heights_mm, cross_dims_mm, post_spacings_mm)
+    )
+    analytical_nom = (
+        build_initial_physical_design(
+            target_cm,
+            center_freq_mhz=center_freq_mhz,
+            bandwidth_mhz=bandwidth_mhz,
+            filter_kind=filter_kind,
+            cavity_width_mm=cavity_width_mm,
+            substrate_er=substrate_er,
+            substrate_height_mm=substrate_height_mm,
+            cavity_height_mm=cavity_height_mm,
+            rod_diameter_mm=rod_diameter_mm,
+            channel_mode=eff_channel_mode,
+            cross_section=cross_section,
+            cavity_corner_radius_mm=cavity_corner_radius_mm,
+            post_cross_section=post_cross_section,
+            post_style=post_style,
+            top_hat_diameter_mm=top_hat_diameter_mm,
+            top_hat_thickness_mm=top_hat_thickness_mm,
+            hollow_bore_diameter_mm=hollow_bore_diameter_mm,
+            hollow_bore_depth_mm=hollow_bore_depth_mm,
+            housing_material=housing_material,
+            resonator_material=resonator_material,
+            end_wall_clearances_mm=end_wall_clearances_mm,
+            top_diel=top_diel,
+        )
+        if has_user_geom_overrides
+        else init_design
+    )
+    # Only anchor the surrogate around analytical_nom when user overrides represent a detuned
+    # perturbation of the SAME resonator family (within ±12% of analytical rod length); if a
+    # calibrated SIR / top-hat / custom geometry deviates >12%, anchor at init_design so the
+    # analytical surrogate does not hallucinate an artificial multi-GHz frequency offset.
+    use_analytical_nom = False
+    if has_user_geom_overrides and len(init_design.resonator_lengths_mm) == len(
+        analytical_nom.resonator_lengths_mm
+    ):
+        max_rod_rel = max(
+            abs(a - b) / max(abs(b), 1e-6)
+            for a, b in zip(
+                init_design.resonator_lengths_mm,
+                analytical_nom.resonator_lengths_mm,
+                strict=True,
+            )
+        )
+        use_analytical_nom = max_rod_rel <= 0.12
+    surrogate_nom = analytical_nom if use_analytical_nom else init_design
     evaluator = fine_evaluator or (
         lambda d: evaluate_fine_em_surrogate(
             d,
@@ -1906,7 +1956,7 @@ def run_space_mapping(
             bandwidth_mhz=bandwidth_mhz,
             num_points=201,
             span_factor=3.0,
-            nominal_design=init_design,
+            nominal_design=surrogate_nom,
         )
     )
     n = target_cm.order
@@ -2277,6 +2327,13 @@ def run_space_mapping(
                 trust_radius=tr_state.trust_radius,
             )
         x_next = np.clip(x_base + step, lb, ub)
+        if filter_kind == "coaxial_cavity":
+            # Dynamic coupled clamp: keep taps physically anchored on current resonator posts
+            x_next[port_start] = min(float(x_next[port_start]), max(float(lb[port_start]), float(x_next[0]) * 0.92))
+            x_next[port_start + 1] = min(
+                float(x_next[port_start + 1]),
+                max(float(lb[port_start + 1]), float(x_next[n - 1]) * 0.92),
+            )
         if float(np.linalg.norm(x_next - x_base)) < 1e-5:
             break
         x_f = x_next

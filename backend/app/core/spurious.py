@@ -273,6 +273,11 @@ def analyze_wideband_spurious(
     cavity_width_mm: float = 24.0,
     cavity_height_mm: float = 24.0,
     rod_length_mm: float | None = None,
+    radius_mm: float | None = None,
+    puck_diameter_mm: float | None = None,
+    puck_height_mm: float | None = None,
+    ch2_center_freq_mhz: float | None = None,
+    ch2_bandwidth_mhz: float | None = None,
     substrate_er: float = 3.48,
     substrate_h_mm: float = 0.508,
     z0_ohm: float = 50.0,
@@ -519,9 +524,9 @@ def analyze_wideband_spurious(
             )
             peaks.append((f_h, bw_h, pk_db))
 
-        # Metallic enclosure TE101 box cutoff mode
-        w_eff = max(4.0, float(cavity_width_mm))
-        h_eff = max(4.0, float(cavity_height_mm))
+        # Metallic enclosure TE101 box cutoff mode (support mmWave cavities down to 0.5 mm)
+        w_eff = max(0.5, float(cavity_width_mm))
+        h_eff = max(0.5, float(cavity_height_mm))
         f_te101 = 0.5 * C0_MM_MHZ * math.sqrt((1.0 / w_eff) ** 2 + (1.0 / h_eff) ** 2)
         if f_te101 <= f_max:
             ratio_box = f_te101 / f0
@@ -626,14 +631,19 @@ def analyze_wideband_spurious(
     elif filter_kind in ("waveguide_iris", "siw_cavity"):
         is_siw = filter_kind == "siw_cavity"
         er = max(1.0, float(substrate_er)) if is_siw else 1.0
-        # Standard WR-band / SIW effective broadwall width a_eff
+        # Standard WR-band / SIW effective broadwall width a_eff (support mmWave down to 0.5 mm / 0.2 mm)
         # For rectangular waveguide operating near center of TE10 band, f_c10 ≈ 0.65 * f0
         a_eff = (
-            max(4.0, float(cavity_width_mm))
+            max(0.5, float(cavity_width_mm))
             if cavity_width_mm > 0 and abs(C0_MM_MHZ / (2.0 * cavity_width_mm * math.sqrt(er)) - 0.68 * f0) < 0.35 * f0
             else C0_MM_MHZ / (2.0 * 0.68 * f0 * math.sqrt(er))
         )
-        b_eff = float(substrate_h_mm) if is_siw else max(2.0, 0.45 * a_eff)
+        if is_siw:
+            b_eff = max(0.05, float(substrate_h_mm))
+        elif cavity_height_mm > 0 and 0.1 * a_eff <= float(cavity_height_mm) <= 1.2 * a_eff:
+            b_eff = max(0.2, float(cavity_height_mm))
+        else:
+            b_eff = max(0.2, 0.45 * a_eff)
         f_c10 = C0_MM_MHZ / (2.0 * a_eff * math.sqrt(er))
         f_c20 = 2.0 * f_c10
         f_c30 = 3.0 * f_c10
@@ -694,10 +704,12 @@ def analyze_wideband_spurious(
             peaks.append((f_c30 * 1.04, bw * 2.4, -8.0))
 
     elif filter_kind == "waveguide_circular":
-        # Circular waveguide TE11 fundamental mode (p'_11 = 1.8412); first higher-order Bessel roots:
-        # TM01 (p_01 = 2.4048 -> 1.306*fc), TE21 (p'_21 = 3.0542 -> 1.659*fc), TE01/TM11 (3.8317 -> 2.081*fc)
-        # Typical operating point f0 ≈ 1.25 * f_c(TE11)
-        f_c11 = f0 / 1.25
+        # Circular waveguide TE11 fundamental mode (p'_11 = 1.8412); use explicit radius_mm when provided,
+        # otherwise standard single-mode sizing f_c11 = f0 / 1.25 (avoid misreading coaxial default cavity_width_mm).
+        if radius_mm is not None and float(radius_mm) > 0.5:
+            f_c11 = (1.8412 * C0_MM_MHZ) / (2.0 * math.pi * float(radius_mm))
+        else:
+            f_c11 = f0 / 1.25
         f_tm01 = f_c11 * (2.4048 / 1.8412)
         f_te21 = f_c11 * (3.0542 / 1.8412)
         f_te01 = f_c11 * (3.8317 / 1.8412)
@@ -708,7 +720,7 @@ def analyze_wideband_spurious(
             ("圆波导 TE112 二阶纵模", f_te112, -5.0, "critical", "圆腔长度 λg/2 的二阶纵模主泄漏通带；缩短腔长或结合不同腔径交错可有效展宽阻带"),
             ("圆波导 TE01/TM11 简并高次模", f_te01, -13.0, "info", "高阻带简并模，必要时级联低通或矩形波导过渡段抑制"),
         ]:
-            if f_m > f0 * 1.02 and f_m <= f_max:
+            if f_m >= f0 * 0.85 and f_m <= f_max:
                 spurious_modes.append(
                     SpuriousModeItem(
                         mode_name=m_name,
@@ -722,12 +734,32 @@ def analyze_wideband_spurious(
                 peaks.append((f_m, bw * 1.8, pk))
 
     elif filter_kind == "bandstop_notch":
-        # Quarter-wave bandstop resonators (coax notch or microstrip open/short stub) repeat strongly at odd harmonics (3f0, 5f0),
-        # with mild even-harmonic / dispersion perturbation near 2f0.
-        for m_name, ratio, pk, sev, tip in [
-            ("2×f₀ 二次谐波/微带色散寄生", 2.0, -14.0, "info", "同轴均匀 TEM 支节 2f₀ 处开路抑制较弱，微带支节受色散影响可能出现轻度寄生凹陷"),
-            ("3×f₀ 三次奇次谐波强寄生陷波", 3.0, -3.5, "critical", "λ/4 支节在 3f₀ 处呈 3λ/4 等效谐振，必然产生二次阻带；若需宽通带可采用阶梯阻抗 SIR 支节推高 3f₀"),
-            ("5×f₀ 五次奇次谐波寄生", 5.0, -5.5, "warning", "高次奇次谐波陷波带，级联低通可清除 3f₀ 以上寄生"),
+        # True bandstop wideband response: ~0 dB passband everywhere with deep stopband notches at f0, 3*f0, 5*f0!
+        from app.core.dr_bandstop_synth import simulate_bandstop_s_params
+
+        qu_bs = (
+            float(np.mean(unloaded_q))
+            if isinstance(unloaded_q, list) and unloaded_q
+            else (float(unloaded_q) if isinstance(unloaded_q, (int, float)) and unloaded_q > 10.0 else 1500.0)
+        )
+        bs_sim = simulate_bandstop_s_params(
+            order=n,
+            center_freq_mhz=f0,
+            stopband_bw_mhz=bw,
+            passband_rl_db=return_loss_db,
+            unloaded_q=qu_bs,
+            num_points=len(freq_mhz),
+            cm=cm,
+        )
+        # Interpolate fundamental bandstop curve onto wideband grid (passband ~0 dB outside fundamental notch)
+        s21_bs = np.interp(freq_mhz, bs_sim["freq_mhz"], bs_sim["s21_db"], left=-0.15, right=-0.15)
+        s11_bs = np.interp(freq_mhz, bs_sim["freq_mhz"], bs_sim["s11_db"], left=-24.0, right=-24.0)
+        notch_depth_fund = float(np.min(s21_bs))
+
+        for m_name, ratio, dip_db, sev, tip in [
+            ("2×f₀ 二次谐波/微带色散轻微凹陷", 2.0, -4.5, "info", "同轴均匀 TEM 支节 2f₀ 处开路几乎无陷波，微带支节受色散影响可能出现轻度插入损耗凹陷"),
+            ("3×f₀ 三次奇次谐波强寄生阻带", 3.0, max(-45.0, 0.85 * notch_depth_fund), "critical", "λ/4 支节在 3f₀ 处呈 3λ/4 等效谐振，必然产生二次强阻带；可改用阶梯阻抗 SIR 支节将 3f₀ 推高至 >3.8f₀"),
+            ("5×f₀ 五次奇次谐波寄生阻带", 5.0, max(-35.0, 0.70 * notch_depth_fund), "warning", "高次奇次谐波寄生陷波带，若需超宽上通带请缩短谐振支节电长度"),
         ]:
             f_m = f0 * ratio
             if f_m <= f_max:
@@ -736,19 +768,101 @@ def analyze_wideband_spurious(
                         mode_name=m_name,
                         freq_mhz=round(f_m, 1),
                         ratio_to_f0=ratio,
-                        peak_s21_db=pk,
+                        peak_s21_db=round(float(dip_db), 1),
                         severity=sev,
                         mitigation_tip=tip,
                     )
                 )
-                peaks.append((f_m, bw * 1.6, pk))
+                # Carve physical harmonic stopband notch dip into the ~0 dB passband
+                bw_m = bw * (1.2 if ratio == 3.0 else 1.4)
+                x_m = (freq_mhz - f_m) / max(0.5 * bw_m, 1.0)
+                n_eff = max(2, min(n, 4))
+                notch_attn = abs(dip_db) / (1.0 + np.power(np.abs(x_m), 2 * n_eff))
+                s21_bs = np.minimum(s21_bs, -notch_attn)
+                # Reflected power conservation near harmonic notch
+                s21_lin_m = 10.0 ** (np.clip(s21_bs, -95.0, -0.05) / 20.0)
+                s11_bs = np.maximum(s11_bs, 10.0 * np.log10(np.clip(1.0 - s21_lin_m**2, 1e-4, 0.995)))
+
+        spurious_modes.sort(key=lambda m: m.freq_mhz)
+        first_sp = spurious_modes[0].freq_mhz if spurious_modes else None
+        sfw = (first_sp - (f0 + 0.5 * bw)) if first_sp is not None else (f_max - (f0 + 0.5 * bw))
+        sf_ratio = (first_sp / f0) if first_sp is not None else max_mult
+        return WidebandSpuriousResult(
+            filter_kind=filter_kind,
+            fundamental_mhz=f0,
+            max_freq_mhz=f_max,
+            freq_mhz=freq_mhz,
+            s21_db=s21_bs,
+            s11_db=s11_bs,
+            spurious_modes=spurious_modes,
+            first_spurious_mhz=first_sp,
+            spurious_free_window_mhz=round(max(0.0, sfw), 1),
+            spurious_free_ratio=round(sf_ratio, 2),
+            electrical_length_deg=90.0,
+            summary=(
+                f"带阻/陷波宽带响应 ({f_min:.0f}–{f_max:.0f} MHz)：主阻带位于 {f0:.0f} MHz，"
+                + (
+                    f"首个谐波寄生阻带「{spurious_modes[0].mode_name}」位于 {first_sp:.0f} MHz ({sf_ratio:.2f}×f₀)。"
+                    if first_sp is not None
+                    else f"在 {max_mult:.1f}×f₀ 内无显著谐波阻带。"
+                )
+            ),
+        )
+
+    elif filter_kind == "diplexer_manifold":
+        # Dual-channel diplexer wideband harmonic & TX-harmonic-in-RX interference check
+        lambda0 = C0_MM_MHZ / f0
+        eff_rod = float(rod_length_mm) if (rod_length_mm and rod_length_mm > 0.5) else (0.175 * lambda0)
+        theta0 = max(0.25, min(math.pi / 2.0 - 0.02, (2.0 * math.pi * eff_rod) / lambda0))
+        elec_len_deg = round(math.degrees(theta0), 1)
+        f_rx = float(ch2_center_freq_mhz) if (ch2_center_freq_mhz and ch2_center_freq_mhz > 0.0) else (f0 * 1.12)
+        bw_rx = float(ch2_bandwidth_mhz) if (ch2_bandwidth_mhz and ch2_bandwidth_mhz > 0.0) else bw
+        if f_rx <= f_max and abs(f_rx - f0) > 0.5 * bw:
+            spurious_modes.append(
+                SpuriousModeItem(
+                    mode_name="双工器第二通道通带 (Ch2 / RX Band)",
+                    freq_mhz=round(f_rx, 1),
+                    ratio_to_f0=round(f_rx / f0, 2),
+                    peak_s21_db=-1.0,
+                    severity="info",
+                    mitigation_tip="双工器需确保 Ch1 发射谐波 (2f_TX / 3f_TX) 与腔体高次模远离 Ch2 接收通带及互调产物落点",
+                )
+            )
+            peaks.append((f_rx, bw_rx, -1.0))
+        harmonics = _solve_combline_harmonics(theta0, max_mult)
+        for idx, ratio in harmonics:
+            f_h = f0 * ratio
+            hits_rx = abs(f_h - f_rx) <= 1.5 * bw_rx
+            spurious_modes.append(
+                SpuriousModeItem(
+                    mode_name=f"双工器 Ch1 通道第 {idx} 次谐波{' (落入 Ch2 接收带!)' if hits_rx else ''}",
+                    freq_mhz=round(f_h, 1),
+                    ratio_to_f0=round(ratio, 2),
+                    peak_s21_db=-1.5 if idx == 2 else -2.8,
+                    severity="critical",
+                    mitigation_tip=(
+                        "警告：Ch1 谐波直接命中 Ch2 通带，必须缩短谐振杆电长度或在公共口加装低通抑谐波！"
+                        if hits_rx
+                        else f"当前电长度 {elec_len_deg:.1f}°，缩短杆长并增大顶端电容可推高双工器谐波通带"
+                    ),
+                )
+            )
+            peaks.append((f_h, bw * 1.35, -1.5 if idx == 2 else -2.8))
 
     else:
-        # Dielectric Resonator TE01delta or generic cavity fallback
+        # Dielectric Resonator TE01delta: refine HEM11d/TM01d spacing using actual puck H/D aspect ratio
+        hd_ratio = 0.42
+        if puck_diameter_mm and puck_height_mm and puck_diameter_mm > 0.5 and puck_height_mm > 0.2:
+            hd_ratio = float(puck_height_mm) / float(puck_diameter_mm)
+        # Optimal spurious separation occurs near H/D ≈ 0.42 (HEM11d ~1.36*f0, TM01d ~1.58*f0)
+        # Larger H/D pushes TM01d down; smaller H/D pushes HEM11d down.
+        hem_ratio = max(1.12, min(1.48, 1.36 - 0.35 * abs(hd_ratio - 0.42)))
+        tm_ratio = max(1.22, min(1.75, 1.58 - 0.45 * max(0.0, hd_ratio - 0.42)))
+        te_high_ratio = max(1.55, min(2.20, 1.92 - 0.30 * (hd_ratio - 0.42)))
         for m_name, ratio, pk, sev, tip in [
-            ("HEM11δ 混合高次模", 1.36, -6.5, "critical", "优化介质柱高径比 H/D ≈ 0.40~0.44 并采用对称磁耦合环可最大化 TE01δ-HEM11δ 间隔"),
-            ("TM01δ 轴向电模", 1.58, -10.0, "warning", "适当增大金属屏蔽盖间隙并控制石英支撑柱高度"),
-            ("TE01,1+δ 二阶纵模", 1.92, -4.0, "critical", "需通过级联低通或减小介质柱高度抑制"),
+            ("HEM11δ 混合高次模", hem_ratio, -6.5, "critical", f"当前介质柱高径比 H/D ≈ {hd_ratio:.2f}（推荐 0.40~0.44 配合对称磁耦合环最大化 TE01δ-HEM11δ 间隔）"),
+            ("TM01δ 轴向电模", tm_ratio, -10.0, "warning", "适当增大金属屏蔽盖间隙并控制石英支撑柱高度"),
+            ("TE01,1+δ 二阶纵模", te_high_ratio, -4.0, "critical", "需通过级联低通或减小介质柱高度抑制"),
         ]:
             f_m = f0 * ratio
             if f_m <= f_max:
@@ -756,7 +870,7 @@ def analyze_wideband_spurious(
                     SpuriousModeItem(
                         mode_name=m_name,
                         freq_mhz=round(f_m, 1),
-                        ratio_to_f0=ratio,
+                        ratio_to_f0=round(ratio, 2),
                         peak_s21_db=pk,
                         severity=sev,
                         mitigation_tip=tip,
@@ -777,14 +891,16 @@ def analyze_wideband_spurious(
     in_fund = np.abs(freq_mhz - f0) <= 2.2 * bw
     s11_db[in_fund] = sim.s11_db[in_fund]
 
-    first_sp = spurious_modes[0].freq_mhz if spurious_modes else None
+    non_info_modes = [m for m in spurious_modes if m.severity != "info"]
+    first_mode = non_info_modes[0] if non_info_modes else (spurious_modes[0] if spurious_modes else None)
+    first_sp = first_mode.freq_mhz if first_mode is not None else None
     sfw = (first_sp - (f0 + 0.5 * bw)) if first_sp is not None else (f_max - (f0 + 0.5 * bw))
     sf_ratio = (first_sp / f0) if first_sp is not None else max_mult
     summary = (
         f"宽带寄生与高次模分析 ({f_min:.0f}–{f_max:.0f} MHz)："
         + (
-            f"首个寄生模「{spurious_modes[0].mode_name}」位于 {first_sp:.0f} MHz ({sf_ratio:.2f}×f₀)，无寄生窗口约 {max(0.0, sfw):.0f} MHz。"
-            if first_sp is not None
+            f"首个寄生模「{first_mode.mode_name}」位于 {first_sp:.0f} MHz ({sf_ratio:.2f}×f₀)，无寄生窗口约 {max(0.0, sfw):.0f} MHz。"
+            if first_mode is not None and first_sp is not None
             else f"在 {max_mult:.1f}×f₀ 频段内未检出显著寄生通带。"
         )
     )

@@ -1316,41 +1316,53 @@ def evaluate_tolerance_margin_report(
             ).s11
         ds_arr = s11_f_pb - s11_m_pb
 
-    def _eval_rl(dx_phys: np.ndarray) -> float:
-        m_c = _apply_coarse_delta_to_matrix(
-            m_base,
-            b_arr @ dx_phys,
-            var_kinds,
-            var_indices,
-            paired_symmetry=paired_symmetry,
-            magnitude_oriented_couplings=magnitude_oriented_couplings,
-            var_cm_pairs=var_cm_pairs,
-        )
-        if ms_arr is not None:
-            s11 = simulate_dispersive_coupling_matrix(m_c, ms_arr, omega_norm=w_pb, sigma_loss=sigma_eff)[0]
-        else:
-            s11 = simulate_coupling_matrix(
-                CouplingMatrix.from_array(m_c, cm_extracted.topology),
-                center_freq_mhz=center_freq_mhz,
-                bandwidth_mhz=bandwidth_mhz,
-                freq_mhz=f_pb,
-                unloaded_q=qu_eff,
-            ).s11
-        if ds_arr is not None:
-            s11 = s11 + ds_arr
-        return float(-20.0 * np.log10(max(1e-12, float(np.max(np.abs(s11))))))
-
     n_v = len(var_names)
     tol = max(1e-4, float(cnc_tolerance_mm))
-    nom_rl = _eval_rl(np.zeros(n_v, dtype=np.float64))
-    worst_rl = nom_rl
-    ranking: list[dict[str, Any]] = []
-
+    # Build all evaluation offsets at once: [0, +e_0, -e_0, ..., +e_{n-1}, -e_{n-1}, multi_var_corners...]
+    corner_offsets: list[np.ndarray] = [np.zeros(n_v, dtype=np.float64)]
     for i in range(n_v):
         e_i = np.zeros(n_v, dtype=np.float64)
         e_i[i] = tol
-        rl_plus = _eval_rl(e_i)
-        rl_minus = _eval_rl(-e_i)
+        corner_offsets.append(e_i)
+        corner_offsets.append(-e_i)
+    mv_corners = _build_multi_var_tolerance_corners(b_arr, var_kinds, tol)
+    corner_offsets.extend(mv_corners)
+
+    m_batch = np.stack(
+        [
+            _apply_coarse_delta_to_matrix(
+                m_base,
+                b_arr @ dx_phys,
+                var_kinds,
+                var_indices,
+                paired_symmetry=paired_symmetry,
+                magnitude_oriented_couplings=magnitude_oriented_couplings,
+                var_cm_pairs=var_cm_pairs,
+            )
+            for dx_phys in corner_offsets
+        ],
+        axis=0,
+    )
+    if ms_arr is not None:
+        rls = []
+        for idx_c in range(m_batch.shape[0]):
+            s11 = simulate_dispersive_coupling_matrix(m_batch[idx_c], ms_arr, omega_norm=w_pb, sigma_loss=sigma_eff)[0]
+            if ds_arr is not None:
+                s11 = s11 + ds_arr
+            rls.append(float(-20.0 * np.log10(max(1e-12, float(np.max(np.abs(s11)))))))
+    else:
+        s11_batch, _ = solve_s_params_batch_schur_eigh(m_batch, w_pb, sigma=sigma_eff)
+        if ds_arr is not None:
+            s11_batch = s11_batch + ds_arr[None, :]
+        max_abs = np.maximum(1e-12, np.max(np.abs(s11_batch), axis=1))
+        rls = [float(v) for v in (-20.0 * np.log10(max_abs))]
+
+    nom_rl = rls[0]
+    worst_rl = nom_rl
+    ranking: list[dict[str, Any]] = []
+    for i in range(n_v):
+        rl_plus = rls[1 + 2 * i]
+        rl_minus = rls[2 + 2 * i]
         w_i = min(rl_plus, rl_minus)
         worst_rl = min(worst_rl, w_i)
         ranking.append(
@@ -1361,10 +1373,8 @@ def evaluate_tolerance_margin_report(
                 "rl_drop_db": round(max(0.0, nom_rl - w_i), 2),
             }
         )
-
-    # Check multi-variable worst-case vertices inside the [-tol, +tol]^n cube
-    for c_mv in _build_multi_var_tolerance_corners(b_arr, var_kinds, tol):
-        worst_rl = min(worst_rl, _eval_rl(c_mv))
+    for idx_mv in range(1 + 2 * n_v, len(rls)):
+        worst_rl = min(worst_rl, rls[idx_mv])
 
     ranking.sort(key=lambda item: float(item["rl_drop_db"]), reverse=True)
     return {

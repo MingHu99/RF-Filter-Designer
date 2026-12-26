@@ -225,7 +225,13 @@ def extract_native_coax_hfss_spec(
         if raw_iris_t is not None and len(raw_iris_t) == n - 1
         else [t_iris] * (n - 1)
     )
-    # V5.1 3-axis CNC full-height slots (no upper lintel) + per-iris independent top-lid coupling screws
+    raw_iris_h = getattr(params, "iris_heights_mm", None)
+    iris_heights = (
+        [max(0.1, min(h, float(x))) for x in raw_iris_h]
+        if raw_iris_h is not None and len(raw_iris_h) == n - 1
+        else [h] * (n - 1)
+    )
+    # Per-iris independent top-lid coupling screws (plus optional partial-height upper lintel parity)
     raw_iris_sc = getattr(params, "iris_screw_depths_mm", None)
     iris_screw_depths = (
         [max(0.0, min(h - 0.3, float(x))) for x in raw_iris_sc]
@@ -267,13 +273,16 @@ def extract_native_coax_hfss_spec(
     tap_arm_t = float(getattr(params, "tap_arm_thickness_mm", 1.8))
     tap_wall_gap_req = float(getattr(params, "tap_wall_clearance_mm", 1.2))
 
-    # Normalize mirrored iris thicknesses BEFORE computing cavity centers when Even/Odd half_symmetry is active
+    # Normalize mirrored iris thicknesses & heights BEFORE computing cavity centers when Even/Odd half_symmetry is active
     if is_even_odd_sym:
         for i in range((n - 1) // 2):
             m_i = (n - 2) - i
             avg_t = round(0.5 * (iris_thicknesses[i] + iris_thicknesses[m_i]), 4)
             iris_thicknesses[i] = avg_t
             iris_thicknesses[m_i] = avg_t
+            avg_h_sym = round(0.5 * (iris_heights[i] + iris_heights[m_i]), 4)
+            iris_heights[i] = avg_h_sym
+            iris_heights[m_i] = avg_h_sym
 
     # Cavity centers & outer block bounds (supports per-iris, open-channel interdigital, box-grid, cul-de-sac & folded U-layout)
     channel_mode = str(getattr(params, "channel_mode", "iris_septum"))
@@ -590,7 +599,7 @@ def extract_native_coax_hfss_spec(
                         "slot": i,
                         "orient": "y",
                         "width": round(iw, 4),
-                        "height": round(h, 4),
+                        "height": round(iris_heights[i], 4),
                         "thickness": round(ti, 4),
                         "screw_depth": round(sc_depth_cds, 4),
                         "screw_diameter_mm": round(eff_ir_screw_d, 4),
@@ -664,7 +673,7 @@ def extract_native_coax_hfss_spec(
                         "slot": i,
                         "orient": "x",
                         "width": round(iw_odd, 4),
-                        "height": round(h, 4),
+                        "height": round(iris_heights[i], 4),
                         "thickness": round(ti, 4),
                         "screw_depth": round(sc_depth_main, 4),
                         "screw_diameter_mm": round(eff_ir_screw_d, 4),
@@ -685,7 +694,7 @@ def extract_native_coax_hfss_spec(
                         "slot": i,
                         "orient": "x",
                         "width": round(iw, 4),
-                        "height": round(h, 4),
+                        "height": round(iris_heights[i], 4),
                         "thickness": round(ti, 4),
                         "screw_depth": round(sc_depth_main, 4),
                         "screw_diameter_mm": round(eff_ir_screw_d, 4),
@@ -706,7 +715,7 @@ def extract_native_coax_hfss_spec(
                         "slot": i,
                         "orient": "y",
                         "width": round(iw, 4),
-                        "height": round(h, 4),
+                        "height": round(iris_heights[i], 4),
                         "thickness": round(ti, 4),
                         "screw_depth": round(sc_depth_main, 4),
                         "screw_diameter_mm": round(eff_ir_screw_d, 4),
@@ -1003,6 +1012,21 @@ def extract_native_coax_hfss_spec(
                     else:
                         cy_sc = 0.32 * w
                         sc_diam_cs = cross_screw_default_d
+                        if not is_open_channel:
+                            r_sc_est = min(0.5 * sc_diam_cs, max(0.22, 0.38 * iw))
+                            r_guard_cs = r_sc_est * 1.68 + (0.15 if w < 5.0 else 0.25)
+                            cur_wx = -0.5 * inner_len_x
+                            inline_wall_spans: list[tuple[float, float]] = []
+                            for k_w in range(n - 1):
+                                cur_wx += w
+                                inline_wall_spans.append((cur_wx, cur_wx + iris_thicknesses[k_w]))
+                                cur_wx += iris_thicknesses[k_w]
+                            for wx0_cs, wx1_cs in inline_wall_spans:
+                                if wx0_cs - r_guard_cs < cx_sc < wx1_cs + r_guard_cs:
+                                    cand_l = wx0_cs - r_guard_cs
+                                    cand_r = wx1_cs + r_guard_cs
+                                    cx_sc = cand_r if cx_sc >= 0.5 * (wx0_cs + wx1_cs) else cand_l
+                                    break
                 else:
                     cy_sc = 0.5 * (cy1 + cy2)
                     sc_diam_cs = cross_screw_default_d
@@ -1266,6 +1290,10 @@ def extract_native_coax_hfss_spec(
             mirror_idx = (n - 2) - i
             if mirror_idx != i and 0 <= mirror_idx < len(main_irises):
                 avg_w = round(0.5 * (float(ir["width"]) + float(main_irises[mirror_idx]["width"])), 4)
+                avg_h_ir = round(
+                    0.5 * (float(ir.get("height", h)) + float(main_irises[mirror_idx].get("height", h))),
+                    4,
+                )
                 avg_sc = round(
                     0.5 * (float(ir.get("screw_depth", 0.0)) + float(main_irises[mirror_idx].get("screw_depth", 0.0))),
                     4,
@@ -1278,7 +1306,7 @@ def extract_native_coax_hfss_spec(
                     4,
                 )
                 ir["width"] = avg_w
-                ir["height"] = round(h, 4)
+                ir["height"] = avg_h_ir
                 ir["screw_depth"] = avg_sc
                 ir["screw_diameter_mm"] = avg_sd_ir
                 if ir["orient"] == "x":
@@ -1385,7 +1413,7 @@ def extract_native_coax_hfss_spec(
         "iris_thickness_mm": round(t_iris, 4),
         "iris_mid_thickness_mm": round(t_mid, 4),
         "iris_thicknesses_mm": [round(v, 4) for v in iris_thicknesses],
-        "iris_heights_mm": [round(h, 4)] * (n - 1),
+        "iris_heights_mm": [round(v, 4) for v in iris_heights],
         "iris_screw_depths_mm": [round(float(ir.get("screw_depth", 0.0)), 4) for ir in main_irises],
         "iris_screw_diameter_mm": (
             round(float(params.iris_screw_diameter_mm), 4)

@@ -44,6 +44,8 @@ class ReleasePackRequest(StrictBaseModel):
     s11_db: list[FiniteFloat] | None = None
     s21_db: list[FiniteFloat] | None = None
     extra_checks: list[dict[str, Any]] | None = None
+    reliability_summary: dict[str, Any] | None = None
+    bench_summary: dict[str, Any] | None = None
     response_mode: Literal["zip", "json"] = "zip"
 
 
@@ -77,6 +79,8 @@ class DesignReviewReportRequest(StrictBaseModel):
     readiness_checks: list[dict[str, Any]] | None = None
     geometry_summary: dict[str, Any] | None = None
     geometry_payload: dict[str, Any] | None = None
+    reliability_summary: dict[str, Any] | None = None
+    bench_summary: dict[str, Any] | None = None
 
 
 @router.post("/api/v1/report/design-review", response_model=ApiEnvelope[dict])
@@ -126,6 +130,8 @@ def api_build_design_review_report(req: DesignReviewReportRequest) -> ApiEnvelop
             geometry_summary=req.geometry_summary,
             pcb_blueprint_svg=pcb_svg,
             geometry_payload=req.geometry_payload,
+            reliability_summary=req.reliability_summary,
+            bench_summary=req.bench_summary,
         )
     except (ValueError, TypeError, KeyError, IndexError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -167,6 +173,8 @@ def api_build_release_pack(req: ReleasePackRequest) -> Any:
             s11_db=req.s11_db,
             s21_db=req.s21_db,
             extra_checks=req.extra_checks,
+            reliability_summary=req.reliability_summary,
+            bench_summary=req.bench_summary,
         )
     except (ValueError, TypeError, KeyError, IndexError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -36,6 +36,7 @@ Thumbs.db
 *.zip
 exports/
 projects/
+backend/data/
 logs/
 dist_pkg/
 build_pkg/

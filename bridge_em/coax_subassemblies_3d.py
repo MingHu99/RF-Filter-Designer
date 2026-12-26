@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
 from bridge_em.primitives_3d import (
@@ -37,6 +37,37 @@ from bridge_em.coax_params import (
     resolve_feedthrough_dims,
     resolve_housing_wall_thicknesses,
 )
+
+
+class _ScrewOuterShaftCylinder3D(CylinderPrimitive3D):
+    """Outer screw shaft stub beyond the hex locknut (is-a CylinderPrimitive3D for STEP/mesh/DXF)."""
+
+
+def _resolve_mmwave_cross_probe_dims(
+    w_span: float,
+    h: float,
+    rl_a: float,
+    rl_b: float,
+) -> tuple[float, float, float, float, float]:
+    """Compute mmWave-proportional (r_bore_wall, r_probe, r_probe_hole, z_probe, z_slot_bot)."""
+    is_mmw = w_span < 5.0 or h < 5.0
+    z_margin = min(0.5, max(0.03, 0.10 * h)) if is_mmw else 0.5
+    d_bore_wall = min(4.2, 0.35 * w_span, 0.5 * h, max(0.10, h - 2.0 * z_margin))
+    r_bore_wall = max(0.05, 0.5 * d_bore_wall)
+    z_lo = r_bore_wall + z_margin
+    z_hi = max(z_lo, h - r_bore_wall - z_margin)
+    z_probe = _clamp(0.76 * min(rl_a, rl_b), z_lo, z_hi)
+    z_slot_bot = max(min(0.5, z_margin), z_probe - r_bore_wall)
+
+    r_floor = 0.03 if is_mmw else 0.35
+    bush_wall_min = min(0.06, max(0.012, 0.16 * r_bore_wall)) if is_mmw else 0.06
+    hole_pad = min(0.01, max(0.002, 0.03 * r_bore_wall)) if is_mmw else 0.01
+    cos16 = math.cos(math.pi / 16.0)
+    max_r_hole = max(0.02, r_bore_wall - bush_wall_min)
+    max_r_probe = max(0.015, (max_r_hole - hole_pad) * cos16 - 1e-4)
+    r_probe = min(0.95, max(r_floor, 0.44 * r_bore_wall), max_r_probe)
+    r_probe_hole = min(max_r_hole, r_probe / cos16 + hole_pad)
+    return (r_bore_wall, r_probe, r_probe_hole, z_probe, z_slot_bot)
 
 
 def _clamp_wall_port_z(port_z: float, cavity_h: float, r_hole: float) -> float:
@@ -231,9 +262,16 @@ def _append_panel_with_circular_holes(
     n_semi = 8
     seg_idx = 0
     for ua, ub, va, vb, (uc_raw, vc_raw, rh_raw) in sub_panels:
-        rh = min(rh_raw, 0.45 * (ub - ua), 0.45 * (vb - va))
-        uc = _clamp(uc_raw, ua + rh + 0.04, ub - rh - 0.04)
-        vc = _clamp(vc_raw, va + rh + 0.04, vb - rh - 0.04)
+        span_u = max(1e-6, ub - ua)
+        span_v = max(1e-6, vb - va)
+        edge_guard = min(0.04, max(0.003, 0.05 * min(span_u, span_v)))
+        rh = min(
+            rh_raw,
+            max(0.004, 0.5 * span_u - edge_guard),
+            max(0.004, 0.5 * span_v - edge_guard),
+        )
+        uc = _clamp(uc_raw, ua + rh + edge_guard, ub - rh - edge_guard)
+        vc = _clamp(vc_raw, va + rh + edge_guard, vb - rh - edge_guard)
 
         left_arc = [
             (
@@ -311,12 +349,17 @@ def _append_circular_cavity_corner_wedges(
     open_west: float | tuple[float, float],
     open_south: float | tuple[float, float],
     palette: _CoaxialPalette,
+    corner_openings: Mapping[
+        str, tuple[float | tuple[float, float], float | tuple[float, float]]
+    ]
+    | None = None,
 ) -> None:
     """Append 4 CNC-milled circular bore corner filler wedges inside square cell [-R, +R]^2.
 
-    Supports ``(open_half_width, open_height)`` per side: when any adjacent side has a
-    partial-height iris (``open_height < cavity_h - 1e-4``), splits the corner filler cleanly
-    into watertight Z-tiers so the upper lintel region closes to ``0.0`` with zero floating gaps.
+    Supports ``(open_half_width, open_height)`` per side or per-quadrant ``corner_openings``:
+    when any adjacent side has a partial-height iris (``open_height < cavity_h - 1e-4``), splits
+    the corner filler cleanly into watertight Z-tiers so the upper lintel region closes to ``0.0``
+    with zero floating gaps, and omits the wedge cleanly when an opening reaches ``>= R``.
     """
 
     def _norm_side(spec: float | tuple[float, float]) -> tuple[float, float]:
@@ -333,14 +376,24 @@ def _append_circular_cavity_corner_wedges(
     w_spec = _norm_side(open_west)
     s_spec = _norm_side(open_south)
 
+    def _corner_pair(
+        key: str,
+        def_h: tuple[float, float],
+        def_v: tuple[float, float],
+    ) -> tuple[tuple[float, float], tuple[float, float]]:
+        if corner_openings is not None and key in corner_openings:
+            ch_raw, cv_raw = corner_openings[key]
+            return (_norm_side(ch_raw), _norm_side(cv_raw))
+        return (def_h, def_v)
+
     R = 0.5 * cavity_w
     corners: tuple[
         tuple[str, str, float, float, tuple[float, float], tuple[float, float]], ...
     ] = (
-        ("ne", "NE", 1.0, 1.0, e_spec, n_spec),
-        ("nw", "NW", -1.0, 1.0, w_spec, n_spec),
-        ("sw", "SW", -1.0, -1.0, w_spec, s_spec),
-        ("se", "SE", 1.0, -1.0, e_spec, s_spec),
+        ("ne", "NE", 1.0, 1.0, *_corner_pair("ne", e_spec, n_spec)),
+        ("nw", "NW", -1.0, 1.0, *_corner_pair("nw", w_spec, n_spec)),
+        ("sw", "SW", -1.0, -1.0, *_corner_pair("sw", w_spec, s_spec)),
+        ("se", "SE", 1.0, -1.0, *_corner_pair("se", e_spec, s_spec)),
     )
 
     for suffix, label, sx, sy, (w_horiz, h_horiz), (w_vert, h_vert) in corners:
@@ -365,10 +418,12 @@ def _append_circular_cavity_corner_wedges(
                 continue
             a_horiz_raw = w_horiz if (w_horiz > 1e-4 and h_horiz > z0 + 1e-4) else 0.0
             a_vert_raw = w_vert if (w_vert > 1e-4 and h_vert > z0 + 1e-4) else 0.0
-            a_h = _clamp(a_horiz_raw, 0.0, R * 0.94)
-            a_v = _clamp(a_vert_raw, 0.0, R * 0.94)
-            th0 = math.asin(a_h / R)
-            th1 = math.acos(a_v / R)
+            if a_horiz_raw >= R - 1e-4 or a_vert_raw >= R - 1e-4:
+                continue
+            a_h = _clamp(a_horiz_raw, 0.0, R)
+            a_v = _clamp(a_vert_raw, 0.0, R)
+            th0 = math.asin(_clamp(a_h / R, 0.0, 1.0))
+            th1 = math.acos(_clamp(a_v / R, 0.0, 1.0))
             if th1 - th0 <= 0.05:
                 continue
 
@@ -433,6 +488,10 @@ def _append_square_cavity_corner_fillets(
     open_south: float | tuple[float, float],
     palette: _CoaxialPalette,
     half_len_x: float | None = None,
+    corner_openings: Mapping[
+        str, tuple[float | tuple[float, float], float | tuple[float, float]]
+    ]
+    | None = None,
 ) -> None:
     """Append 4 CNC end-mill internal corner fillet wedges inside rectangular pocket [-Rx, +Rx] x [-Ry, +Ry].
 
@@ -462,13 +521,23 @@ def _append_square_cavity_corner_fillets(
     w_spec = _norm_side(open_west)
     s_spec = _norm_side(open_south)
 
+    def _corner_pair(
+        key: str,
+        def_h: tuple[float, float],
+        def_v: tuple[float, float],
+    ) -> tuple[tuple[float, float], tuple[float, float]]:
+        if corner_openings is not None and key in corner_openings:
+            ch_raw, cv_raw = corner_openings[key]
+            return (_norm_side(ch_raw), _norm_side(cv_raw))
+        return (def_h, def_v)
+
     corners: tuple[
         tuple[str, str, float, float, tuple[float, float], tuple[float, float]], ...
     ] = (
-        ("ne", "NE", 1.0, 1.0, e_spec, n_spec),
-        ("nw", "NW", -1.0, 1.0, w_spec, n_spec),
-        ("sw", "SW", -1.0, -1.0, w_spec, s_spec),
-        ("se", "SE", 1.0, -1.0, e_spec, s_spec),
+        ("ne", "NE", 1.0, 1.0, *_corner_pair("ne", e_spec, n_spec)),
+        ("nw", "NW", -1.0, 1.0, *_corner_pair("nw", w_spec, n_spec)),
+        ("sw", "SW", -1.0, -1.0, *_corner_pair("sw", w_spec, s_spec)),
+        ("se", "SE", 1.0, -1.0, *_corner_pair("se", e_spec, s_spec)),
     )
 
     for suffix, label, sx, sy, (w_horiz, h_horiz), (w_vert, h_vert) in corners:
@@ -686,7 +755,7 @@ def _append_top_coupling_screw(
                 CylinderPrimitive3D(
                     center_start=(cx, cy, z_tip),
                     axis="z",
-                    length=z_shaft_top - z_tip,
+                    length=max(0.05, z_nut_0 - z_tip),
                     radius=screw_r,
                     segments=16,
                     dxf_layer="RESONATORS",
@@ -698,6 +767,15 @@ def _append_top_coupling_screw(
                     z_max=z_nut_1,
                     dxf_layer="RESONATORS",
                     dxf_emit=True,
+                ),
+                _ScrewOuterShaftCylinder3D(
+                    center_start=(cx, cy, z_nut_1),
+                    axis="z",
+                    length=max(0.05, z_shaft_top - z_nut_1),
+                    radius=screw_r,
+                    segments=16,
+                    dxf_layer="RESONATORS",
+                    dxf_emit=False,
                 ),
             ],
         )
@@ -1065,9 +1143,9 @@ def _append_resonator_and_screw(
                     color=palette.screw_color,
                     primitives=[
                         CylinderPrimitive3D(
-                            center_start=(cx, cy, z_shaft_bot),
+                            center_start=(cx, cy, z_nut_1),
                             axis="z",
-                            length=sd - z_shaft_bot,
+                            length=max(0.05, sd - z_nut_1),
                             radius=screw_r,
                             segments=16,
                             dxf_layer="RESONATORS",
@@ -1079,6 +1157,15 @@ def _append_resonator_and_screw(
                             z_max=z_nut_1,
                             dxf_layer="RESONATORS",
                             dxf_emit=True,
+                        ),
+                        _ScrewOuterShaftCylinder3D(
+                            center_start=(cx, cy, z_shaft_bot),
+                            axis="z",
+                            length=max(0.05, z_nut_0 - z_shaft_bot),
+                            radius=screw_r,
+                            segments=16,
+                            dxf_layer="RESONATORS",
+                            dxf_emit=False,
                         ),
                     ],
                 )
@@ -1343,7 +1430,6 @@ def _append_resonator_and_screw(
         z_shaft_top = z_nut_1 + (0.5 if screw_r < 0.6 else 0.8)
         r_hex = screw_r * 1.65
         screw_z_bot = h - sd
-        screw_total_len = z_shaft_top - screw_z_bot
         parts.append(
             _make_part(
                 part_id=f"tuning_screw_{index + 1}",
@@ -1355,7 +1441,7 @@ def _append_resonator_and_screw(
                     CylinderPrimitive3D(
                         center_start=(cx, cy, screw_z_bot),
                         axis="z",
-                        length=screw_total_len,
+                        length=max(0.05, z_nut_0 - screw_z_bot),
                         radius=screw_r,
                         segments=16,
                         dxf_layer="RESONATORS",
@@ -1367,6 +1453,15 @@ def _append_resonator_and_screw(
                         z_max=z_nut_1,
                         dxf_layer="RESONATORS",
                         dxf_emit=True,
+                    ),
+                    _ScrewOuterShaftCylinder3D(
+                        center_start=(cx, cy, z_nut_1),
+                        axis="z",
+                        length=max(0.05, z_shaft_top - z_nut_1),
+                        radius=screw_r,
+                        segments=16,
+                        dxf_layer="RESONATORS",
+                        dxf_emit=False,
                     ),
                 ],
             )
@@ -2683,9 +2778,8 @@ def _append_coaxial_port_assembly(
 
 
 
-def _append_inline_cross_coupling_bridges(
+def _plan_inline_cross_coupling_bridges(
     *,
-    parts: list[PartMesh3D],
     cross_entries: Sequence[tuple[int, int, float]],
     centers_xy: Sequence[tuple[float, float]],
     rod_lengths: Sequence[float],
@@ -2694,10 +2788,13 @@ def _append_inline_cross_coupling_bridges(
     cavity_width: float | None = None,
     top_diel_thickness_mm: float = 0.0,
     inverted_posts: set[int] | None = None,
-) -> None:
+) -> list[dict[str, object]]:
+    """Compute exact 3D bar & PTFE standoff coordinates for inline/non-facing cross-coupling bridges."""
     inv_set = inverted_posts or set()
     td_t = max(0.0, float(top_diel_thickness_mm))
     is_mmw = (cavity_width is not None and cavity_width < 5.0) or cavity_height < 5.0
+    b_pad = 0.18 if is_mmw else 0.35
+    plans: list[dict[str, object]] = []
     for idx, (ii, jj, w_c) in enumerate(cross_entries):
         x0, y0 = centers_xy[ii]
         x1, y1 = centers_xy[jj]
@@ -2711,6 +2808,8 @@ def _append_inline_cross_coupling_bridges(
         px = -uy
         py = ux
         half_bar_w = max(0.6, min(1.8, 0.12 * w_c))
+        if cavity_width is not None:
+            half_bar_w = min(half_bar_w, max(0.25, 0.36 * cavity_width))
         s0 = clearance_r
         s1 = dist - clearance_r
         ax, ay = x0 + s0 * ux, y0 + s0 * uy
@@ -2735,7 +2834,7 @@ def _append_inline_cross_coupling_bridges(
         if is_inline_span and (td_t > 0.0 or z_bot < max_crown_z + 0.05):
             lat_need = clearance_r + half_bar_w + (0.10 if is_mmw else 0.15)
             lat_max = (
-                max(0.0, 0.5 * cavity_width - half_bar_w - (0.15 if is_mmw else 0.25))
+                max(0.0, 0.5 * cavity_width - half_bar_w - b_pad - (0.08 if is_mmw else 0.15))
                 if cavity_width is not None
                 else lat_need
             )
@@ -2747,6 +2846,95 @@ def _append_inline_cross_coupling_bridges(
             (bx + (lat_shift + half_bar_w) * px, by + (lat_shift + half_bar_w) * py),
             (ax + (lat_shift + half_bar_w) * px, ay + (lat_shift + half_bar_w) * py),
         )
+        y_bar_lo = min(pt[1] for pt in poly)
+        y_bar_hi = max(pt[1] for pt in poly)
+        y_lim = 0.5 * cavity_width - 0.04 if cavity_width is not None else 1e6
+        y_slot_lo = max(-y_lim, y_bar_lo - b_pad)
+        y_slot_hi = min(y_lim, y_bar_hi + b_pad)
+        z_slot_bot = max(0.15, z_bot - b_pad)
+        plans.append(
+            {
+                "idx": idx,
+                "ii": ii,
+                "jj": jj,
+                "w_c": float(w_c),
+                "ax": ax,
+                "ay": ay,
+                "bx": bx,
+                "by": by,
+                "ux": ux,
+                "uy": uy,
+                "px": px,
+                "py": py,
+                "bar_len": s1 - s0,
+                "half_bar_w": half_bar_w,
+                "lat_shift": lat_shift,
+                "b_pad": b_pad,
+                "z_bot": z_bot,
+                "z_top": z_top,
+                "z_slot_bot": z_slot_bot,
+                "is_inline_span": is_inline_span,
+                "x_lo": min(ax, bx),
+                "x_hi": max(ax, bx),
+                "y_bar_lo": y_bar_lo,
+                "y_bar_hi": y_bar_hi,
+                "y_slot_lo": y_slot_lo,
+                "y_slot_hi": y_slot_hi,
+                "poly": poly,
+            }
+        )
+    return plans
+
+
+def _append_inline_cross_coupling_bridges(
+    *,
+    parts: list[PartMesh3D],
+    cross_entries: Sequence[tuple[int, int, float]],
+    centers_xy: Sequence[tuple[float, float]],
+    rod_lengths: Sequence[float],
+    cavity_height: float,
+    clearance_r: float,
+    cavity_width: float | None = None,
+    top_diel_thickness_mm: float = 0.0,
+    inverted_posts: set[int] | None = None,
+    wall_spans_and_apertures: Sequence[tuple[float, float, float]] = (),
+) -> None:
+    plans = _plan_inline_cross_coupling_bridges(
+        cross_entries=cross_entries,
+        centers_xy=centers_xy,
+        rod_lengths=rod_lengths,
+        cavity_height=cavity_height,
+        clearance_r=clearance_r,
+        cavity_width=cavity_width,
+        top_diel_thickness_mm=top_diel_thickness_mm,
+        inverted_posts=inverted_posts,
+    )
+    for pl in plans:
+        idx = int(pl["idx"])  # type: ignore[arg-type]
+        ii = int(pl["ii"])  # type: ignore[arg-type]
+        jj = int(pl["jj"])  # type: ignore[arg-type]
+        w_c = float(pl["w_c"])  # type: ignore[arg-type]
+        ax = float(pl["ax"])  # type: ignore[arg-type]
+        ay = float(pl["ay"])  # type: ignore[arg-type]
+        ux = float(pl["ux"])  # type: ignore[arg-type]
+        uy = float(pl["uy"])  # type: ignore[arg-type]
+        px = float(pl["px"])  # type: ignore[arg-type]
+        py = float(pl["py"])  # type: ignore[arg-type]
+        bar_len = float(pl["bar_len"])  # type: ignore[arg-type]
+        half_bar_w = float(pl["half_bar_w"])  # type: ignore[arg-type]
+        lat_shift = float(pl["lat_shift"])  # type: ignore[arg-type]
+        b_pad = float(pl["b_pad"])  # type: ignore[arg-type]
+        z_bot = float(pl["z_bot"])  # type: ignore[arg-type]
+        z_top = float(pl["z_top"])  # type: ignore[arg-type]
+        z_slot_bot = float(pl["z_slot_bot"])  # type: ignore[arg-type]
+        is_inline_span = bool(pl["is_inline_span"])
+        x_lo = float(pl["x_lo"])  # type: ignore[arg-type]
+        x_hi = float(pl["x_hi"])  # type: ignore[arg-type]
+        y_bar_lo = float(pl["y_bar_lo"])  # type: ignore[arg-type]
+        y_bar_hi = float(pl["y_bar_hi"])  # type: ignore[arg-type]
+        y_slot_lo = float(pl["y_slot_lo"])  # type: ignore[arg-type]
+        y_slot_hi = float(pl["y_slot_hi"])  # type: ignore[arg-type]
+        poly = pl["poly"]  # type: ignore[assignment]
 
         parts.append(
             _make_part(
@@ -2757,7 +2945,7 @@ def _append_inline_cross_coupling_bridges(
                 color="#38bdf8",
                 primitives=[
                     PolygonPrismPrimitive3D(
-                        points_xy=poly,
+                        points_xy=poly,  # type: ignore[arg-type]
                         z_min=z_bot,
                         z_max=z_top,
                         dxf_layer="RESONATORS",
@@ -2765,6 +2953,96 @@ def _append_inline_cross_coupling_bridges(
                 ],
             )
         )
+
+        # PTFE insulating standoffs & septum U-slot bushings (strictly zero solid overlap with bridge bar!)
+        bushing_seq = 0
+        lo_i, hi_i = (ii, jj) if ii < jj else (jj, ii)
+        crossed_walls: list[tuple[float, float, float]] = []
+        if is_inline_span and wall_spans_and_apertures:
+            for wx0, wx1, iw_k in wall_spans_and_apertures:
+                if wx1 > x_lo + 0.05 and wx0 < x_hi - 0.05:
+                    crossed_walls.append((float(wx0), float(wx1), float(iw_k)))
+
+        def _add_ptfe_bushing_box(bx0: float, by0: float, bz0: float, bx1: float, by1: float, bz1: float, label: str) -> None:
+            nonlocal bushing_seq
+            if bx1 - bx0 <= 0.02 or by1 - by0 <= 0.02 or bz1 - bz0 <= 0.02:
+                return
+            bushing_seq += 1
+            parts.append(
+                _make_part(
+                    part_id=f"cross_bushing_{lo_i + 1}_{hi_i + 1}_{idx + 1}_{bushing_seq}",
+                    name=f"Cross-Coupling {lo_i + 1}-{hi_i + 1} PTFE {label} {bushing_seq}",
+                    category="iris_wall",
+                    material="ptfe",
+                    color="#f1f5f9",
+                    opacity=0.88,
+                    primitives=[
+                        BoxPrimitive3D(
+                            bx0,
+                            by0,
+                            bz0,
+                            bx1,
+                            by1,
+                            bz1,
+                            dxf_layer="PORTS",
+                            dxf_emit=False,
+                        )
+                    ],
+                )
+            )
+
+        for wx0, wx1, iw_k in crossed_walls:
+            bx0 = max(x_lo, wx0)
+            bx1 = min(x_hi, wx1)
+            half_ap = 0.5 * iw_k
+            # Top ceiling standoff anchoring the bridge bar at septum wall plane [z_top, cavity_height]
+            _add_ptfe_bushing_box(bx0, y_slot_lo, z_top, bx1, y_slot_hi, cavity_height, "Ceiling Standoff")
+            # If the bridge encroaches into a notched septum fin U-slot, insulate bottom & sides inside U-slot
+            if y_slot_hi > half_ap + 1e-4 or y_slot_lo < -half_ap - 1e-4:
+                _add_ptfe_bushing_box(bx0, y_slot_lo, z_slot_bot, bx1, y_slot_hi, z_bot, "U-Slot Saddle")
+                _add_ptfe_bushing_box(bx0, y_slot_lo, z_bot, bx1, y_bar_lo, z_top, "U-Slot Cheek")
+                _add_ptfe_bushing_box(bx0, y_bar_hi, z_bot, bx1, y_slot_hi, z_top, "U-Slot Cheek")
+
+        if cavity_height - z_top > 0.03:
+            # Terminal PTFE ceiling standoffs near both bridge ends (avoiding any crossed septum X-intervals)
+            pad_len = min(max(0.45, 1.4 * half_bar_w), 0.24 * bar_len)
+            half_bush_w = half_bar_w + 0.5 * b_pad
+            if cavity_width is not None:
+                half_bush_w = min(half_bush_w, max(half_bar_w, 0.5 * cavity_width - abs(lat_shift) - 0.04))
+            for end_idx, (s_a, s_b) in enumerate(((0.08 * bar_len, 0.08 * bar_len + pad_len), (0.92 * bar_len - pad_len, 0.92 * bar_len)), start=1):
+                if s_b - s_a <= 0.12:
+                    continue
+                p0x, p0y = ax + s_a * ux, ay + s_a * uy
+                p1x, p1y = ax + s_b * ux, ay + s_b * uy
+                seg_x0, seg_x1 = min(p0x, p1x), max(p0x, p1x)
+                if any(wx1 + 0.05 > seg_x0 and wx0 - 0.05 < seg_x1 for wx0, wx1, _ in crossed_walls):
+                    continue
+                bushing_seq += 1
+                standoff_poly = (
+                    (p0x + (lat_shift - half_bush_w) * px, p0y + (lat_shift - half_bush_w) * py),
+                    (p1x + (lat_shift - half_bush_w) * px, p1y + (lat_shift - half_bush_w) * py),
+                    (p1x + (lat_shift + half_bush_w) * px, p1y + (lat_shift + half_bush_w) * py),
+                    (p0x + (lat_shift + half_bush_w) * px, p0y + (lat_shift + half_bush_w) * py),
+                )
+                parts.append(
+                    _make_part(
+                        part_id=f"cross_bushing_{lo_i + 1}_{hi_i + 1}_{idx + 1}_{bushing_seq}",
+                        name=f"Cross-Coupling {lo_i + 1}-{hi_i + 1} PTFE End Standoff {end_idx}",
+                        category="iris_wall",
+                        material="ptfe",
+                        color="#f1f5f9",
+                        opacity=0.88,
+                        primitives=[
+                            PolygonPrismPrimitive3D(
+                                points_xy=standoff_poly,
+                                z_min=z_top,
+                                z_max=cavity_height,
+                                dxf_layer="PORTS",
+                                dxf_emit=False,
+                            )
+                        ],
+                    )
+                )
 
 
 
@@ -2790,10 +3068,18 @@ def _append_flyover_capacitive_cross_probe(
     rl_front = params.rod_lengths_mm[res_front_idx]
     inv_set = inverted_posts or set()
 
-    r_probe_rod = min(0.95, max(0.35, 0.44 * r_bore_wall), max(0.2, r_bore_wall - 0.15))
+    is_mmw = params.cavity_width_mm < 5.0 or h < 5.0
+    z_margin = min(0.5, max(0.03, 0.10 * h)) if is_mmw else 0.5
+    r_floor = 0.03 if is_mmw else 0.35
+    bush_wall_min = min(0.06, max(0.012, 0.16 * r_bore_wall)) if is_mmw else 0.06
+    hole_pad = min(0.01, max(0.002, 0.03 * r_bore_wall)) if is_mmw else 0.01
+    cos16 = math.cos(math.pi / 16.0)
+    max_r_hole = max(0.02, r_bore_wall - bush_wall_min)
+    max_r_probe = max(0.015, (max_r_hole - hole_pad) * cos16 - 1e-4)
+    r_probe_rod = min(0.95, max(r_floor, 0.44 * r_bore_wall), max_r_probe)
     # Clearance bore radius so 16-gon STEP bore chords stay strictly outside analytic probe cylinder
-    r_probe_hole = min(r_bore_wall - 0.06, r_probe_rod / math.cos(math.pi / 16.0) + 0.01)
-    z_slot_bot = max(0.5, z_probe - r_bore_wall)
+    r_probe_hole = min(max_r_hole, r_probe_rod / cos16 + hole_pad)
+    z_slot_bot = max(min(0.5, z_margin), z_probe - r_bore_wall)
 
     # V5.1 3-axis CNC Drop-In Square PTFE Insulator Block inside Top-Open U-Slot (z_slot_bot .. h)
     _append_panel_with_circular_holes(

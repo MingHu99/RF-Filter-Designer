@@ -78,15 +78,23 @@ def api_extract_coupling_matrix(req: CmeExtractRequest) -> ApiEnvelope[CmeRespon
     from app.core.cme import apply_time_domain_gating, extract_coupling_matrix
     from app.core.dimension import recommend_coaxial_screw_adjustment
 
+    ts_warnings: list[str] = []
     try:
         if req.s2p_text is not None:
             parsed = parse_touchstone_s2p_string(req.s2p_text)
+            ts_warnings.extend(list(getattr(parsed, "warnings", ())))
             f_arr, s11_arr, s21_arr, s22_arr = (
                 parsed.freq_mhz,
                 parsed.s11,
                 parsed.s21,
                 parsed.s22,
             )
+            if parsed.s12 is not None and len(parsed.s12) == len(parsed.s21):
+                recip_err = float(np.max(np.abs(parsed.s21 - parsed.s12)))
+                if recip_err > 0.08:
+                    ts_warnings.append(
+                        f"S2P 互易性偏差较大 max|S21-S12|={recip_err:.3f}，建议检查矢网校准或连接器接触。"
+                    )
         else:
             required = (
                 req.freq_mhz,
@@ -154,7 +162,7 @@ def api_extract_coupling_matrix(req: CmeExtractRequest) -> ApiEnvelope[CmeRespon
             smooth_window=req.smooth_window,
             allow_corner_parasitics=req.allow_corner_parasitics,
         )
-    except ValueError as exc:
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     floor = 1e-12
@@ -241,6 +249,75 @@ def api_extract_coupling_matrix(req: CmeExtractRequest) -> ApiEnvelope[CmeRespon
             ).model_dump()
         )
 
+    coupling_error_items: list[dict[str, Any]] = []
+    for c in res.coupling_errors:
+        phys_param: str | None = None
+        rec_delta_mm: float | None = None
+        hint: str | None = None
+        if req.cavity_geometry is not None and abs(c.ideal_value) > 1e-6:
+            cg = req.cavity_geometry
+            # Relative correction needed: (|M_ideal| - |M_ext|) / |M_ideal|
+            rel_need = (abs(c.ideal_value) - abs(c.extracted_value)) / abs(c.ideal_value)
+            n_ord = int(req.order)
+            is_port_in = c.row == 0 and c.col == 1
+            is_port_out = c.row == n_ord and c.col == n_ord + 1
+            is_adj = (1 <= c.row <= n_ord - 1) and (c.col == c.row + 1)
+            if (is_port_in or is_port_out) and cg.tap_heights_mm and len(cg.tap_heights_mm) >= 2:
+                h_cur = float(cg.tap_heights_mm[0 if is_port_in else 1])
+                # Coaxial tap Qe ~ 1 / sin^2(k*h) => M_S1 ~ sin(k*h) ~ h => dh/h ≈ dM/M
+                delta_h = float(np.clip(h_cur * rel_need, -0.35 * h_cur, 0.35 * h_cur))
+                phys_param = "tap_h_in" if is_port_in else "tap_h_out"
+                rec_delta_mm = round(delta_h, 3)
+                hint = (
+                    f"{'抬高' if delta_h > 0 else '降低'}抽头高度 {delta_h:+.2f} mm"
+                    if abs(delta_h) >= 0.02
+                    else "端口抽头耦合在公差内"
+                )
+            elif is_adj:
+                k_idx = c.row - 1
+                if (
+                    cg.channel_mode == "open_channel"
+                    and cg.post_spacings_mm
+                    and k_idx < len(cg.post_spacings_mm)
+                ):
+                    s_cur = float(cg.post_spacings_mm[k_idx])
+                    # Evanescent interdigital coupling k ~ exp(-alpha * s) => ds ≈ -(1/alpha) * dM/M
+                    alpha_est = max(0.05, 3.14159265 / max(1.0, float(cg.cavity_width_mm)))
+                    delta_s = float(np.clip(-rel_need / alpha_est, -0.25 * s_cur, 0.25 * s_cur))
+                    phys_param = f"post_spacing_{c.row}_{c.col}"
+                    rec_delta_mm = round(delta_s, 3)
+                    hint = (
+                        f"{'拉大' if delta_s > 0 else '缩小'}杆间距 {delta_s:+.2f} mm"
+                        if abs(delta_s) >= 0.02
+                        else "杆间距耦合在公差内"
+                    )
+                elif cg.iris_widths_mm and k_idx < len(cg.iris_widths_mm):
+                    w_cur = float(cg.iris_widths_mm[k_idx])
+                    if w_cur > 0.1:
+                        # Bethe thick-iris scaling M ~ W^2.2 => dW/W ≈ (dM/M) / 2.2
+                        delta_w = float(np.clip(w_cur * rel_need / 2.2, -0.30 * w_cur, 0.30 * w_cur))
+                        phys_param = f"iris_w_{c.row}_{c.col}"
+                        rec_delta_mm = round(delta_w, 3)
+                        hint = (
+                            f"{'加宽' if delta_w > 0 else '收窄'}耦合窗 {delta_w:+.2f} mm（或微调耦合螺钉）"
+                            if abs(delta_w) >= 0.02
+                            else "窗宽耦合在公差内"
+                        )
+        coupling_error_items.append(
+            CmeCouplingErrorSchema(
+                row=c.row,
+                col=c.col,
+                label=c.label,
+                ideal_value=c.ideal_value,
+                extracted_value=c.extracted_value,
+                delta_value=c.delta_value,
+                error_pct=c.error_pct,
+                physical_param=phys_param,
+                recommended_delta_mm=rec_delta_mm,
+                tuning_hint=hint,
+            ).model_dump()
+        )
+
     payload_dict: dict[str, Any] = {
         "extracted_matrix": _serialize_matrix(res.extracted_matrix).model_dump(),
         "delta_matrix": res.delta_matrix.tolist() if res.delta_matrix is not None else None,
@@ -268,18 +345,7 @@ def api_extract_coupling_matrix(req: CmeExtractRequest) -> ApiEnvelope[CmeRespon
         "passband_s21_rmse_db": res.passband_s21_rmse_db,
         "passband_rmse_db": res.passband_rmse_db,
         "resonator_detunings": detuning_items,
-        "coupling_errors": [
-            CmeCouplingErrorSchema(
-                row=c.row,
-                col=c.col,
-                label=c.label,
-                ideal_value=c.ideal_value,
-                extracted_value=c.extracted_value,
-                delta_value=c.delta_value,
-                error_pct=c.error_pct,
-            ).model_dump()
-            for c in res.coupling_errors
-        ],
+        "coupling_errors": coupling_error_items,
         "method_used": res.method_used,
         "converged": res.converged,
         "blind_port_sign_ambiguity": res.blind_port_sign_ambiguity,
@@ -289,7 +355,10 @@ def api_extract_coupling_matrix(req: CmeExtractRequest) -> ApiEnvelope[CmeRespon
     return ApiEnvelope(
         ok=True,
         data=CmeResponseData(task_id=task_id, **payload_dict),
-        diagnostics=Diagnostics(elapsed_ms=round(elapsed_ms, 3), warnings=list(res.warnings)),
+        diagnostics=Diagnostics(
+            elapsed_ms=round(elapsed_ms, 3),
+            warnings=[*ts_warnings, *list(res.warnings)],
+        ),
     )
 
 

@@ -29,7 +29,7 @@ def test_offline_spa_static_serving_and_api_404_guard() -> None:
     root_res = client.get("/")
     assert root_res.status_code == 200
     assert "text/html" in root_res.headers.get("content-type", "")
-    assert '<div id="root"></div>' in root_res.text
+    assert '<div id="root">' in root_res.text
 
     # Confirm built JS bundle referenced by index.html is served with 200
     match = re.search(r'src="(/assets/[^"]+\.js)"', root_res.text)

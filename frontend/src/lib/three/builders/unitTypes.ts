@@ -108,6 +108,7 @@ export interface ResonatorUnit3DSpec {
   cavity_length_mm?: number
   iris_width_mm?: number
   radius_mm?: number
+  dual_mode?: boolean
   a_siw_mm?: number
   via_diameter_mm?: number
   via_pitch_mm?: number

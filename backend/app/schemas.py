@@ -384,10 +384,18 @@ class MonteCarloResponseData(StrictBaseModel):
 class PowerHandlingRequest(Matrix2SRequest):
     """Request payload for POST /api/v1/analyze/power."""
 
+    filter_kind: str = "coaxial_cavity"
     resonator_gap_mm: FiniteFloat = Field(default=2.0, gt=0.05, le=100.0)
     cavity_impedance_ohm: FiniteFloat = Field(default=75.0, ge=10.0, le=300.0)
     ambient_pressure_torr: FiniteFloat = Field(default=760.0, ge=0.0, le=3800.0)
     edge_enhancement_beta: FiniteFloat = Field(default=1.35, ge=1.0, le=5.0)
+    waveguide_a_mm: FiniteFloat | None = Field(default=None, gt=0.5, le=500.0)
+    waveguide_b_mm: FiniteFloat | None = Field(default=None, gt=0.2, le=500.0)
+    cavity_length_mm: FiniteFloat | None = Field(default=None, gt=0.5, le=500.0)
+    radius_mm: FiniteFloat | None = Field(default=None, gt=0.5, le=500.0)
+    top_diel_thickness_mm: FiniteFloat = Field(default=0.0, ge=0.0, le=100.0)
+    top_diel_er: FiniteFloat = Field(default=1.0, ge=1.0, le=200.0)
+    substrate_er: FiniteFloat = Field(default=1.0, ge=1.0, le=150.0)
 
 
 class PowerHandlingResponseData(StrictBaseModel):
@@ -434,10 +442,15 @@ class CavityThermalMaterialSchema(StrictBaseModel):
 class ThermalDriftRequest(Matrix2SRequest):
     """Request payload for POST /api/v1/analyze/thermal."""
 
+    filter_kind: str = "coaxial_cavity"
     material_id: str | None = None
     cte_ppm_per_c: FiniteFloat | None = None
     tcr_per_c: FiniteFloat | None = None
     delta_temp_c: FiniteFloat = 50.0
+    ceramic_tau_f_ppm_per_c: FiniteFloat | None = Field(default=None, ge=-200.0, le=200.0)
+    top_diel_enabled: bool = False
+    top_diel_tce_ppm_per_c: FiniteFloat | None = Field(default=None, ge=-500.0, le=500.0)
+    top_diel_loading_fraction: FiniteFloat = Field(default=0.35, ge=0.0, le=1.0)
 
 
 class ThermalDriftResponseData(StrictBaseModel):
@@ -484,6 +497,7 @@ class CustomTopologyRequest(StrictBaseModel):
     seed: int = 42
     num_points: int = Field(default=401, ge=11, le=5001)
     span_factor: FiniteFloat = Field(default=3.0, gt=0.5, le=20.0)
+    predistort_qu: FiniteFloat | None = Field(default=None, gt=10.0)
 
 
 class DiplexerChannelSchema(StrictBaseModel):
@@ -920,11 +934,15 @@ class CmeCavityHintSchema(StrictBaseModel):
     top_hat_thickness_mm: FiniteFloat = Field(default=3.0, gt=0.1, le=100.0)
     hollow_bore_diameter_mm: FiniteFloat | None = Field(default=None, gt=0.1, le=150.0)
     hollow_bore_depth_mm: FiniteFloat | None = Field(default=None, gt=0.1, le=400.0)
+    iris_widths_mm: list[FiniteFloat] | None = None
+    post_spacings_mm: list[FiniteFloat] | None = None
+    tap_heights_mm: list[FiniteFloat] | None = None
+    channel_mode: Literal["iris_septum", "open_channel"] = "iris_septum"
     material: Literal["silver", "copper", "aluminum", "brass", "gold"] = "silver"
 
 
 class CmeCouplingErrorSchema(StrictBaseModel):
-    """Per-coupling extracted vs ideal error."""
+    """Per-coupling extracted vs ideal error with optional physical geometry correction hint."""
 
     row: int
     col: int
@@ -933,6 +951,9 @@ class CmeCouplingErrorSchema(StrictBaseModel):
     extracted_value: FiniteFloat
     delta_value: FiniteFloat
     error_pct: FiniteFloat | None = None
+    physical_param: str | None = None
+    recommended_delta_mm: FiniteFloat | None = None
+    tuning_hint: str | None = None
 
 
 class CmeExtractRequest(StrictBaseModel):
@@ -1524,7 +1545,7 @@ class CncToleranceRequest(StrictBaseModel):
     iris_tol_mm: FiniteFloat = Field(default=0.02, gt=0.0, le=0.5)
     target_rl_db: FiniteFloat = Field(default=18.0, gt=5.0, lt=45.0)
     num_samples: int = Field(default=300, ge=20, le=2000)
-    unloaded_q: FiniteFloat | None = Field(default=4000.0, gt=50.0, le=1e7)
+    unloaded_q: float | list[float] | None = Field(default=4000.0)
     seed: int = 42
     channel_mode: Literal["iris_septum", "open_channel"] = "iris_septum"
     cavity_width_mm: FiniteFloat | None = Field(default=None, gt=0.8, le=500.0)
@@ -1542,6 +1563,19 @@ class CncToleranceRequest(StrictBaseModel):
     def _check_matrix(cls, v: list[list[float]]) -> list[list[float]]:
         return _validate_matrix_field(v)
 
+    @field_validator("tuning_screw_diameters_mm")
+    @classmethod
+    def _check_screw_diams(cls, v: list[float]) -> list[float]:
+        for idx, d in enumerate(v):
+            if not (math.isfinite(d) and 0.1 <= d <= 50.0):
+                raise ValueError(f"tuning_screw_diameters_mm[{idx}] must be in [0.1, 50.0] mm, got {d}.")
+        return v
+
+    @field_validator("unloaded_q")
+    @classmethod
+    def _check_unloaded_q(cls, v: float | list[float] | None) -> float | list[float] | None:
+        return _validate_unloaded_q_field(v)
+
 
 class SpuriousAnalysisRequest(StrictBaseModel):
     """Request payload for POST /api/v1/analyze/spurious."""
@@ -1549,7 +1583,7 @@ class SpuriousAnalysisRequest(StrictBaseModel):
     matrix: list[list[float]] | None = None
     order: int | None = Field(default=None, ge=2, le=16)
     filter_kind: str = "coaxial_cavity"
-    filter_type: Literal["bandpass", "lowpass"] = "bandpass"
+    filter_type: Literal["bandpass", "lowpass", "bandstop"] = "bandpass"
     center_freq_mhz: FiniteFloat = Field(default=2400.0, ge=1e-6, le=1e9)
     bandwidth_mhz: FiniteFloat = Field(default=100.0, ge=1e-6, le=1e9)
     return_loss_db: FiniteFloat = Field(default=20.0, gt=0.0, lt=80.0)
@@ -1557,6 +1591,11 @@ class SpuriousAnalysisRequest(StrictBaseModel):
     cavity_width_mm: FiniteFloat = Field(default=24.0, gt=0.5, le=500.0)
     cavity_height_mm: FiniteFloat = Field(default=24.0, gt=0.5, le=500.0)
     rod_length_mm: FiniteFloat | None = Field(default=None, gt=0.2, le=500.0)
+    radius_mm: FiniteFloat | None = Field(default=None, gt=0.5, le=500.0)
+    puck_diameter_mm: FiniteFloat | None = Field(default=None, gt=0.5, le=300.0)
+    puck_height_mm: FiniteFloat | None = Field(default=None, gt=0.2, le=300.0)
+    ch2_center_freq_mhz: FiniteFloat | None = Field(default=None, ge=1e-6, le=1e9)
+    ch2_bandwidth_mhz: FiniteFloat | None = Field(default=None, ge=1e-6, le=1e9)
     substrate_er: FiniteFloat = Field(default=3.48, ge=1.0, le=150.0)
     substrate_h_mm: FiniteFloat = Field(default=0.508, gt=0.02, le=50.0)
     z0_ohm: FiniteFloat = Field(default=50.0, gt=5.0, le=200.0)

@@ -1108,12 +1108,24 @@ def _cq_workplane_for_axis(
     )
 
 
+_SKIP_STEP_MATERIALS: frozenset[str] = frozenset({"air", "vacuum", "annotation"})
+
+
+def _should_skip_step_part(part: Any) -> bool:
+    """Return True for non-solid void/air/annotation marker parts excluded from STEP B-Rep export."""
+    mat = str(getattr(part, "material", "") or "").strip().lower()
+    return mat in _SKIP_STEP_MATERIALS
+
+
 def _export_step_via_cadquery(model: Filter3DModel) -> str:
     """Build CadQuery compound when ``cadquery`` is installed and export STEP AP214."""
     cq = _get_cadquery()
     assert cq is not None
+    solid_parts = [p for p in model.parts if not _should_skip_step_part(p)]
+    if not solid_parts:
+        raise ValueError("model contains no exportable solid parts.")
     assy = cq.Assembly(name=f"{model.filter_kind}_N{model.order}")
-    for part in model.parts:
+    for part in solid_parts:
         for p_idx, prim in enumerate(part.primitives):
             sub_name = part.id if p_idx == 0 else f"{part.id}_{p_idx}"
             if isinstance(prim, BoxPrimitive3D):
@@ -1235,13 +1247,17 @@ def export_step_string(model: Filter3DModel, *, use_cadquery: bool = True) -> st
     if not isinstance(model, Filter3DModel) or not model.parts:
         raise ValueError("model must be a non-empty Filter3DModel.")
 
+    solid_parts = [p for p in model.parts if not _should_skip_step_part(p)]
+    if not solid_parts:
+        raise ValueError("model contains no exportable solid parts.")
+
     if use_cadquery and _get_cadquery() is not None:
         return _export_step_via_cadquery(model)
 
     builder = _StepAP214Builder()
     solid_ids: list[int] = []
 
-    for part in model.parts:
+    for part in solid_parts:
         if not part.primitives:
             solid_ids.extend(
                 builder.add_mesh_manifold_solids(

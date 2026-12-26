@@ -59,6 +59,8 @@ function parseS2pQuick(text: string): { freqMhz: number[]; s11Db: number[]; s21D
   for (const rawLine of text.split(/\r?\n/)) {
     const clean = rawLine.split('!')[0].trim()
     if (!clean) continue
+    // Skip Touchstone v2.0 keyword metadata lines ([Version], [Number of Ports], [Network Data], etc.)
+    if (clean.startsWith('[')) continue
     if (clean.startsWith('#')) {
       for (const tok of clean.slice(1).trim().toUpperCase().split(/\s+/)) {
         if (tok === 'HZ') scaleMhz = 1e-6
@@ -82,8 +84,13 @@ function parseS2pQuick(text: string): { freqMhz: number[]; s11Db: number[]; s21D
   const freqMhz: number[] = []
   const s11Db: number[] = []
   const s21Db: number[] = []
+  let prevFreq = -Infinity
   for (let i = 0; i + 9 <= nums.length; i += 9) {
-    freqMhz.push(Number((nums[i] * scaleMhz).toFixed(4)))
+    const fMhz = Number((nums[i] * scaleMhz).toFixed(4))
+    // Stop at Touchstone v1 trailing noise-parameter block where frequency restarts lower
+    if (freqMhz.length > 0 && fMhz < prevFreq) break
+    prevFreq = fMhz
+    freqMhz.push(fMhz)
     s11Db.push(Number(toDb(nums[i + 1], nums[i + 2]).toFixed(3)))
     s21Db.push(Number(toDb(nums[i + 3], nums[i + 4]).toFixed(3)))
   }
@@ -113,13 +120,14 @@ function interpArray(srcX: number[], srcY: number[], targetX: number[]): number[
 }
 
 export function MultiTraceAndGatingCard() {
-  const { spec, response, masks, cmeS2pText, cmeSourceLabel, setCmeState, notify, theme } = useFilterStore(
+  const { spec, response, masks, cmeS2pText, cmeSourceLabel, projectImportNonce, setCmeState, notify, theme } = useFilterStore(
     useShallow((s) => ({
       spec: s.spec,
       response: s.response,
       masks: s.masks,
       cmeS2pText: s.cmeS2pText,
       cmeSourceLabel: s.cmeSourceLabel,
+      projectImportNonce: s.projectImportNonce,
       setCmeState: s.setCmeState,
       notify: s.notify,
       theme: s.theme,
@@ -137,6 +145,14 @@ export function MultiTraceAndGatingCard() {
   const [gateData, setGateData] = useState<TdGatePreviewData | null>(null)
   const gateAbortRef = useRef<AbortController | null>(null)
   const gateEpochRef = useRef<number>(0)
+  const prevImportNonceRef = useRef<number>(projectImportNonce)
+
+  useEffect(() => {
+    if (projectImportNonce === prevImportNonceRef.current) return
+    prevImportNonceRef.current = projectImportNonce
+    setTraces([])
+    setRefTraceId(null)
+  }, [projectImportNonce])
 
   useEffect(() => {
     return () => {
@@ -145,7 +161,7 @@ export function MultiTraceAndGatingCard() {
     }
   }, [])
 
-  // Clear stale gated S2P preview whenever CME source S2P text changes so an older file's gated S2P can never overwrite a newly loaded file
+  // Clear stale gated S2P preview & custom window bounds whenever CME source S2P text changes
   useEffect(() => {
     gateAbortRef.current?.abort()
     gateAbortRef.current = null
@@ -153,6 +169,8 @@ export function MultiTraceAndGatingCard() {
     setGateBusy(false)
     setGateData(null)
     setGateErr(null)
+    setGateStartText('')
+    setGateStopText('')
   }, [cmeS2pText])
 
   const parsedGate = useMemo(() => {
@@ -285,12 +303,16 @@ export function MultiTraceAndGatingCard() {
   const handleUploadFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return
     for (const f of Array.from(files)) {
-      const txt = await f.text()
-      const parsed = parseS2pQuick(txt)
-      if (parsed) {
-        addTrace(f.name, parsed.freqMhz, parsed.s11Db, parsed.s21Db)
-      } else {
-        notify('warning', `跳过无法解析的文件: ${f.name}`)
+      try {
+        const txt = await f.text()
+        const parsed = parseS2pQuick(txt)
+        if (parsed) {
+          addTrace(f.name, parsed.freqMhz, parsed.s11Db, parsed.s21Db)
+        } else {
+          notify('warning', `跳过无法解析的文件: ${f.name}`)
+        }
+      } catch (e) {
+        notify('error', `读取文件失败: ${f.name}`, e instanceof Error ? e.message : String(e))
       }
     }
   }
@@ -792,7 +814,14 @@ export function MultiTraceAndGatingCard() {
               </button>
             </div>
             {traces.length > 0 && (
-              <button type="button" onClick={() => setTraces([])} className="rf-btn sm ghost">
+              <button
+                type="button"
+                onClick={() => {
+                  setTraces([])
+                  setRefTraceId(null)
+                }}
+                className="rf-btn sm ghost"
+              >
                 <Trash2 className="w-3 h-3" /> 清空
               </button>
             )}

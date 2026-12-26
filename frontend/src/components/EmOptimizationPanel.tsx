@@ -16,11 +16,11 @@ export function EmOptimizationPanel({ isActiveVisible = true }: { isActiveVisibl
   const circular = useFilterStore((s) =>
     s.cavityConfig.filterKind === 'waveguide_iris' && s.cavityConfig.waveguideMode === 'circular',
   )
-  if (circular) return isActiveVisible ? <CircularWaveguideDelivery /> : null
+  if (circular) return <CircularWaveguideDelivery isActiveVisible={isActiveVisible} />
   return <EmWorkbench isActiveVisible={isActiveVisible} />
 }
 
-function CircularWaveguideDelivery() {
+function CircularWaveguideDelivery({ isActiveVisible }: { isActiveVisible: boolean }) {
   const spec = useFilterStore((s) => s.spec)
   const config = useFilterStore((s) => s.cavityConfig)
   const setActiveStage = useFilterStore((s) => s.setActiveStage)
@@ -30,7 +30,7 @@ function CircularWaveguideDelivery() {
   )
 
   return (
-    <div className="h-full overflow-auto p-3 space-y-3">
+    <div className={isActiveVisible ? 'h-full overflow-auto p-3 space-y-3' : 'hidden'}>
       <div className="flex items-center flex-wrap gap-2">
         <h2 className="font-semibold mr-auto">
           圆波导 TE₁₁₁ · {config.circularDualMode ? '正交双模' : '单模'} · {spec.order} 阶
@@ -119,20 +119,29 @@ function EmWorkbench({ isActiveVisible }: { isActiveVisible: boolean }) {
 
         {/* Main Zero-Scroll EM Workspace Body */}
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-          {isHfssStage && !isCoaxHfssStage && (
-            <PlanarAutoAsmPanel
-              refMatrix={refMatrix}
-              onBackToStage2={() => {
-                if (filterKind === 'waveguide_iris') {
-                  const st = useFilterStore.getState()
-                  st.setDimensionFormat('waveguide')
-                  st.setActiveTab('dimension')
-                  st.setActiveStage('em')
-                } else {
-                  setActiveStage('em')
-                }
-              }}
-            />
+          {filterKind !== 'coaxial_cavity' && (
+            <div
+              className={
+                isHfssStage && !isCoaxHfssStage
+                  ? 'flex-1 min-h-0 flex flex-col overflow-hidden'
+                  : 'hidden'
+              }
+            >
+              <PlanarAutoAsmPanel
+                refMatrix={refMatrix}
+                isActiveOwner
+                onBackToStage2={() => {
+                  if (filterKind === 'waveguide_iris') {
+                    const st = useFilterStore.getState()
+                    st.setDimensionFormat('waveguide')
+                    st.setActiveTab('dimension')
+                    st.setActiveStage('em')
+                  } else {
+                    setActiveStage('em')
+                  }
+                }}
+              />
+            </div>
           )}
 
           {isCoaxHfssStage && <CoaxStage3HfssHub />}

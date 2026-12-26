@@ -93,6 +93,9 @@ export function createProjectPersistenceSlice(
 
     saveManagedProject: async (explicitId) => {
       const s = get()
+      const startImportNonce = s.projectImportNonce
+      const startOpenEpoch = openProjectEpoch.current()
+      const startImportEpoch = importProjectEpoch.current()
       const slugBase =
         explicitId?.trim() ||
         s.currentProjectId ||
@@ -148,6 +151,7 @@ export function createProjectPersistenceSlice(
           em_tap_sweep: s.emTapSweep,
           em_calibration: s.emCalData,
           em_space_mapping: s.emSmData,
+          coax_auto_asm_summary: s.coaxAutoAsmSummary as unknown as Record<string, unknown> | null,
           planar_asm_converged: s.planarAsmConverged as unknown as Record<string, unknown> | null,
           // Omit raw 3D mesh triangle arrays (300KB-2MB) from saved project files:
           // geometry is deterministically rebuilt from cavity_config in ~15 ms on demand.
@@ -158,6 +162,8 @@ export function createProjectPersistenceSlice(
           cme_s2p_text: s.cmeS2pText || null,
           cme_source_label: s.cmeSourceLabel || null,
           cme_result: s.cmeResultData,
+          cme_applied_indices: s.cmeAppliedIndices,
+          cme_recommended_depths: s.cmeRecommendedDepths,
         },
       }
       try {
@@ -169,7 +175,14 @@ export function createProjectPersistenceSlice(
         if (!savedSummary) {
           throw new Error('保存工程到工作区失败')
         }
-        set({ currentProjectId: savedSummary.project_id })
+        // Guard against concurrent openManagedProject / importProjectJson superseding currentProjectId
+        if (
+          get().projectImportNonce === startImportNonce &&
+          openProjectEpoch.isCurrent(startOpenEpoch) &&
+          importProjectEpoch.isCurrent(startImportEpoch)
+        ) {
+          set({ currentProjectId: savedSummary.project_id })
+        }
         await get().fetchManagedProjects()
         let savedLoc = ''
         try {
@@ -209,8 +222,15 @@ export function createProjectPersistenceSlice(
         if (!projData) {
           throw new Error('加载工作区工程失败')
         }
+        const expectedImportEpoch = importProjectEpoch.current() + 1
         const ok = await get().importProjectJson(JSON.stringify(projData))
-        if (!openProjectEpoch.isCurrent(myEpoch) || !ok) return
+        if (
+          !openProjectEpoch.isCurrent(myEpoch) ||
+          !importProjectEpoch.isCurrent(expectedImportEpoch) ||
+          !ok
+        ) {
+          return
+        }
         set({ currentProjectId: projectId })
         get().notify('success', `已加载工作区工程：${String(projData.name ?? projectId)}`, '结构与全部仿真/CAT/CME 数据已同步恢复')
       } catch (e) {
@@ -251,6 +271,7 @@ export function createProjectPersistenceSlice(
         em_tap_sweep: s.emTapSweep,
         em_calibration: s.emCalData,
         em_space_mapping: s.emSmData,
+        coax_auto_asm_summary: s.coaxAutoAsmSummary as unknown as Record<string, unknown> | null,
         planar_asm_converged: s.planarAsmConverged as unknown as Record<string, unknown> | null,
         // Omit raw 3D mesh triangle arrays from exported .rfproj.json (re-hydrated on open).
         em_scene_data: null,
@@ -260,6 +281,8 @@ export function createProjectPersistenceSlice(
         cme_s2p_text: s.cmeS2pText || null,
         cme_source_label: s.cmeSourceLabel || null,
         cme_result: s.cmeResultData,
+        cme_applied_indices: s.cmeAppliedIndices,
+        cme_recommended_depths: s.cmeRecommendedDepths,
       }
       const overridesClone = {
         perScrewDepths: s.emLiveTuneOverrides.perScrewDepths
@@ -623,6 +646,14 @@ export function createProjectPersistenceSlice(
             synthesizedBaseline: cached.synthesized_baseline ?? golden,
             goldenResult: golden,
             activeMatrix: mat,
+            customTopologyMask:
+              parsed.spec.topology === 'custom' &&
+              mat !== null &&
+              mat.length === parsed.spec.order + 2
+                ? mat.map((row, ri) =>
+                    row.map((val, ci) => ri === ci || Math.abs(val) > 1e-6),
+                  )
+                : null,
             polynomials: cached.polynomials ?? null,
             response: cached.response ?? null,
             diagnostics: cached.diagnostics ?? null,
@@ -634,6 +665,8 @@ export function createProjectPersistenceSlice(
             emTapSweep: cached.em_tap_sweep ?? null,
             emCalData: cached.em_calibration ?? null,
             emSmData: cached.em_space_mapping ?? null,
+            coaxAutoAsmSummary:
+              (cached.coax_auto_asm_summary as FilterWorkbenchState['coaxAutoAsmSummary']) ?? null,
             planarAsmConverged: (cached.planar_asm_converged as FilterWorkbenchState['planarAsmConverged']) ?? null,
             emSceneData: sceneCacheFresh ? (cached.em_scene_data ?? null) : null,
             emCncTolData: cached.em_cnc_tol ?? null,
@@ -656,8 +689,17 @@ export function createProjectPersistenceSlice(
             emLiveTuneOverrides: restoredOverrides,
             symTuneLock: parsed.sym_tune_lock ?? s.symTuneLock,
             hfssHalfSymmetry: parsed.hfss_half_symmetry ?? s.hfssHalfSymmetry,
-            cmeAppliedIndices: [],
-            cmeRecommendedDepths: {},
+            cmeAppliedIndices: Array.isArray(cached.cme_applied_indices)
+              ? cached.cme_applied_indices.filter((n): n is number => typeof n === 'number' && Number.isInteger(n))
+              : [],
+            cmeRecommendedDepths:
+              cached.cme_recommended_depths && typeof cached.cme_recommended_depths === 'object'
+                ? Object.fromEntries(
+                    Object.entries(cached.cme_recommended_depths).filter(
+                      ([, v]) => typeof v === 'number' && Number.isFinite(v),
+                    ),
+                  )
+                : {},
             hoveredResonatorIdx: null,
             tuningTimeline: restoredTimeline,
             activeTimelineId: restoredActiveTimelineId,
@@ -690,6 +732,25 @@ export function createProjectPersistenceSlice(
         synthEpoch.invalidate()
         simEpoch.invalidate()
         clearPendingHttpSim()
+        const restoredCmeApplied = Array.isArray(cached?.cme_applied_indices)
+          ? cached.cme_applied_indices.filter((n): n is number => typeof n === 'number' && Number.isInteger(n))
+          : []
+        const restoredCmeDepths =
+          cached?.cme_recommended_depths && typeof cached.cme_recommended_depths === 'object'
+            ? Object.fromEntries(
+                Object.entries(cached.cme_recommended_depths).filter(
+                  ([, v]) => typeof v === 'number' && Number.isFinite(v),
+                ),
+              )
+            : {}
+        const restoredCustomMask =
+          parsed.spec.topology === 'custom' &&
+          parsed.active_matrix &&
+          parsed.active_matrix.length === parsed.spec.order + 2
+            ? parsed.active_matrix.map((row, ri) =>
+                row.map((val, ci) => ri === ci || Math.abs(val) > 1e-6),
+              )
+            : null
         set((s) => ({
           spec: { ...DEFAULT_SPEC, ...parsed.spec },
           spanFactor: parsed.span_factor ?? s.spanFactor,
@@ -717,6 +778,7 @@ export function createProjectPersistenceSlice(
           synthesizedBaseline: null,
           goldenResult: null,
           activeMatrix: null,
+          customTopologyMask: restoredCustomMask,
           polynomials: null,
           response: null,
           diagnostics: null,
@@ -730,6 +792,8 @@ export function createProjectPersistenceSlice(
           emTapSweep: null,
           emCalData: null,
           emSmData: cached?.em_space_mapping ?? null,
+          coaxAutoAsmSummary:
+            (cached?.coax_auto_asm_summary as FilterWorkbenchState['coaxAutoAsmSummary']) ?? null,
           planarAsmConverged: (cached?.planar_asm_converged as FilterWorkbenchState['planarAsmConverged']) ?? null,
           isSynthesizing: false,
           emSceneData: null,
@@ -744,8 +808,8 @@ export function createProjectPersistenceSlice(
           emLiveTuneOverrides: restoredOverrides,
           symTuneLock: parsed.sym_tune_lock ?? s.symTuneLock,
           hfssHalfSymmetry: parsed.hfss_half_symmetry ?? s.hfssHalfSymmetry,
-          cmeAppliedIndices: [],
-          cmeRecommendedDepths: {},
+          cmeAppliedIndices: restoredCmeApplied,
+          cmeRecommendedDepths: restoredCmeDepths,
           hoveredResonatorIdx: null,
           tuningTimeline: restoredTimeline,
           activeTimelineId: restoredActiveTimelineId,
@@ -782,6 +846,8 @@ export function createProjectPersistenceSlice(
               emSmData: cached?.em_space_mapping ?? null,
               planarAsmConverged: restoredPlanarConv,
               emLiveTuneOverrides: restoredOverrides,
+              cmeAppliedIndices: restoredCmeApplied,
+              cmeRecommendedDepths: restoredCmeDepths,
               tuningTimeline: restoredTimeline,
               activeTimelineId: restoredActiveTimelineId,
               projectImportNonce: s.projectImportNonce + 1,
@@ -793,6 +859,8 @@ export function createProjectPersistenceSlice(
             emSmData: cached?.em_space_mapping ?? null,
             planarAsmConverged: restoredPlanarConv,
             emLiveTuneOverrides: restoredOverrides,
+            cmeAppliedIndices: restoredCmeApplied,
+            cmeRecommendedDepths: restoredCmeDepths,
             tuningTimeline: restoredTimeline,
             activeTimelineId: restoredActiveTimelineId,
             projectImportNonce: s.projectImportNonce + 1,

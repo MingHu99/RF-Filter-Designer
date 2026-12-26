@@ -11,6 +11,7 @@ Provides two core engineering analyses standard in commercial RF filter CAD tool
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -148,11 +149,25 @@ def compute_sensitivity_tornado(
 
     items: list[SensitivityItem] = []
 
-    # 1. Resonator self-couplings M[i, i] (i = 1..N): +/- freq_tol_mhz detuning
+    # 1. Resonator self-couplings M[i, i] (i = 1..N) for bandpass; reactive scaling for lowpass
+    is_lpf = str(filter_type or "").lower() == "lowpass"
     delta_mii = (2.0 * df_tol) / bw
+    rel_lpf = df_tol / bw
     for i in range(1, n + 1):
         m_plus = base.copy()
-        m_plus[i, i] -= delta_mii  # +df corresponds to -delta_mii
+        m_minus = base.copy()
+        if is_lpf:
+            # In a lowpass prototype, resonator capacitance/inductance tolerance scales adjacent couplings
+            # by 1/sqrt(1 ± df/fc) rather than injecting non-physical DC reactance at f=0.
+            s_plus = 1.0 / math.sqrt(max(0.1, 1.0 - rel_lpf))
+            s_minus = 1.0 / math.sqrt(max(0.1, 1.0 + rel_lpf))
+            m_plus[i, :] *= s_plus
+            m_plus[:, i] *= s_plus
+            m_minus[i, :] *= s_minus
+            m_minus[:, i] *= s_minus
+        else:
+            m_plus[i, i] -= delta_mii  # +df corresponds to -delta_mii
+            m_minus[i, i] += delta_mii
         rl_p, il_p = _passband_metrics(
             CouplingMatrix.from_array(m_plus, cm.topology),
             center_freq_mhz=center_freq_mhz,
@@ -161,8 +176,6 @@ def compute_sensitivity_tornado(
             filter_type=filter_type,
             pb_freqs=pb_freqs,
         )
-        m_minus = base.copy()
-        m_minus[i, i] += delta_mii
         rl_m, il_m = _passband_metrics(
             CouplingMatrix.from_array(m_minus, cm.topology),
             center_freq_mhz=center_freq_mhz,
@@ -342,8 +355,10 @@ def compute_parametric_sweep(
     traces: list[SweepTraceItem] = []
 
     if sweep_mode == "unloaded_q":
-        q_lo = max(50.0, float(q_min))
-        q_hi = max(q_lo + 50.0, float(q_max))
+        q_lo = float(q_min)
+        q_hi = float(q_max)
+        if not (math.isfinite(q_lo) and math.isfinite(q_hi) and q_lo >= 50.0 and q_hi > q_lo):
+            raise ValueError(f"Invalid unloaded_q sweep bounds: require 50 <= q_min < q_max (got {q_min}, {q_max}).")
         q_vals = np.geomspace(q_lo, q_hi, steps)
         mid_step = steps // 2
         for idx, qv in enumerate(q_vals):
@@ -382,15 +397,24 @@ def compute_parametric_sweep(
         raise ValueError(f"Invalid matrix indices ({row}, {col}) for order N={n}.")
 
     is_diag = row == col
+    if is_diag and row in (0, n + 1):
+        raise ValueError(
+            f"Port diagonal M[{row},{col}] (Source/Load) is not a physical resonator; select 1..{n} or an off-diagonal coupling."
+        )
     nom_val = float(base[row, col])
-    mid_step = steps // 2
+    is_lpf = str(filter_type or "").lower() == "lowpass"
 
     if is_diag:
         # Sweep resonator frequency detuning by +/- freq_span_mhz
         df_vals = np.linspace(-abs(freq_span_mhz), abs(freq_span_mhz), steps)
         for idx, df in enumerate(df_vals):
             m_cur = base.copy()
-            m_cur[row, row] = nom_val - (2.0 * float(df)) / bw
+            if is_lpf:
+                scale = 1.0 / math.sqrt(max(0.1, 1.0 - float(df) / bw))
+                m_cur[row, :] *= scale
+                m_cur[:, row] *= scale
+            else:
+                m_cur[row, row] = nom_val - (2.0 * float(df)) / bw
             sim = simulate_coupling_matrix(
                 CouplingMatrix.from_array(m_cur, cm.topology),
                 center_freq_mhz=center_freq_mhz,
@@ -401,7 +425,7 @@ def compute_parametric_sweep(
             )
             pb_rl = float(-np.max(sim.s11_db[pb_mask]))
             il0 = float(max(0.0, -sim.s21_db[f0_idx]))
-            is_nom = bool(abs(float(df)) < 1e-9 or idx == mid_step)
+            is_nom = bool(abs(float(df)) < 1e-9)
             traces.append(
                 SweepTraceItem(
                     step_index=idx,
@@ -440,7 +464,7 @@ def compute_parametric_sweep(
         )
         pb_rl = float(-np.max(sim.s11_db[pb_mask]))
         il0 = float(max(0.0, -sim.s21_db[f0_idx]))
-        is_nom = bool(abs(float(pct)) < 1e-9 or idx == mid_step)
+        is_nom = bool(abs(float(pct)) < 1e-9)
         traces.append(
             SweepTraceItem(
                 step_index=idx,

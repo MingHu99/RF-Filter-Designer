@@ -14,17 +14,47 @@ export function clamp(val: number, min: number, max: number): number {
 }
 
 export function disposeObjectTree(group: THREE.Object3D): void {
+  const disposedGeoms = new Set<THREE.BufferGeometry>()
+  const disposedMats = new Set<THREE.Material>()
   group.traverse((obj) => {
     if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
-      obj.geometry.dispose()
+      if (!disposedGeoms.has(obj.geometry)) {
+        disposedGeoms.add(obj.geometry)
+        obj.geometry.dispose()
+      }
       if (Array.isArray(obj.material)) {
-        for (const mat of obj.material) mat.dispose()
-      } else {
+        for (const mat of obj.material) {
+          if (!disposedMats.has(mat)) {
+            disposedMats.add(mat)
+            mat.dispose()
+          }
+        }
+      } else if (!disposedMats.has(obj.material)) {
+        disposedMats.add(obj.material)
         obj.material.dispose()
       }
     }
   })
   group.clear()
+}
+
+interface CtxMaterialPools {
+  meshMats: Map<string, THREE.MeshStandardMaterial>
+  edgeMats: Map<string, THREE.LineBasicMaterial>
+}
+
+const _ctxMaterialPools = new WeakMap<SceneBuilderCtx, CtxMaterialPools>()
+
+function getCtxMaterialPools(ctx: SceneBuilderCtx): CtxMaterialPools {
+  let pools = _ctxMaterialPools.get(ctx)
+  if (!pools) {
+    pools = {
+      meshMats: new Map<string, THREE.MeshStandardMaterial>(),
+      edgeMats: new Map<string, THREE.LineBasicMaterial>(),
+    }
+    _ctxMaterialPools.set(ctx, pools)
+  }
+  return pools
 }
 
 export function resolveSingleMetalPalette(
@@ -194,7 +224,7 @@ export function applyCameraPreset(
   const cy = 0.5 * (y0 + y1)
   const cz = 0.5 * (z0 + z1)
 
-  const diag = Math.max(Math.hypot(dx, dy, dz), 4.0)
+  const diag = Math.max(Math.hypot(dx, dy, dz), 0.5)
   const halfFovRad = THREE.MathUtils.degToRad(camera.fov * 0.5)
   const aspectScale = Math.max(
     0.35,
@@ -202,7 +232,7 @@ export function applyCameraPreset(
   )
   const dist = (((diag * 0.5) / Math.tan(halfFovRad)) * 1.18) / aspectScale
 
-  camera.near = Math.max(0.02, diag * 0.002)
+  camera.near = Math.max(0.005, diag * 0.002)
   camera.far = Math.max(1000, diag * 30)
   camera.updateProjectionMatrix()
 
@@ -227,37 +257,63 @@ export function addCadPart(
     ctx.bbox.union(geometry.boundingBox)
   }
 
+  const pools = getCtxMaterialPools(ctx)
   const opacity = opts.opacity ?? 1
-  const isTransparent = opacity < 0.999
+  const isTransparent = opacity < 0.98
   const visibilityMode = opts.visibilityMode ?? 'always'
+  const metalness = opts.metalness ?? 0.85
+  const roughness = opts.roughness ?? 0.24
+  const useDoubleSide = Boolean(opts.doubleSide || isTransparent)
 
-  const material = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(opts.color),
-    metalness: opts.metalness ?? 0.85,
-    roughness: opts.roughness ?? 0.24,
-    transparent: isTransparent,
-    opacity,
-    depthWrite: !isTransparent,
-    wireframe: ctx.wireframe,
-    side: opts.doubleSide || isTransparent ? THREE.DoubleSide : THREE.FrontSide,
-  })
-  material.userData.baseColorHex = opts.color
+  const meshPoolKey = `${opts.color}|${Math.round(metalness * 1000)}|${Math.round(roughness * 1000)}|${Math.round(opacity * 1000)}|${useDoubleSide ? 1 : 0}|${ctx.wireframe ? 1 : 0}`
+  let material = pools.meshMats.get(meshPoolKey)
+  if (!material) {
+    material = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(opts.color),
+      metalness,
+      roughness,
+      transparent: isTransparent,
+      opacity,
+      depthWrite: !isTransparent,
+      wireframe: ctx.wireframe,
+      side: useDoubleSide ? THREE.DoubleSide : THREE.FrontSide,
+    })
+    material.userData.baseColorHex = opts.color
+    pools.meshMats.set(meshPoolKey, material)
+  }
 
   const mesh = new THREE.Mesh(geometry, material)
-  mesh.renderOrder = opts.renderOrder ?? (isTransparent ? 2 : 1)
+  mesh.renderOrder =
+    opts.renderOrder ?? (isTransparent ? (opacity < 0.45 ? 3 : 2) : 1)
 
-  const edgeGeom = new THREE.EdgesGeometry(geometry, 28)
-  const baseEdgeOpacity = opts.edgeOpacity ?? 0.44
-  const edgeMat = new THREE.LineBasicMaterial({
-    color: opts.edgeColor ?? '#334155',
-    transparent: true,
-    opacity: baseEdgeOpacity,
-  })
-  edgeMat.userData.hasCustomEdgeColor = Boolean(opts.edgeColor)
-  edgeMat.userData.baseEdgeColor = opts.edgeColor ?? '#334155'
-  edgeMat.userData.baseEdgeOpacity = baseEdgeOpacity
+  const bboxDz = geometry.boundingBox
+    ? geometry.boundingBox.max.z - geometry.boundingBox.min.z
+    : 1
+  const skipEdges =
+    (opts.edgeOpacity !== undefined && opts.edgeOpacity <= 0.001) ||
+    (geometry instanceof THREE.TorusGeometry && bboxDz < 0.8)
+  const edgeGeom = skipEdges
+    ? new THREE.EdgesGeometry()
+    : new THREE.EdgesGeometry(geometry, 28)
+
+  const baseEdgeOpacity = skipEdges ? 0 : (opts.edgeOpacity ?? 0.44)
+  const hasCustomEdgeColor = Boolean(opts.edgeColor)
+  const baseEdgeColor = opts.edgeColor ?? '#334155'
+  const edgePoolKey = `${hasCustomEdgeColor ? 1 : 0}|${baseEdgeColor}|${Math.round(baseEdgeOpacity * 1000)}`
+  let edgeMat = pools.edgeMats.get(edgePoolKey)
+  if (!edgeMat) {
+    edgeMat = new THREE.LineBasicMaterial({
+      color: baseEdgeColor,
+      transparent: true,
+      opacity: baseEdgeOpacity,
+    })
+    edgeMat.userData.hasCustomEdgeColor = hasCustomEdgeColor
+    edgeMat.userData.baseEdgeColor = baseEdgeColor
+    edgeMat.userData.baseEdgeOpacity = baseEdgeOpacity
+    pools.edgeMats.set(edgePoolKey, edgeMat)
+  }
   const edges = new THREE.LineSegments(edgeGeom, edgeMat)
-  edges.renderOrder = 3
+  edges.renderOrder = 5
 
   const isVisible =
     visibilityMode === 'always' ||
@@ -265,7 +321,7 @@ export function addCadPart(
     (visibilityMode === 'closed_only' && !ctx.cutaway)
 
   mesh.visible = isVisible
-  edges.visible = isVisible && !ctx.wireframe
+  edges.visible = isVisible && !ctx.wireframe && !skipEdges
 
   ctx.modelGroup.add(mesh)
   ctx.modelGroup.add(edges)
@@ -377,6 +433,128 @@ export function makeHorizontalXAnnulus(
   g.translate(0, 0, -0.5 * lengthX)
   g.rotateY(Math.PI / 2)
   g.translate(cx, cy, cz)
+  return g
+}
+
+export interface PanelCircularHoleSpec {
+  /** First in-plane coordinate: Y for axis='x', X for axis='y', X for axis='z'. */
+  u: number
+  /** Second in-plane coordinate: Z for axis='x', Z for axis='y', Y for axis='z'. */
+  v: number
+  radius: number
+}
+
+/**
+ * Extrudes an axis-aligned rectangular CAD panel `[xMin, xMax] × [yMin, yMax] × [zMin, zMax]`
+ * perforated by one or more circular through-bores perpendicular to `axis` ('x' | 'y' | 'z').
+ * Uses pure right-handed rotations so triangle winding and outward surface normals stay 100% valid,
+ * eliminating coplanar z-fighting around SMA glass beads, PTFE sleeves, and floor feedthroughs.
+ */
+export function buildPanelWithCircularHole(opts: {
+  axis: 'x' | 'y' | 'z'
+  xMin: number
+  xMax: number
+  yMin: number
+  yMax: number
+  zMin: number
+  zMax: number
+  holeU?: number
+  holeV?: number
+  holeRadius?: number
+  holes?: PanelCircularHoleSpec[]
+  curveSegments?: number
+}): THREE.BufferGeometry {
+  const { axis, xMin, xMax, yMin, yMax, zMin, zMax, curveSegments = 44 } = opts
+  const rawHoles: PanelCircularHoleSpec[] = opts.holes
+    ? [...opts.holes]
+    : opts.holeRadius !== undefined && opts.holeU !== undefined && opts.holeV !== undefined
+      ? [{ u: opts.holeU, v: opts.holeV, radius: opts.holeRadius }]
+      : []
+
+  const addClampedHole = (
+    shape: THREE.Shape,
+    u0: number,
+    u1: number,
+    v0: number,
+    v1: number,
+    hu: number,
+    hv: number,
+    hr: number,
+  ) => {
+    const margin = 0.015
+    const maxR = Math.min(hu - u0, u1 - hu, hv - v0, v1 - hv) - margin
+    const effR = Math.min(hr, maxR)
+    if (effR > 0.01) {
+      const holePath = new THREE.Path()
+      holePath.absarc(hu, hv, effR, 0, Math.PI * 2, true)
+      shape.holes.push(holePath)
+    }
+  }
+
+  if (axis === 'z') {
+    const depth = Math.max(1e-3, zMax - zMin)
+    const shape = new THREE.Shape()
+    shape.moveTo(xMin, yMin)
+    shape.lineTo(xMax, yMin)
+    shape.lineTo(xMax, yMax)
+    shape.lineTo(xMin, yMax)
+    shape.closePath()
+    for (const h of rawHoles) {
+      addClampedHole(shape, xMin, xMax, yMin, yMax, h.u, h.v, h.radius)
+    }
+    const g = new THREE.ExtrudeGeometry(shape, {
+      depth,
+      bevelEnabled: false,
+      curveSegments,
+    })
+    g.translate(0, 0, zMin)
+    return g
+  }
+
+  if (axis === 'x') {
+    // rotateY(+90°): (u, v, w) -> (w, v, -u), then translate(xMin, 0, 0) -> (xMin + w, v, -u)
+    const depth = Math.max(1e-3, xMax - xMin)
+    const u0 = -zMax
+    const u1 = -zMin
+    const shape = new THREE.Shape()
+    shape.moveTo(u0, yMin)
+    shape.lineTo(u1, yMin)
+    shape.lineTo(u1, yMax)
+    shape.lineTo(u0, yMax)
+    shape.closePath()
+    for (const h of rawHoles) {
+      // h.u = Y, h.v = Z -> local (u = -Z, v = Y)
+      addClampedHole(shape, u0, u1, yMin, yMax, -h.v, h.u, h.radius)
+    }
+    const g = new THREE.ExtrudeGeometry(shape, {
+      depth,
+      bevelEnabled: false,
+      curveSegments,
+    })
+    g.rotateY(Math.PI * 0.5)
+    g.translate(xMin, 0, 0)
+    return g
+  }
+
+  // axis === 'y': rotateX(+90°): (u, v, w) -> (u, -w, v), then translate(0, yMax, 0) -> (u, yMax - w, v)
+  const depth = Math.max(1e-3, yMax - yMin)
+  const shape = new THREE.Shape()
+  shape.moveTo(xMin, zMin)
+  shape.lineTo(xMax, zMin)
+  shape.lineTo(xMax, zMax)
+  shape.lineTo(xMin, zMax)
+  shape.closePath()
+  for (const h of rawHoles) {
+    // h.u = X, h.v = Z -> local (u = X, v = Z)
+    addClampedHole(shape, xMin, xMax, zMin, zMax, h.u, h.v, h.radius)
+  }
+  const g = new THREE.ExtrudeGeometry(shape, {
+    depth,
+    bevelEnabled: false,
+    curveSegments,
+  })
+  g.rotateX(Math.PI * 0.5)
+  g.translate(0, yMax, 0)
   return g
 }
 

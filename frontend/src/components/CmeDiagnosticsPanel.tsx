@@ -22,6 +22,7 @@ import {
 import { useShallow } from 'zustand/react/shallow'
 import { getJsonEnvelope, postJsonEnvelope } from '../lib/apiClient'
 import {
+  clampCmeScrewDepth,
   computeCavityClearances,
   computeMaxSafeScrewDepth,
   computeSingleCavityClearance,
@@ -167,19 +168,20 @@ function recomputeCmeDeltasForLatestGeometry(
     const rodLen = clr.rods[idx] ?? cfg.rodLengthMm
     const screwD = cfg.tuningScrewDiametersByCavity?.[d.index] ?? cfg.tuningScrewDiameterMm
     const maxDepth = computeMaxSafeScrewDepth(cfg, clr.cavH, rodLen, screwD)
-    const minDepth = Math.min(maxDepth, 0.2)
+    const isMmW = cfg.cavityWidthMm < 5.0 || cfg.cavityHeightMm < 5.0
+    const minDepth = Math.min(maxDepth, isMmW ? 0.05 : 0.2)
     const sens = Math.abs(d.screw_sensitivity_mhz_per_mm ?? 0)
     const dfShift = nextDeltaFreqMhz - d.delta_freq_mhz
     const desiredTarget =
       Math.abs(dfShift) > 1e-4 && sens > 1e-6
         ? d.recommended_screw_depth_mm + dfShift / sens
         : d.recommended_screw_depth_mm
-    const clampedTarget = Number(Math.max(minDepth, Math.min(maxDepth, desiredTarget)).toFixed(3))
+    const clampedTarget = clampCmeScrewDepth(cfg, maxDepth, desiredTarget)
     const nextDelta = Number((clampedTarget - latestCur).toFixed(3))
     const limitHit: 'max_depth' | 'min_depth' | null =
       desiredTarget > maxDepth + 1e-4
         ? 'max_depth'
-        : desiredTarget < minDepth - 1e-4
+        : desiredTarget < -1e-4
           ? 'min_depth'
           : d.screw_limit_hit === 'max_depth' && clampedTarget >= maxDepth - 1e-4
             ? 'max_depth'
@@ -509,7 +511,11 @@ export function CmeDiagnosticsPanel() {
     synthAbortRef.current = null
     setLoading(false)
     setPullingHfss(false)
-  }, [projectSpecSig])
+    setSelectedCavities([])
+    setApplyModalOpen(false)
+    setCmeRecommendedDepths({})
+    setCmeState({ result: null })
+  }, [projectSpecSig, setCmeRecommendedDepths, setCmeState])
 
   useEffect(() => {
     return () => {
@@ -845,20 +851,52 @@ export function CmeDiagnosticsPanel() {
             : cavityConfig.tuningScrewDiameterMm
         })
         const activeScrews = activeRods.map((rl, idx) => {
-          const gap = Math.max(0.2, cavH - rl)
           const screwD = activeScrewDiams[idx] ?? cavityConfig.tuningScrewDiameterMm
           const maxD = computeMaxSafeScrewDepth(cavityConfig, cavH, rl, screwD)
-          const minD = Math.min(maxD, 0.2)
           const hasLive =
             emLiveTuneOverrides.perScrewDepths !== null &&
             emLiveTuneOverrides.perScrewDepths.length === extractOrder
           const desired = hasLive
             ? Number(emLiveTuneOverrides.perScrewDepths![idx])
-            : cavityConfig.tuningScrewDepthMm > 0.05
-              ? cavityConfig.tuningScrewDepthMm
-              : Math.min(2.0, gap * 0.35)
-          return Number(Math.max(minD, Math.min(maxD, desired)).toFixed(3))
+            : cavityConfig.tuningScrewDepthMm
+          return Number(Math.max(0.0, Math.min(maxD, desired)).toFixed(3))
         })
+        const smCouplingDims = Array.isArray(smFinal?.coupling_dims_mm)
+          ? (smFinal.coupling_dims_mm as number[]).map(Number)
+          : null
+        const smPortDims = Array.isArray(smFinal?.port_dims_mm)
+          ? (smFinal.port_dims_mm as number[]).map(Number)
+          : null
+        const nAdj = Math.max(0, extractOrder - 1)
+        const isOpenCh = cavityConfig.channelMode === 'open_channel'
+        const activeIrisWidths = isOpenCh
+          ? undefined
+          : Array.from({ length: nAdj }, (_, idx) => {
+              const live = emLiveTuneOverrides.perIrisWidths?.[idx]
+              if (typeof live === 'number' && Number.isFinite(live)) return Number(live.toFixed(3))
+              const sm = smCouplingDims?.[idx]
+              if (typeof sm === 'number' && Number.isFinite(sm)) return Number(sm.toFixed(3))
+              const byPair = cavityConfig.irisWidthsByPair?.[`${idx + 1}-${idx + 2}`]
+              if (typeof byPair === 'number' && Number.isFinite(byPair)) return Number(byPair.toFixed(3))
+              return Number((cavW * 0.45).toFixed(3))
+            })
+        const activePostSpacings = isOpenCh
+          ? Array.from({ length: nAdj }, (_, idx) => {
+              const live = emLiveTuneOverrides.perIrisWidths?.[idx]
+              if (typeof live === 'number' && Number.isFinite(live)) return Number(live.toFixed(3))
+              const byPair = cavityConfig.postSpacingsByPair?.[`${idx + 1}-${idx + 2}`]
+              if (typeof byPair === 'number' && Number.isFinite(byPair)) return Number(byPair.toFixed(3))
+              return Number((cavW * 0.9).toFixed(3))
+            })
+          : undefined
+        const activeTapHeights: [number, number] = emLiveTuneOverrides.overrideTapHeights
+          ? [
+              Number(emLiveTuneOverrides.overrideTapHeights[0].toFixed(3)),
+              Number(emLiveTuneOverrides.overrideTapHeights[1].toFixed(3)),
+            ]
+          : smPortDims && smPortDims.length >= 2
+            ? [Number(smPortDims[0].toFixed(3)), Number(smPortDims[1].toFixed(3))]
+            : [Number(cavityConfig.tapHeightInMm.toFixed(3)), Number(cavityConfig.tapHeightOutMm.toFixed(3))]
         cavityGeometry = {
           cavity_width_mm: cavW,
           cavity_height_mm: cavH,
@@ -871,6 +909,12 @@ export function CmeDiagnosticsPanel() {
             : {}),
           tuning_screw_depth_mm: activeScrews[0] ?? cavityConfig.tuningScrewDepthMm,
           tuning_screw_depths_mm: activeScrews,
+          channel_mode: cavityConfig.channelMode,
+          ...(activeIrisWidths && activeIrisWidths.length > 0 ? { iris_widths_mm: activeIrisWidths } : {}),
+          ...(activePostSpacings && activePostSpacings.length > 0
+            ? { post_spacings_mm: activePostSpacings }
+            : {}),
+          tap_heights_mm: activeTapHeights,
           cross_section: cavityConfig.crossSection,
           post_cross_section: cavityConfig.postCrossSection,
           post_style: cavityConfig.postStyle,
@@ -1048,9 +1092,9 @@ export function CmeDiagnosticsPanel() {
       const screwD =
         cavityConfig.tuningScrewDiametersByCavity?.[i + 1] ?? cavityConfig.tuningScrewDiameterMm
       const maxD = computeMaxSafeScrewDepth(cavityConfig, effCavH, rodLen, screwD)
-      const minD = Math.min(maxD, 0.2)
-      const nextMm = Number(Math.max(minD, Math.min(maxD, rawTarget)).toFixed(3))
+      const nextMm = clampCmeScrewDepth(cavityConfig, maxD, rawTarget)
       const clearanceMm = computeSingleCavityClearance(cavityConfig, effCavH, rodLen, nextMm, screwD)
+      const minSafeClearance = cavityConfig.postStyle === 'hollow_post' ? 0.2 : 0.7
       rows.push({
         index: i + 1,
         label: d.label,
@@ -1058,7 +1102,7 @@ export function CmeDiagnosticsPanel() {
         nextMm,
         deltaMm: nextMm - curMm,
         clearanceMm,
-        tight: clearanceMm < 0.7,
+        tight: clearanceMm < minSafeClearance,
         pairedWith: applySymmetric && mirror !== i ? mirror + 1 : undefined,
       })
     }
@@ -1081,10 +1125,7 @@ export function CmeDiagnosticsPanel() {
         const screwD =
           cavityConfig.tuningScrewDiametersByCavity?.[d.index] ?? cavityConfig.tuningScrewDiameterMm
         const maxD = computeMaxSafeScrewDepth(cavityConfig, clr.cavH, rodLen, screwD)
-        const minD = Math.min(maxD, 0.2)
-        const safeDepth = Number(
-          Math.max(minD, Math.min(maxD, d.recommended_screw_depth_mm!)).toFixed(3),
-        )
+        const safeDepth = clampCmeScrewDepth(cavityConfig, maxD, d.recommended_screw_depth_mm!)
         return { index: d.index, depthMm: safeDepth }
       })
     if (updates.length === 0) return
@@ -1960,25 +2001,35 @@ export function CmeDiagnosticsPanel() {
                   })}
                   {benchHeroStats.topCoupling && (
                     <div
-                      className="flex items-center justify-between px-2 py-1 rounded rf-mono text-[10px]"
+                      className="flex flex-col gap-0.5 px-2 py-1 rounded rf-mono text-[10px]"
                       style={{ background: 'var(--s0)', border: '1px solid var(--ln)' }}
                     >
-                      <span>
-                        <b style={{ color: 'var(--t0)' }}>最大耦合误差 {benchHeroStats.topCoupling.label}</b>
-                      </span>
-                      <span
-                        style={{
-                          color:
-                            benchHeroStats.topCoupling.error_pct != null &&
-                            Math.abs(benchHeroStats.topCoupling.error_pct) <= 3
-                              ? 'var(--ok)'
-                              : 'var(--wa)',
-                        }}
-                      >
-                        {benchHeroStats.topCoupling.error_pct != null
-                          ? `${benchHeroStats.topCoupling.error_pct >= 0 ? '+' : ''}${benchHeroStats.topCoupling.error_pct.toFixed(1)}%`
-                          : `${benchHeroStats.topCoupling.delta_value >= 0 ? '+' : ''}${benchHeroStats.topCoupling.delta_value.toFixed(4)}`}
-                      </span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span>
+                          <b style={{ color: 'var(--t0)' }}>最大耦合误差 {benchHeroStats.topCoupling.label}</b>
+                        </span>
+                        <span
+                          style={{
+                            color:
+                              benchHeroStats.topCoupling.error_pct != null &&
+                              Math.abs(benchHeroStats.topCoupling.error_pct) <= 3
+                                ? 'var(--ok)'
+                                : 'var(--wa)',
+                          }}
+                        >
+                          {benchHeroStats.topCoupling.error_pct != null
+                            ? `${benchHeroStats.topCoupling.error_pct >= 0 ? '+' : ''}${benchHeroStats.topCoupling.error_pct.toFixed(1)}%`
+                            : `${benchHeroStats.topCoupling.delta_value >= 0 ? '+' : ''}${benchHeroStats.topCoupling.delta_value.toFixed(4)}`}
+                        </span>
+                      </div>
+                      {benchHeroStats.topCoupling.tuning_hint && (
+                        <div className="font-sans text-[10px]" style={{ color: 'var(--ac-tx)' }}>
+                          {benchHeroStats.topCoupling.physical_param
+                            ? `[${benchHeroStats.topCoupling.physical_param}] `
+                            : ''}
+                          {benchHeroStats.topCoupling.tuning_hint}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2048,7 +2099,8 @@ export function CmeDiagnosticsPanel() {
                     >
                       <CavityDetuningMiniMap
                         detunings={result.resonator_detunings}
-                        topology={spec.topology}
+                        topology={result.extracted_matrix?.topology || goldenResult?.topology || spec.topology}
+                        selectable={isCoaxFamily}
                         hoveredResonatorIdx={hoveredResonatorIdx}
                         selectedCavities={selectedCavities}
                         onHoverResonator={setHoveredResonatorIdx}
@@ -2098,6 +2150,58 @@ export function CmeDiagnosticsPanel() {
                   </div>
                 )}
               </div>
+
+              {/* Coaxial Physical Coupling Error Hints (Wave 2 tap_h / iris_w / post_spacing deltas) */}
+              {isCoaxFamily &&
+                result.coupling_errors.some((ce) => Boolean(ce.tuning_hint)) && (
+                  <div className="rf-panel">
+                    <div className="rf-ph">
+                      <b>耦合误差物理修寸建议 (窗口 / 抽头 / 杆距)</b>
+                      <div className="flex-1" />
+                      <span className="text-[10px]" style={{ color: 'var(--t3)' }}>
+                        基于当前 3D 几何一阶灵敏度估算
+                      </span>
+                    </div>
+                    <div className="p-2 grid grid-cols-1 md:grid-cols-2 gap-1.5 text-[10.5px]">
+                      {result.coupling_errors
+                        .filter((ce) => Boolean(ce.tuning_hint))
+                        .map((ce) => {
+                          const inTol =
+                            ce.error_pct != null ? Math.abs(ce.error_pct) <= 3 : Math.abs(ce.delta_value) <= 0.01
+                          return (
+                            <div
+                              key={`ce-hint-${ce.row}-${ce.col}`}
+                              className="flex items-center justify-between gap-2 px-2 py-1 rounded"
+                              style={{
+                                background: 'var(--s0)',
+                                border: `1px solid ${inTol ? 'var(--ok-l)' : 'var(--ln)'}`,
+                              }}
+                            >
+                              <span className="rf-mono font-semibold shrink-0" style={{ color: 'var(--t0)' }}>
+                                {ce.label}
+                                {ce.physical_param ? (
+                                  <small className="ml-1 font-normal" style={{ color: 'var(--t3)' }}>
+                                    ({ce.physical_param})
+                                  </small>
+                                ) : null}
+                              </span>
+                              <span
+                                className="truncate"
+                                style={{ color: inTol ? 'var(--ok)' : 'var(--ac-tx)' }}
+                              >
+                                {ce.tuning_hint}
+                              </span>
+                              <span className="rf-mono text-[10px] shrink-0" style={{ color: 'var(--t2)' }}>
+                                {ce.error_pct != null
+                                  ? `${ce.error_pct >= 0 ? '+' : ''}${ce.error_pct.toFixed(1)}%`
+                                  : `${ce.delta_value >= 0 ? '+' : ''}${ce.delta_value.toFixed(3)}`}
+                              </span>
+                            </div>
+                          )
+                        })}
+                    </div>
+                  </div>
+                )}
 
               {/* V4/V6 Diagnostic Table Panel (.rf-panel + .rf-tbl) */}
               <div className="rf-panel">
@@ -2306,8 +2410,8 @@ export function CmeDiagnosticsPanel() {
 
       {/* Multi-Trace S2P Compare Workbench & VNA Time-Domain Gating */}
       <MultiTraceAndGatingCard />
-      {/* Wideband Dispersive CME + Planar Rev2 Trim Guidance + Batch S2P Overlay (non-coaxial only) */}
-      {!isCoaxFamily && <PlanarTrimRevisionCard />}
+      {/* Wideband Dispersive CME + Planar/Waveguide Rev2 Trim Guidance + Batch S2P Overlay */}
+      <PlanarTrimRevisionCard />
       </div>
 
       {/* Docked flex-none Write-Back Footer (outside overflow-y-auto so .rf-panel overflow:hidden never breaks stickiness) */}
@@ -2349,6 +2453,7 @@ export function CmeDiagnosticsPanel() {
         applyPostAction={applyPostAction}
         onApplyPostActionChange={setApplyPostAction}
         rows={writeBackPreview}
+        minSafeClearanceMm={cavityConfig.postStyle === 'hollow_post' ? 0.2 : 0.7}
         onClose={() => setApplyModalOpen(false)}
         onConfirm={handleConfirmApplyScrews}
       />

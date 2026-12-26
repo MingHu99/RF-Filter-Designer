@@ -7,7 +7,11 @@ from typing import Any
 from bridge_em.geometry_3d import Filter3DModel
 
 
-def build_pcb_fabrication_bom(model: Filter3DModel, dfm: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_pcb_fabrication_bom(
+    model: Filter3DModel,
+    dfm: dict[str, Any] | None = None,
+    extra_drills: list[tuple[float, float, float]] | tuple[tuple[float, float, float], ...] | None = None,
+) -> dict[str, Any]:
     """Generate structured Chinese PCB fabrication process sheet & drill table for planar/SIW filters."""
     meta = model.metadata
     board = meta.get("board_bounds_xy_mm")
@@ -26,6 +30,7 @@ def build_pcb_fabrication_bom(model: Filter3DModel, dfm: dict[str, Any] | None =
     rq = float(meta.get("roughness_rq_um", 0.60))
     z0 = float(meta.get("z0_ohm", 50.0))
     vias = list(meta.get("via_hits_xy_d_mm") or ())
+    cpwg_drills = list(extra_drills or ())
     probe_specs = list(meta.get("probe_specs") or ())
 
     lines: list[str] = [
@@ -63,6 +68,11 @@ def build_pcb_fabrication_bom(model: Filter3DModel, dfm: dict[str, Any] | None =
         dk = round(float(d), 4)
         cnt, kind_lbl = by_d.get(dk, (0, "PTH 金属化过孔"))
         by_d[dk] = (cnt + 1, kind_lbl)
+    for _x, _y, d in cpwg_drills:
+        dk = round(float(d), 4)
+        cnt, kind_lbl = by_d.get(dk, (0, "PTH 端口 CPWG 缝合地孔"))
+        merged_lbl = "PTH 金属化过孔 + CPWG 缝合孔" if (cnt > 0 and "缝合" not in kind_lbl) else kind_lbl
+        by_d[dk] = (cnt + 1, merged_lbl)
     for pr in probe_specs:
         dk = round(2.0 * float(pr["r_pin"]), 4)
         cnt, kind_lbl = by_d.get(dk, (0, "PTH 同轴探针馈电孔"))
@@ -170,13 +180,17 @@ def build_pcb_fabrication_bom(model: Filter3DModel, dfm: dict[str, Any] | None =
             ]
         )
 
+    dfm_all_ok = True if not dfm else (str(dfm.get("status", "pass")) != "prohibited")
     return {
         "markdown": "\n".join(lines) + "\n",
         "csv": "\n".join(csv_lines) + "\n",
         "board_x_mm": round(span_x, 3),
         "board_y_mm": round(span_y, 3),
-        "via_count": len(vias),
+        "via_count": len(vias) + len(cpwg_drills),
+        "cpwg_via_count": len(cpwg_drills),
         "probe_count": len(probe_specs),
+        "dfm": dfm,
+        "dfm_all_ok": dfm_all_ok,
         "drill_summary": [
             {"diameter_mm": d, "count": cnt, "type": kind_lbl}
             for d, (cnt, kind_lbl) in sorted(by_d.items())

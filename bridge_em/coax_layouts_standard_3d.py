@@ -36,9 +36,53 @@ from bridge_em.coax_subassemblies_3d import (
     _append_resonator_and_screw,
     _append_coaxial_port_assembly,
     _append_inline_cross_coupling_bridges,
+    _plan_inline_cross_coupling_bridges,
     _append_flyover_capacitive_cross_probe,
     _dedupe_holes_uvr,
 )
+
+
+def _resolve_effective_iris_heights(params: CoaxialCavity3DParams) -> tuple[float, ...]:
+    """Resolve per-iris window heights (mm), honoring partial heights < cavity_height_mm when set."""
+    n_ir = max(0, int(params.order) - 1)
+    h = float(params.cavity_height_mm)
+    if params.channel_mode == "open_channel":
+        return (h,) * n_ir
+    raw_hs = getattr(params, "iris_heights_mm", None)
+    if raw_hs is not None and len(raw_hs) == n_ir:
+        return tuple(_clamp(float(v), 0.1, h) for v in raw_hs)
+    return resolve_iris_heights(params)
+
+
+def _avoid_inline_septum_wall_x_collision(
+    cx_nom: float,
+    cy_sc: float,
+    r_guard: float,
+    wall_x_spans: list[tuple[float, float]],
+    centers_xy: list[tuple[float, float]],
+    x_min_in: float,
+    x_max_in: float,
+) -> float:
+    """Shift non-adjacent inline cross_coupling_screw X clear of intermediate septum wall_x_spans."""
+    cx = cx_nom
+    for wx0, wx1 in wall_x_spans:
+        if wx0 - r_guard < cx < wx1 + r_guard:
+            cand_l = wx0 - r_guard
+            cand_r = wx1 + r_guard
+            valid: list[tuple[float, float]] = []
+            for cand in (cand_l, cand_r):
+                if not (x_min_in + r_guard <= cand <= x_max_in - r_guard):
+                    continue
+                if any(ox0 - r_guard < cand < ox1 + r_guard for ox0, ox1 in wall_x_spans):
+                    continue
+                min_post_d = min(math.hypot(cand - rx, cy_sc - ry) for rx, ry in centers_xy)
+                valid.append((min_post_d - 0.1 * abs(cand - cx_nom), cand))
+            if valid:
+                cx = max(valid, key=lambda item: item[0])[1]
+            else:
+                cx = cand_r if cx_nom >= 0.5 * (wx0 + wx1) else cand_l
+            break
+    return cx
 
 
 def _build_inline_coaxial_parts(
@@ -50,7 +94,7 @@ def _build_inline_coaxial_parts(
     w = params.cavity_width_mm
     h = params.cavity_height_mm
     iris_ts = resolve_iris_thicknesses(params)
-    iris_hs = resolve_iris_heights(params)
+    iris_hs = _resolve_effective_iris_heights(params)
     walls = resolve_housing_wall_thicknesses(params)
     t_x_in = walls["t_x_in"]
     t_x_out = walls["t_x_out"]
@@ -316,40 +360,205 @@ def _build_inline_coaxial_parts(
         dxf_emit=True,
     )
 
-    # 2. Split Full-Height 3-Axis CNC Iris Partition Walls (omitted in open_channel interdigital mode)
+    # Pre-plan inline cross-coupling bridges & iris screw depths so septum fins/lintels never slice through them
+    bridge_entries = [
+        (ii, jj, w_c)
+        for ii, jj, w_c in params.cross_iris
+        if not (
+            params.cross_coupling_style in ("reversed_post", "coupling_screw_window")
+            and abs(ii - jj) == 1
+        )
+    ]
+    _td_b1 = resolve_coax_top_dielectric(
+        params,
+        inverted_posts=inverted_posts,
+        tuning_screw_diameters_mm=tuning_screw_diams,
+    )
+    _post_r_b1 = max(_post_max_radius(params, axis="x"), _post_max_radius(params, axis="y"))
+    _td_r_b1 = 0.5 * _td_b1.od_mm if _td_b1.enabled else 0.0
+    _bridge_clr_b1 = max(
+        0.6 * max(2.0 * _post_r_b1, max(tuning_screw_diams)),
+        max(_post_r_b1, _td_r_b1) + (0.20 if w < 5.0 else 0.35),
+    )
+    planned_bridges = _plan_inline_cross_coupling_bridges(
+        cross_entries=bridge_entries,
+        centers_xy=centers_xy,
+        rod_lengths=params.rod_lengths_mm,
+        cavity_height=h,
+        clearance_r=_bridge_clr_b1,
+        cavity_width=w,
+        top_diel_thickness_mm=_td_b1.thickness_mm if _td_b1.enabled else 0.0,
+        inverted_posts=inverted_posts,
+    )
+    iris_screw_ds = resolve_iris_screw_depths(params)
+    d_cross_adj = (
+        _resolve_cross_coupling_screw_depth(params)
+        if params.cross_coupling_style == "coupling_screw_window"
+        else 0.0
+    )
+    adj_cross_walls_pre = {
+        min(ii, jj)
+        for ii, jj, _ in params.cross_iris
+        if params.cross_coupling_style == "coupling_screw_window" and abs(ii - jj) == 1
+    }
+
+    def _emit_notched_septum_fin(
+        *,
+        base_id: str,
+        base_name: str,
+        ix0_f: float,
+        ix1_f: float,
+        fy0: float,
+        fy1: float,
+        fz0: float,
+        fz1: float,
+        notches_yz: list[tuple[float, float, float]],
+        dxf_emit_fin: bool = True,
+    ) -> None:
+        if fy1 - fy0 <= 1e-4 or fz1 - fz0 <= 1e-4:
+            return
+        active_notches = [
+            (max(fy0, ny0), min(fy1, ny1), max(fz0, nz0))
+            for ny0, ny1, nz0 in notches_yz
+            if min(fy1, ny1) - max(fy0, ny0) > 1e-4 and nz0 < fz1 - 1e-4
+        ]
+        if not active_notches:
+            parts.append(
+                _make_part(
+                    part_id=base_id,
+                    name=base_name,
+                    category="iris_wall",
+                    material=palette.housing_material,
+                    color=palette.iris_color,
+                    primitives=[
+                        BoxPrimitive3D(
+                            ix0_f,
+                            fy0,
+                            fz0,
+                            ix1_f,
+                            fy1,
+                            fz1,
+                            dxf_layer="CAVITY_WALLS",
+                            dxf_emit=dxf_emit_fin,
+                        )
+                    ],
+                )
+            )
+            return
+        # Merge overlapping Y-notches into a single clean 3-axis CNC top-open U-slot
+        ny_lo = min(n_item[0] for n_item in active_notches)
+        ny_hi = max(n_item[1] for n_item in active_notches)
+        nz_lo = min(n_item[2] for n_item in active_notches)
+        sub_boxes: list[tuple[str, str, float, float, float, float]] = []
+        if ny_lo - fy0 > 1e-4:
+            sub_boxes.append(("", "", fy0, ny_lo, fz0, fz1))
+        if fy1 - ny_hi > 1e-4:
+            sub_boxes.append(("_outer" if sub_boxes else "", " (Outer)", ny_hi, fy1, fz0, fz1))
+        if nz_lo - fz0 > 1e-4:
+            sub_boxes.append(("_sill" if sub_boxes else "", " (U-Slot Sill)", ny_lo, ny_hi, fz0, nz_lo))
+        for s_tag, s_lbl, by0_s, by1_s, bz0_s, bz1_s in sub_boxes:
+            parts.append(
+                _make_part(
+                    part_id=f"{base_id}{s_tag}",
+                    name=f"{base_name}{s_lbl}",
+                    category="iris_wall",
+                    material=palette.housing_material,
+                    color=palette.iris_color,
+                    primitives=[
+                        BoxPrimitive3D(
+                            ix0_f,
+                            by0_s,
+                            bz0_s,
+                            ix1_f,
+                            by1_s,
+                            bz1_s,
+                            dxf_layer="CAVITY_WALLS",
+                            dxf_emit=(dxf_emit_fin and bz0_s <= 1e-4),
+                        )
+                    ],
+                )
+            )
+
+    # 2. Split 3-Axis CNC Iris Partition Walls + Optional Upper Partial-Height Lintels (omitted in open_channel)
     if not is_open_channel:
         for k in range(n - 1):
             iw = params.iris_widths_mm[k]
+            ih_k = iris_hs[k]
             ix0, ix1 = wall_x_spans[k]
             half_ap = 0.5 * iw
-            parts.append(
-                _make_part(
-                    part_id=f"iris_wall_{k + 1}_back",
-                    name=f"Iris {k + 1}-{k + 2} Back Fin (w={iw:.2f}, t={ix1 - ix0:.2f} mm)",
-                    category="iris_wall",
-                    material=palette.housing_material,
-                    color=palette.iris_color,
-                    primitives=[
-                        BoxPrimitive3D(
-                            ix0, half_ap, 0.0, ix1, y_max_in, h, dxf_layer="CAVITY_WALLS"
+            wall_notches: list[tuple[float, float, float]] = []
+            for pl_b in planned_bridges:
+                if bool(pl_b["is_inline_span"]) and ix1 > float(pl_b["x_lo"]) + 0.05 and ix0 < float(pl_b["x_hi"]) - 0.05:  # type: ignore[arg-type]
+                    wall_notches.append(
+                        (
+                            float(pl_b["y_slot_lo"]),  # type: ignore[arg-type]
+                            float(pl_b["y_slot_hi"]),  # type: ignore[arg-type]
+                            float(pl_b["z_slot_bot"]),  # type: ignore[arg-type]
                         )
-                    ],
-                )
+                    )
+            _emit_notched_septum_fin(
+                base_id=f"iris_wall_{k + 1}_back",
+                base_name=f"Iris {k + 1}-{k + 2} Back Fin (w={iw:.2f}, t={ix1 - ix0:.2f} mm)",
+                ix0_f=ix0,
+                ix1_f=ix1,
+                fy0=half_ap,
+                fy1=y_max_in,
+                fz0=0.0,
+                fz1=h,
+                notches_yz=wall_notches,
+                dxf_emit_fin=True,
             )
-            parts.append(
-                _make_part(
-                    part_id=f"iris_wall_{k + 1}_front",
-                    name=f"Iris {k + 1}-{k + 2} Front Fin (w={iw:.2f}, t={ix1 - ix0:.2f} mm)",
-                    category="iris_wall",
-                    material=palette.housing_material,
-                    color=palette.iris_color,
-                    primitives=[
-                        BoxPrimitive3D(
-                            ix0, y_min_in, 0.0, ix1, -half_ap, h, dxf_layer="CAVITY_WALLS"
-                        )
-                    ],
-                )
+            _emit_notched_septum_fin(
+                base_id=f"iris_wall_{k + 1}_front",
+                base_name=f"Iris {k + 1}-{k + 2} Front Fin (w={iw:.2f}, t={ix1 - ix0:.2f} mm)",
+                ix0_f=ix0,
+                ix1_f=ix1,
+                fy0=y_min_in,
+                fy1=-half_ap,
+                fz0=0.0,
+                fz1=h,
+                notches_yz=wall_notches,
+                dxf_emit_fin=True,
             )
+            if iw > 1e-6 and ih_k < h - 1e-4:
+                eff_sc_d = d_cross_adj if k in adj_cross_walls_pre else iris_screw_ds[k]
+                lintel_holes: list[tuple[float, float, float]] = []
+                if eff_sc_d > 0.05 and (h - eff_sc_d) < h - 1e-4:
+                    sc_r_l = min(0.5 * iris_screw_diams[k], max(0.22, 0.38 * iw))
+                    bore_r_l = sc_r_l / math.cos(math.pi / 16.0) + 0.02
+                    lintel_holes.append((0.5 * (ix0 + ix1), 0.0, bore_r_l))
+                if lintel_holes:
+                    _append_panel_with_circular_holes(
+                        parts=parts,
+                        part_id_prefix=f"iris_wall_{k + 1}_lintel",
+                        name_prefix=f"Iris {k + 1}-{k + 2} Upper Lintel (z={ih_k:.2f}..{h:.2f} mm)",
+                        category="iris_wall",
+                        material=palette.housing_material,
+                        color=palette.iris_color,
+                        axis="z",
+                        u_min=ix0,
+                        u_max=ix1,
+                        v_min=-half_ap,
+                        v_max=half_ap,
+                        w_min=ih_k,
+                        w_max=h,
+                        holes_uvr=lintel_holes,
+                        dxf_layer="CAVITY_WALLS",
+                        dxf_emit=False,
+                    )
+                else:
+                    _emit_notched_septum_fin(
+                        base_id=f"iris_wall_{k + 1}_lintel",
+                        base_name=f"Iris {k + 1}-{k + 2} Upper Lintel (z={ih_k:.2f}..{h:.2f} mm)",
+                        ix0_f=ix0,
+                        ix1_f=ix1,
+                        fy0=-half_ap,
+                        fy1=half_ap,
+                        fz0=ih_k,
+                        fz1=h,
+                        notches_yz=wall_notches,
+                        dxf_emit_fin=False,
+                    )
 
     # 3. Circular Bore Corner Wedges OR Square Cavity CNC End-Mill Corner Fillets
     if is_open_channel:
@@ -450,9 +659,20 @@ def _build_inline_coaxial_parts(
                 cy_sc = 0.0
                 sc_diam_cross = iris_screw_diams[ci]
             else:
-                cx_sc = 0.5 * (centers_xy[ci][0] + centers_xy[cj][0])
+                cx_nom = 0.5 * (centers_xy[ci][0] + centers_xy[cj][0])
                 cy_sc = 0.32 * w
                 sc_diam_cross = cross_screw_default_d
+                sc_r_est = min(0.5 * sc_diam_cross, max(0.22, 0.38 * w_c))
+                r_guard = sc_r_est * 1.68 + (0.15 if w < 5.0 else 0.25)
+                cx_sc = _avoid_inline_septum_wall_x_collision(
+                    cx_nom,
+                    cy_sc,
+                    r_guard,
+                    wall_x_spans,
+                    centers_xy,
+                    x_min_in,
+                    x_max_in,
+                )
             sc_x, sc_y, sc_r = _append_top_coupling_screw(
                 parts=parts,
                 part_id=f"cross_coupling_screw_{ci + 1}_{cj + 1}",
@@ -497,35 +717,23 @@ def _build_inline_coaxial_parts(
         )
         lid_holes_xy.append((sc_x, sc_y, sc_r / math.cos(math.pi / 16.0) + 0.02))
 
-    # 5. Optional Inline Cross-Coupling Bridges
-    bridge_entries = [
-        (ii, jj, w_c)
-        for ii, jj, w_c in params.cross_iris
-        if not (
-            params.cross_coupling_style in ("reversed_post", "coupling_screw_window")
-            and abs(ii - jj) == 1
-        )
-    ]
-    _td_b1 = resolve_coax_top_dielectric(
-        params,
-        inverted_posts=inverted_posts,
-        tuning_screw_diameters_mm=tuning_screw_diams,
+    # 5. Optional Inline Cross-Coupling Bridges + PTFE Insulating Standoffs/Bushings
+    _wall_spans_ap = (
+        [(wall_x_spans[k][0], wall_x_spans[k][1], params.iris_widths_mm[k]) for k in range(n - 1)]
+        if not is_open_channel
+        else []
     )
-    _post_r_b1 = max(_post_max_radius(params, axis="x"), _post_max_radius(params, axis="y"))
-    _td_r_b1 = 0.5 * _td_b1.od_mm if _td_b1.enabled else 0.0
     _append_inline_cross_coupling_bridges(
         parts=parts,
         cross_entries=bridge_entries,
         centers_xy=centers_xy,
         rod_lengths=params.rod_lengths_mm,
         cavity_height=h,
-        clearance_r=max(
-            0.6 * max(2.0 * _post_r_b1, max(tuning_screw_diams)),
-            max(_post_r_b1, _td_r_b1) + (0.20 if w < 5.0 else 0.35),
-        ),
+        clearance_r=_bridge_clr_b1,
         cavity_width=w,
         top_diel_thickness_mm=_td_b1.thickness_mm if _td_b1.enabled else 0.0,
         inverted_posts=inverted_posts,
+        wall_spans_and_apertures=_wall_spans_ap,
     )
     cross_centerlines = [
         (centers_xy[ii], centers_xy[jj]) for ii, jj, _ in params.cross_iris
@@ -638,7 +846,7 @@ def _build_folded_coaxial_parts(
     w = params.cavity_width_mm
     h = params.cavity_height_mm
     iris_ts = resolve_iris_thicknesses(params)
-    iris_hs = resolve_iris_heights(params)
+    iris_hs = _resolve_effective_iris_heights(params)
     t_col = [iris_ts[c] for c in range(n_cols - 1)]
     t_mid = float(params.iris_thickness_mm) if is_odd else iris_ts[n_pairs - 1]
     walls = resolve_housing_wall_thicknesses(params)
@@ -890,6 +1098,28 @@ def _build_folded_coaxial_parts(
                 ],
             )
         )
+        if iris_hs[c] < h - 1e-4:
+            parts.append(
+                _make_part(
+                    part_id=f"iris_wall_{c + 1}_lintel",
+                    name=f"Iris {c + 1}-{c + 2} Upper Lintel (z={iris_hs[c]:.2f}..{h:.2f} mm)",
+                    category="iris_wall",
+                    material=palette.housing_material,
+                    color=palette.iris_color,
+                    primitives=[
+                        BoxPrimitive3D(
+                            ix0,
+                            cy_back - 0.5 * iw,
+                            iris_hs[c],
+                            ix1,
+                            cy_back + 0.5 * iw,
+                            h,
+                            dxf_layer="CAVITY_WALLS",
+                            dxf_emit=False,
+                        )
+                    ],
+                )
+            )
 
     # 3. Sequential Irises in Front Row (k = n - n_pairs .. n - 2, right-to-left)
     for k in range(n - n_pairs, n - 1):
@@ -951,6 +1181,28 @@ def _build_folded_coaxial_parts(
                 ],
             )
         )
+        if iris_hs[k] < h - 1e-4:
+            parts.append(
+                _make_part(
+                    part_id=f"iris_wall_{k + 1}_lintel",
+                    name=f"Iris {k + 1}-{k + 2} Upper Lintel (z={iris_hs[k]:.2f}..{h:.2f} mm)",
+                    category="iris_wall",
+                    material=palette.housing_material,
+                    color=palette.iris_color,
+                    primitives=[
+                        BoxPrimitive3D(
+                            ix0,
+                            cy_front - 0.5 * iw,
+                            iris_hs[k],
+                            ix1,
+                            cy_front + 0.5 * iw,
+                            h,
+                            dxf_layer="CAVITY_WALLS",
+                            dxf_emit=False,
+                        )
+                    ],
+                )
+            )
 
     # 3b. Odd-Order Centered Apex Turnaround Column & Staggered Dual-Row Irises
     iw_odd_up_eff = 0.0
@@ -1187,6 +1439,28 @@ def _build_folded_coaxial_parts(
                         ],
                     )
                 )
+                if ih_turn < h - 1e-4:
+                    parts.append(
+                        _make_part(
+                            part_id=f"iris_wall_{n_pairs}_lintel",
+                            name=f"Turnaround Iris {n_pairs}-{n_pairs + 1} Upper Lintel (z={ih_turn:.2f}..{h:.2f} mm)",
+                            category="iris_wall",
+                            material=palette.housing_material,
+                            color=palette.iris_color,
+                            primitives=[
+                                BoxPrimitive3D(
+                                    cx_mid - 0.5 * iw_turn,
+                                    -0.5 * t_mid,
+                                    ih_turn,
+                                    cx_mid + 0.5 * iw_turn,
+                                    0.5 * t_mid,
+                                    h,
+                                    dxf_layer="CAVITY_WALLS",
+                                    dxf_emit=False,
+                                )
+                            ],
+                        )
+                    )
         elif c in facing_cross_map:
             w_cross = facing_cross_map[c]
             res_back = c

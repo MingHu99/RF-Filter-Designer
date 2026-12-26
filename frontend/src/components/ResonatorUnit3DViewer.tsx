@@ -49,6 +49,7 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
   const mountRef = useRef<HTMLDivElement | null>(null)
   const runtimeRef = useRef<ViewerRuntime | null>(null)
   const theme = useFilterStore((s) => s.theme)
+  const uiSurface = useFilterStore((s) => s.uiSurface)
   const themeRef = useRef(theme)
   themeRef.current = theme
 
@@ -71,8 +72,10 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
   showFieldRef.current = showField
   wireframeRef.current = wireframe
 
-  // Track unit.kind, latest bounding box & camera fit state so ResizeObserver mirrors Filter3DViewer refit
+  // Track unit.kind, topology signature, scale & cutaway support so ResizeObserver mirrors Filter3DViewer refit
   const prevKindRef = useRef<ResonatorUnitKind | null>(null)
+  const prevUnitSigRef = useRef<string | null>(null)
+  const prevDiagRef = useRef<number | null>(null)
   const latestBboxRef = useRef<BoundingBox3D>({
     min: [-15, -15, 0],
     max: [15, 15, 30],
@@ -89,6 +92,15 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
     unit.kind === 'waveguide_rect' ||
     unit.kind === 'waveguide_circular' ||
     unit.kind === 'waveguide_siw'
+
+  const prevSupportsCutawayRef = useRef<boolean>(supportsCutaway)
+  useEffect(() => {
+    const gainedCutaway = !prevSupportsCutawayRef.current && supportsCutaway
+    prevSupportsCutawayRef.current = supportsCutaway
+    if (gainedCutaway) {
+      setCutaway(true)
+    }
+  }, [supportsCutaway])
 
   // Initialize Three.js WebGL viewport, PBR RoomEnvironment, studio lights, OrbitControls & render loop
   useEffect(() => {
@@ -125,7 +137,7 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
     container.appendChild(renderer.domElement)
 
     const scene = new THREE.Scene()
-    const initBg = createStudioBackground(themeRef.current)
+    const initBg = createStudioBackground(themeRef.current, container)
     scene.background = initBg
 
     const pmrem = new THREE.PMREMGenerator(renderer)
@@ -226,22 +238,23 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
 
       const bbox = latestBboxRef.current
       const crossedPortrait = (prevAspect >= 1) !== (nextAspect >= 1)
+      const bothPortrait = nextAspect < 1 && prevAspect < 1
       const portraitChangedSignificantly =
         nextAspect < 1 &&
         Math.abs(nextAspect - lastFitAspectRef.current) / Math.max(lastFitAspectRef.current, 0.1) > 0.05
-      if (crossedPortrait || (!userOrbitedRef.current && portraitChangedSignificantly)) {
-        if (!userOrbitedRef.current) {
+      if (!userOrbitedRef.current) {
+        if (crossedPortrait || portraitChangedSignificantly) {
           applyCameraPreset(camera, controls, bbox, activePresetRef.current)
           lastFitAspectRef.current = nextAspect
-        } else if (crossedPortrait) {
-          const prevScale = Math.max(0.35, Math.min(1, lastFitAspectRef.current))
-          const nextScale = Math.max(0.35, Math.min(1, nextAspect))
-          if (Math.abs(nextScale - prevScale) > 1e-4) {
-            const offset = camera.position.clone().sub(controls.target)
-            offset.multiplyScalar(prevScale / nextScale)
-            camera.position.copy(controls.target).add(offset)
-            controls.update()
-          }
+        }
+      } else if (bothPortrait || crossedPortrait) {
+        const prevScale = Math.max(0.35, Math.min(1, prevAspect))
+        const nextScale = Math.max(0.35, Math.min(1, nextAspect))
+        if (Math.abs(nextScale - prevScale) > 1e-4) {
+          const offset = camera.position.clone().sub(controls.target)
+          offset.multiplyScalar(prevScale / nextScale)
+          camera.position.copy(controls.target).add(offset)
+          controls.update()
           lastFitAspectRef.current = nextAspect
         }
       }
@@ -303,7 +316,7 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
         runtime.disposables = [nextEnv]
         scene.environment = nextEnv.texture
         if (runtime.bgTexture) runtime.bgTexture.dispose()
-        const nextBg = createStudioBackground(themeRef.current)
+        const nextBg = createStudioBackground(themeRef.current, container)
         runtime.bgTexture = nextBg instanceof THREE.Texture ? nextBg : null
         scene.background = nextBg
         setWebglError(null)
@@ -317,7 +330,17 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
     renderer.domElement.addEventListener('webglcontextlost', onContextLost, false)
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored, false)
 
-    const onControlsChange = () => visLoop?.requestRender()
+    const onControlsChange = () => {
+      const curDiag = prevDiagRef.current ?? 20
+      const dist = camera.position.distanceTo(controls.target)
+      const maxNear = Math.max(0.005, curDiag * 0.005)
+      const nextNear = Math.min(maxNear, Math.max(0.001, dist * 0.005))
+      if (Math.abs(camera.near - nextNear) / Math.max(camera.near, 1e-6) > 0.02) {
+        camera.near = nextNear
+        camera.updateProjectionMatrix()
+      }
+      visLoop?.requestRender()
+    }
     const onControlsStart = () => {
       userOrbitedRef.current = true
       visLoop?.requestRender()
@@ -339,11 +362,14 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
       for (const item of runtime.disposables) item.dispose()
       controls.dispose()
       renderer.dispose()
+      renderer.forceContextLoss?.()
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement)
       }
       runtimeRef.current = null
       prevKindRef.current = null
+      prevUnitSigRef.current = null
+      prevDiagRef.current = null
     }
   }, [])
 
@@ -422,40 +448,67 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
     grid.position.set(...gridPos)
     rt.helperGroup.add(grid)
 
-    // Keep clip planes healthy during live slider sweeps, but ONLY reframe camera on kind change!
-    const diag = Math.max(Math.hypot(bbox.size[0], bbox.size[1], bbox.size[2]), 4.0)
-    rt.camera.near = Math.max(0.02, diag * 0.002)
+    // Keep clip planes healthy during live slider sweeps; reframe on kind/style/layout change or large un-orbited scale shifts
+    const diag = Math.max(Math.hypot(bbox.size[0], bbox.size[1], bbox.size[2]), 0.5)
+    rt.controls.minDistance = Math.max(0.15, diag * 0.02)
+    rt.camera.near = Math.max(0.005, diag * 0.002)
     rt.camera.far = Math.max(1000, diag * 30)
     rt.camera.updateProjectionMatrix()
 
+    const unitSig = `${unit.kind}|${unit.cross_section ?? ''}|${unit.post_style ?? ''}|${unit.post_cross_section ?? ''}|${unit.tap_style ?? ''}|${unit.port_face ?? ''}|${unit.cross_coupling_style ?? ''}|${unit.channel_mode ?? ''}`
+    const diagRatio =
+      prevDiagRef.current !== null && prevDiagRef.current > 1e-3
+        ? diag / prevDiagRef.current
+        : 1
+    const sigChanged = prevUnitSigRef.current !== unitSig
+    const scaleShifted = !userOrbitedRef.current && (diagRatio < 0.55 || diagRatio > 1.8)
+
     if (prevKindRef.current !== unit.kind) {
       prevKindRef.current = unit.kind
+      prevUnitSigRef.current = unitSig
+      prevDiagRef.current = diag
       setActivePreset('iso')
       activePresetRef.current = 'iso'
       userOrbitedRef.current = false
       lastFitAspectRef.current = rt.camera.aspect
       applyCameraPreset(rt.camera, rt.controls, bbox, 'iso')
+    } else if (sigChanged || scaleShifted) {
+      prevUnitSigRef.current = unitSig
+      prevDiagRef.current = diag
+      userOrbitedRef.current = false
+      lastFitAspectRef.current = rt.camera.aspect
+      applyCameraPreset(rt.camera, rt.controls, bbox, activePresetRef.current)
+    } else {
+      prevDiagRef.current = diag
     }
 
     // Apply current theme blending, light-mode silver contrast & edge styling while preserving custom per-part edge colors (P1-04)
     const curTheme = themeRef.current
     const isLight = curTheme === 'light'
+    const seenMeshMats = new Set<THREE.MeshStandardMaterial>()
+    const seenEdgeMats = new Set<THREE.LineBasicMaterial>()
     for (const h of rt.partHandles) {
-      applyThemeMaterialColor(h.mesh.material, curTheme)
-      const edgeData = h.edges.material.userData as {
-        hasCustomEdgeColor?: boolean
-        baseEdgeColor?: string
-        baseEdgeOpacity?: number
+      if (!seenMeshMats.has(h.mesh.material)) {
+        seenMeshMats.add(h.mesh.material)
+        applyThemeMaterialColor(h.mesh.material, curTheme)
       }
-      if (edgeData.hasCustomEdgeColor && edgeData.baseEdgeColor) {
-        h.edges.material.color.set(edgeData.baseEdgeColor)
-        const baseOp = typeof edgeData.baseEdgeOpacity === 'number' ? edgeData.baseEdgeOpacity : 0.52
-        h.edges.material.opacity = isLight ? Math.min(0.84, Math.max(baseOp, cfg.edgeOpacity)) : baseOp
-      } else {
-        h.edges.material.color.set(cfg.edgeColor)
-        h.edges.material.opacity = cfg.edgeOpacity
+      if (!seenEdgeMats.has(h.edges.material)) {
+        seenEdgeMats.add(h.edges.material)
+        const edgeData = h.edges.material.userData as {
+          hasCustomEdgeColor?: boolean
+          baseEdgeColor?: string
+          baseEdgeOpacity?: number
+        }
+        if (edgeData.hasCustomEdgeColor && edgeData.baseEdgeColor) {
+          h.edges.material.color.set(edgeData.baseEdgeColor)
+          const baseOp = typeof edgeData.baseEdgeOpacity === 'number' ? edgeData.baseEdgeOpacity : 0.52
+          h.edges.material.opacity = isLight ? Math.min(0.84, Math.max(baseOp, cfg.edgeOpacity)) : baseOp
+        } else {
+          h.edges.material.color.set(cfg.edgeColor)
+          h.edges.material.opacity = cfg.edgeOpacity
+        }
+        h.edges.material.needsUpdate = true
       }
-      h.edges.material.needsUpdate = true
     }
     for (const fh of rt.fieldHandles) {
       fh.mesh.material.blending = isLight ? THREE.NormalBlending : THREE.AdditiveBlending
@@ -466,13 +519,13 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
     rt.requestRender()
   }, [unit])
 
-  // Smoothly update WebGL studio background, grid, hemisphere lighting, CAD edges & EM field blending on theme toggle
+  // Smoothly update WebGL studio background, grid, hemisphere lighting, CAD edges & EM field blending on theme/surface toggle
   useEffect(() => {
     const rt = runtimeRef.current
     if (!rt) return
     const cfg = getThreeStudioTheme(theme)
     const isLight = theme === 'light'
-    const nextBg = createStudioBackground(theme)
+    const nextBg = createStudioBackground(theme, mountRef.current)
     const prevTex = rt.bgTexture
     rt.scene.background = nextBg
     rt.bgTexture = nextBg instanceof THREE.Texture ? nextBg : null
@@ -497,22 +550,30 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
       rt.helperGroup.add(grid)
     }
 
+    const seenMeshMats = new Set<THREE.MeshStandardMaterial>()
+    const seenEdgeMats = new Set<THREE.LineBasicMaterial>()
     for (const h of rt.partHandles) {
-      applyThemeMaterialColor(h.mesh.material, theme)
-      const edgeData = h.edges.material.userData as {
-        hasCustomEdgeColor?: boolean
-        baseEdgeColor?: string
-        baseEdgeOpacity?: number
+      if (!seenMeshMats.has(h.mesh.material)) {
+        seenMeshMats.add(h.mesh.material)
+        applyThemeMaterialColor(h.mesh.material, theme)
       }
-      if (edgeData.hasCustomEdgeColor && edgeData.baseEdgeColor) {
-        h.edges.material.color.set(edgeData.baseEdgeColor)
-        const baseOp = typeof edgeData.baseEdgeOpacity === 'number' ? edgeData.baseEdgeOpacity : 0.52
-        h.edges.material.opacity = isLight ? Math.min(0.84, Math.max(baseOp, cfg.edgeOpacity)) : baseOp
-      } else {
-        h.edges.material.color.set(cfg.edgeColor)
-        h.edges.material.opacity = cfg.edgeOpacity
+      if (!seenEdgeMats.has(h.edges.material)) {
+        seenEdgeMats.add(h.edges.material)
+        const edgeData = h.edges.material.userData as {
+          hasCustomEdgeColor?: boolean
+          baseEdgeColor?: string
+          baseEdgeOpacity?: number
+        }
+        if (edgeData.hasCustomEdgeColor && edgeData.baseEdgeColor) {
+          h.edges.material.color.set(edgeData.baseEdgeColor)
+          const baseOp = typeof edgeData.baseEdgeOpacity === 'number' ? edgeData.baseEdgeOpacity : 0.52
+          h.edges.material.opacity = isLight ? Math.min(0.84, Math.max(baseOp, cfg.edgeOpacity)) : baseOp
+        } else {
+          h.edges.material.color.set(cfg.edgeColor)
+          h.edges.material.opacity = cfg.edgeOpacity
+        }
+        h.edges.material.needsUpdate = true
       }
-      h.edges.material.needsUpdate = true
     }
     for (const fh of rt.fieldHandles) {
       fh.mesh.material.blending = isLight ? THREE.NormalBlending : THREE.AdditiveBlending
@@ -520,7 +581,7 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
       fh.mesh.material.needsUpdate = true
     }
     rt.requestRender()
-  }, [theme])
+  }, [theme, uiSurface])
 
   // Instant toggle sync for Cutaway, EM Field, and Wireframe without rebuilding geometries
   useEffect(() => {
@@ -528,6 +589,7 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
     if (!rt) return
 
     rt.fieldGroup.visible = showField
+    const seenMeshMats = new Set<THREE.MeshStandardMaterial>()
     for (const handle of rt.partHandles) {
       const visible =
         handle.visibilityMode === 'always' ||
@@ -535,9 +597,13 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
         (handle.visibilityMode === 'closed_only' && !cutaway)
 
       handle.mesh.visible = visible
-      handle.mesh.material.wireframe = wireframe
-      handle.mesh.material.needsUpdate = true
-      handle.edges.visible = visible && !wireframe
+      if (!seenMeshMats.has(handle.mesh.material)) {
+        seenMeshMats.add(handle.mesh.material)
+        handle.mesh.material.wireframe = wireframe
+        handle.mesh.material.needsUpdate = true
+      }
+      const hasEdges = (handle.edges.geometry.attributes.position?.count ?? 0) > 0
+      handle.edges.visible = visible && !wireframe && hasEdges
     }
     rt.setContinuous(showField && rt.fieldHandles.length > 0)
     rt.requestRender()

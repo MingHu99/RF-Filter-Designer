@@ -241,7 +241,10 @@ export function TopologyView() {
   }, [layoutKey, topologyNodePositions, goldenResult, activeMatrix, spec, selectedCell, hoveredCell])
 
   const handleNodesChange: OnNodesChange<Node> = useCallback((changes) => {
-    setRfNodes((prev) => changes.applyTo(prev))
+    setRfNodes((prev) => {
+      const next = changes.applyTo(prev)
+      return next.length < prev.length ? prev : next
+    })
   }, [])
 
   const handleResetLayout = useCallback(() => {
@@ -383,6 +386,8 @@ export function TopologyView() {
           nodes={rfNodes}
           edges={edges}
           onNodesChange={handleNodesChange}
+          deleteKeyCode={null}
+          nodesConnectable={false}
           onNodeDragStop={(_e, node, draggedNodes) => {
             if (!layoutKey) return
             const moved = draggedNodes && draggedNodes.length > 0 ? draggedNodes : [node]

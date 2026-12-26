@@ -167,7 +167,13 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
   }, [])
 
   useEffect(() => {
-    if (open && selectedProjectId) {
+    if (!open) {
+      listAbortRef.current?.abort()
+      diffAbortRef.current?.abort()
+      setBusy(null)
+      return
+    }
+    if (selectedProjectId) {
       void loadRevisions(selectedProjectId)
     }
   }, [open, selectedProjectId, loadRevisions])
@@ -253,10 +259,10 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
       const backupTag = data?.backup_revision?.revision_tag
       const isActiveProject = Boolean(currentProjectId && selectedProjectId === currentProjectId)
       if (isActiveProject && data?.restored_bundle) {
-        await importProjectJson(JSON.stringify(data.restored_bundle))
+        const hydratedOk = await importProjectJson(JSON.stringify(data.restored_bundle))
         const errAfter = useFilterStore.getState().error
-        if (errAfter) {
-          throw new Error(`磁盘已回滚至 ${tag}，但前端水合告警：${errAfter}`)
+        if (!hydratedOk || errAfter) {
+          throw new Error(`磁盘已回滚至 ${tag}，但前端水合告警：${errAfter || '工程数据校验未通过'}`)
         }
         notify(
           'success',
@@ -279,8 +285,16 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
 
   const diffChartOption = useMemo<EChartsOption>(() => {
     if (!diffData) return {}
-    const zip = (f: number[], y: number[]) =>
-      f.slice(0, y.length).map((freq, i) => [Number(freq.toFixed(2)), Number(y[i].toFixed(2))])
+    const zip = (f: number[], y: number[]) => {
+      const n = Math.min(f.length, y.length)
+      const pts: [number, number][] = []
+      for (let i = 0; i < n; i += 1) {
+        if (Number.isFinite(f[i]) && Number.isFinite(y[i])) {
+          pts.push([Number(f[i].toFixed(2)), Number(y[i].toFixed(2))])
+        }
+      }
+      return pts
+    }
     return {
       animation: false,
       backgroundColor: 'transparent',

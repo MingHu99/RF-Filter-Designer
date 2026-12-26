@@ -28,10 +28,38 @@ export default defineConfig(({ mode }) => {
         },
       },
     },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'zustand',
+        'zustand/react/shallow',
+        'lucide-react',
+        '@xyflow/react',
+        'echarts/core',
+        'echarts/charts',
+        'echarts/components',
+        'echarts/renderers',
+      ],
+    },
     server: {
       host: true,
       port: 5173,
       strictPort: true,
+      watch: {
+        ignored: ['**/src-tauri/target/**', '**/dist/**', '**/.git/**'],
+      },
+      warmup: {
+        clientFiles: [
+          './src/main.tsx',
+          './src/App.tsx',
+          './src/index.css',
+          './src/components/SpecPanel.tsx',
+          './src/components/ResponsePlots.tsx',
+          './src/components/Stage1RightInspector.tsx',
+        ],
+      },
       proxy: {
         '/api': {
           target: `http://127.0.0.1:${backendPort}`,

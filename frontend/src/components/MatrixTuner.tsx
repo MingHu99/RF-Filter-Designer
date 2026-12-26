@@ -1,10 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, Minus, Pin, PinOff, Plus, RotateCcw, Sparkles } from 'lucide-react'
+import { BookOpen, ChevronDown, Grid3x3, Loader2, Minus, Pin, PinOff, Plus, RotateCcw, Sparkles } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
+import { getJsonEnvelope } from '../lib/apiClient'
 import { isMatrixModified, sameCell } from '../lib/rfMetrics'
 import { useFilterStore, validateSynthSpecPreflight } from '../store/useFilterStore'
 import type { FilterSpec, TopologyKind } from '../types/filter'
 import { NumericInput } from './NumericInput'
+
+interface TopologyLibraryEntry {
+  id: string
+  family: TopologyKind
+  realized_topology: string
+  order: number
+  return_loss_db: number
+  transmission_zeros: Array<{ real: number; imag: number }>
+  graph_hash: string
+}
 
 const QUICK_TOPOS: { id: TopologyKind; label: string }[] = [
   { id: 'folded', label: 'Folded' },
@@ -108,6 +119,9 @@ export function MatrixTuner() {
     commitHistorySnapshot,
     resetToGolden,
     transformActiveTopology,
+    synthesizeCustomTopology,
+    setSpec,
+    synthesize,
   } = useFilterStore(
     useShallow((s) => ({
       goldenResult: s.goldenResult,
@@ -124,12 +138,71 @@ export function MatrixTuner() {
       commitHistorySnapshot: s.commitHistorySnapshot,
       resetToGolden: s.resetToGolden,
       transformActiveTopology: s.transformActiveTopology,
+      synthesizeCustomTopology: s.synthesizeCustomTopology,
+      setSpec: s.setSpec,
+      synthesize: s.synthesize,
     })),
   )
 
   const [pendingTopoConfirm, setPendingTopoConfirm] = useState<TopologyKind | null>(null)
   const [openTopoTransform, setOpenTopoTransform] = useState(false)
+  const [openCustomMask, setOpenCustomMask] = useState(false)
+  const [customMask, setCustomMask] = useState<boolean[][] | null>(null)
+  const [libEntries, setLibEntries] = useState<TopologyLibraryEntry[] | null>(null)
+  const [libLoading, setLibLoading] = useState(false)
+  const [libErr, setLibErr] = useState<string | null>(null)
+  const libAttemptedRef = useRef(false)
+  const libAbortRef = useRef<AbortController | null>(null)
   const dragCleanupRef = useRef<(() => void) | null>(null)
+
+  const initMaskFromMatrix = useCallback((mat: number[][] | null) => {
+    if (!mat || mat.length < 3) return null
+    return mat.map((row, r) =>
+      row.map((v, c) => (r === c ? r >= 1 && r <= mat.length - 2 : Math.abs(v) > 1e-4)),
+    )
+  }, [])
+
+  const loadTopologyLibrary = useCallback(() => {
+    libAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    libAbortRef.current = ctrl
+    libAttemptedRef.current = true
+    setLibLoading(true)
+    setLibErr(null)
+    void getJsonEnvelope<{ entries?: TopologyLibraryEntry[] }>('/api/v1/topology/library', {
+      signal: ctrl.signal,
+      timeoutMs: 15_000,
+    })
+      .then(({ data }) => {
+        if (ctrl.signal.aborted) return
+        if (Array.isArray(data?.entries)) {
+          setLibEntries(data.entries)
+        } else {
+          setLibEntries([])
+        }
+      })
+      .catch((e) => {
+        if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+        setLibErr(e instanceof Error ? e.message : '加载拓扑库失败')
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setLibLoading(false)
+      })
+  }, [])
+
+  useEffect(() => {
+    if (!openCustomMask) return
+    setCustomMask((prev) =>
+      prev && activeMatrix && prev.length === activeMatrix.length
+        ? prev
+        : initMaskFromMatrix(activeMatrix),
+    )
+    if (!libAttemptedRef.current && libEntries === null) {
+      loadTopologyLibrary()
+    }
+  }, [openCustomMask, activeMatrix, initMaskFromMatrix, libEntries, loadTopologyLibrary])
+
+  useEffect(() => () => libAbortRef.current?.abort(), [])
 
   const clearPendingDragListeners = useCallback(() => {
     if (dragCleanupRef.current) {
@@ -462,6 +535,184 @@ export function MatrixTuner() {
                   </span>
                 </div>
               )}
+            </div>
+          )}
+        </div>
+
+        {/* Custom Sparsity Mask Synthesis & Open Topology Library */}
+        <div
+          className="rounded-md overflow-hidden"
+          style={{ background: 'var(--s2)', border: '1px solid var(--ln)' }}
+        >
+          <button
+            type="button"
+            onClick={() => setOpenCustomMask((v) => !v)}
+            className="w-full px-2.5 py-1.5 flex items-center gap-1.5 text-[11px] font-medium cursor-pointer"
+            style={{ color: 'var(--t1)' }}
+          >
+            <Grid3x3 className="w-3 h-3" style={{ color: 'var(--ac)' }} />
+            <span>自定义稀疏掩码 &amp; 开源拓扑库</span>
+            <span className="rf-mono text-[10px] ml-auto" style={{ color: 'var(--t3)' }}>
+              Custom Mask
+            </span>
+            <ChevronDown
+              className={`w-3.5 h-3.5 transition-transform ${openCustomMask ? 'rotate-180' : ''}`}
+              style={{ color: 'var(--t3)' }}
+            />
+          </button>
+
+          {openCustomMask && (
+            <div
+              className="px-2.5 pb-2.5 pt-2 space-y-2.5"
+              style={{ borderTop: '1px solid var(--ln)' }}
+            >
+              {customMask && customMask.length === dim && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-1 text-[10px]" style={{ color: 'var(--t3)' }}>
+                    <span>点击非对角格开关耦合路径（自动对称）</span>
+                    <button
+                      type="button"
+                      onClick={() => setCustomMask(initMaskFromMatrix(activeMatrix))}
+                      className="rf-btn sm ghost"
+                    >
+                      重置掩码
+                    </button>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <div
+                      className="inline-grid gap-0.5"
+                      style={{ gridTemplateColumns: `18px repeat(${dim}, 20px)` }}
+                    >
+                      <span />
+                      {labels.map((lb) => (
+                        <span
+                          key={`mh-${lb}`}
+                          className="text-center rf-mono text-[9px]"
+                          style={{ color: 'var(--t3)' }}
+                        >
+                          {lb}
+                        </span>
+                      ))}
+                      {customMask.map((row, ri) => (
+                        <div key={`mr-${ri}`} className="contents">
+                          <span
+                            className="flex items-center justify-center rf-mono text-[9px]"
+                            style={{ color: 'var(--t3)' }}
+                          >
+                            {labels[ri]}
+                          </span>
+                          {row.map((enabled, ci) => {
+                            const isDiag = ri === ci
+                            return (
+                              <button
+                                key={`mc-${ri}-${ci}`}
+                                type="button"
+                                disabled={isDiag || isSynthesizing}
+                                onClick={() =>
+                                  setCustomMask((prev) => {
+                                    if (!prev) return prev
+                                    const next = prev.map((r) => [...r])
+                                    const val = !next[ri][ci]
+                                    next[ri][ci] = val
+                                    next[ci][ri] = val
+                                    return next
+                                  })
+                                }
+                                title={`${labels[ri]}-${labels[ci]}: ${enabled ? '允许耦合' : '置零隔离'}`}
+                                className="h-5 w-5 rounded-[3px] text-[9px] rf-mono flex items-center justify-center transition cursor-pointer disabled:cursor-default"
+                                style={{
+                                  background: isDiag
+                                    ? 'var(--s1)'
+                                    : enabled
+                                      ? 'var(--ac-s)'
+                                      : 'var(--s0)',
+                                  border: `1px solid ${
+                                    isDiag ? 'var(--ln)' : enabled ? 'var(--ac)' : 'var(--ln)'
+                                  }`,
+                                  color: isDiag
+                                    ? 'var(--t4)'
+                                    : enabled
+                                      ? 'var(--ac-tx)'
+                                      : 'var(--t4)',
+                                }}
+                              >
+                                {isDiag ? '·' : enabled ? '1' : '0'}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  {dim !== spec.order + 2 && (
+                    <div className="text-[10px]" style={{ color: 'var(--wa)' }}>
+                      当前规格阶数 (N={spec.order}) 与矩阵维度 ({dim - 2} 阶) 不一致，请先重新综合目标阶数后再编辑自定义掩码。
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isSynthesizing || dim !== spec.order + 2}
+                    onClick={() => void synthesizeCustomTopology(customMask)}
+                    className="rf-btn sm pri w-full"
+                  >
+                    {isSynthesizing ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3 h-3" />
+                    )}
+                    按自定义稀疏掩码重新综合
+                  </button>
+                </div>
+              )}
+
+              <div className="space-y-1 pt-1.5" style={{ borderTop: '1px solid var(--ln)' }}>
+                <div className="flex items-center gap-1 text-[10px] font-medium" style={{ color: 'var(--t2)' }}>
+                  <BookOpen className="w-3 h-3" style={{ color: 'var(--ac)' }} />
+                  <span>开源拓扑标准参考库 ({libEntries?.length ?? 0})</span>
+                </div>
+                {libLoading ? (
+                  <div className="text-[10px]" style={{ color: 'var(--t3)' }}>
+                    正在加载拓扑库...
+                  </div>
+                ) : libErr ? (
+                  <div className="flex items-center justify-between gap-2 text-[10px]" style={{ color: 'var(--er-tx)' }}>
+                    <span className="truncate">{libErr}</span>
+                    <button
+                      type="button"
+                      onClick={loadTopologyLibrary}
+                      className="rf-btn sm ghost shrink-0"
+                    >
+                      重试
+                    </button>
+                  </div>
+                ) : libEntries && libEntries.length > 0 ? (
+                  <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
+                    {libEntries.map((ent) => (
+                      <button
+                        key={ent.id}
+                        type="button"
+                        disabled={isSynthesizing}
+                        onClick={() => {
+                          setSpec({
+                            order: ent.order,
+                            return_loss_db: ent.return_loss_db,
+                            topology: ent.family,
+                            transmission_zeros: ent.transmission_zeros,
+                            ...(ent.transmission_zeros.length > 0
+                              ? { prototype: 'generalized_chebyshev' as const }
+                              : {}),
+                          })
+                          void synthesize()
+                        }}
+                        title={`加载 ${ent.id}: N=${ent.order}, RL=${ent.return_loss_db}dB, ${ent.transmission_zeros.length} TZs`}
+                        className="rf-btn sm ghost rf-mono text-[9.5px]"
+                      >
+                        {ent.id}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
             </div>
           )}
         </div>

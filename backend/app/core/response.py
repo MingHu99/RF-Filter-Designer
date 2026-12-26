@@ -93,7 +93,7 @@ def _solve_linear_batch_safe(
         return np.linalg.solve(a_batch, rhs)
     except np.linalg.LinAlgError:
         a_reg = a_batch.copy()
-        a_reg[:, diag_idx, diag_idx] -= 1e-15j
+        a_reg[..., diag_idx, diag_idx] -= 1e-15j
         return np.linalg.solve(a_reg, rhs)
 
 

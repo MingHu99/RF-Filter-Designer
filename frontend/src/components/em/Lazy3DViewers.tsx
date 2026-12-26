@@ -1,6 +1,6 @@
 import { Suspense, lazy } from 'react'
 import { Box } from 'lucide-react'
-import type { Filter3DSceneData } from '../Filter3DViewer'
+import type { Filter3DViewerProps } from '../Filter3DViewer'
 import type { ResonatorUnit3DViewerProps } from '../ResonatorUnit3DViewer'
 
 const Filter3DViewerLazy = lazy(() => import('../Filter3DViewer'))
@@ -28,16 +28,11 @@ function Viewer3DFallback({
   )
 }
 
-export function LazyFilter3DViewer({
-  sceneData,
-  className = '',
-}: {
-  sceneData: Filter3DSceneData | null
-  className?: string
-}) {
+export function LazyFilter3DViewer(props: Filter3DViewerProps) {
+  const { className = '' } = props
   return (
     <Suspense fallback={<Viewer3DFallback label="正在按需加载 3D 整机装配引擎…" className={className} />}>
-      <Filter3DViewerLazy sceneData={sceneData} className={className} />
+      <Filter3DViewerLazy {...props} className={className} />
     </Suspense>
   )
 }

@@ -24,8 +24,10 @@ from bridge_em.geometry_3d import (
     CylinderPrimitive3D,
     Filter3DModel,
     PartMesh3D,
+    PolygonPrismPrimitive3D,
     _append_panel_with_circular_holes,
     _compute_model_bbox,
+    _hex_polygon_xy,
     _make_part,
 )
 
@@ -94,6 +96,87 @@ def _resolve_g_values(params: Bandstop3DParams) -> tuple[float, ...]:
     )
 
 
+def _solve_combline_notch_rod_length_mm(
+    *,
+    f0_mhz: float,
+    cav_w_mm: float,
+    cav_h_mm: float,
+    rod_d_mm: float,
+    screw_r_mm: float,
+    screw_depth_frac: float = 0.35,
+) -> tuple[float, float]:
+    """Solve physical combline foreshortening Z0_cav * tan(beta * rod_l) = 1 / (omega0 * C_top) across [100 MHz, 180 GHz]."""
+    eps0 = 8.854187817e-12
+    eta0 = 376.730313668
+    c0_m_s = 299_792_458.0
+    f_hz = float(f0_mhz) * 1e6
+    omega0 = 2.0 * math.pi * f_hz
+    beta_per_mm = (2.0 * math.pi * float(f0_mhz)) / C0_MM_MHZ
+
+    # Square-cavity conformal equivalent coaxial bore b_eq = 1.079 * cav_w
+    eff_outer_mm = 1.079 * float(cav_w_mm)
+    z0_cav = (eta0 / (2.0 * math.pi)) * math.log(max(1.15, eff_outer_mm / float(rod_d_mm)))
+    r_rod_m = 0.5 * float(rod_d_mm) * 1e-3
+    top_area_m2 = math.pi * r_rod_m * r_rod_m
+    r_s_m = max(1e-6, float(screw_r_mm) * 1e-3)
+    a_screw_m2 = math.pi * r_s_m * r_s_m
+    a_s_eff = (
+        min(max(top_area_m2, math.sqrt(top_area_m2 * a_screw_m2)), 1.35 * top_area_m2)
+        if a_screw_m2 > top_area_m2
+        else a_screw_m2
+    )
+
+    def _c_top_farad(gap_mm: float) -> float:
+        g_m = max(1e-8, gap_mm * 1e-3)
+        d_m = max(0.0, screw_depth_frac * gap_mm) * 1e-3
+        g_s = max(1e-8, g_m - d_m)
+        g_eff = g_s + 0.20 * r_s_m
+        g_m_eff = g_m + 0.20 * r_s_m
+        delta_c_screw = (
+            eps0
+            * (
+                a_s_eff * max(0.0, (1.0 / g_eff) - (1.0 / g_m_eff))
+                + 0.85 * r_s_m * math.log(1.0 + (2.0 * d_m) / (g_eff + 0.5 * r_s_m))
+            )
+            if d_m > 0.0
+            else 0.0
+        )
+        return 1.35 * eps0 * top_area_m2 / g_m + delta_c_screw
+
+    min_gap_mm = max(0.008, min(0.45, 0.015 * float(cav_h_mm)))
+    max_qtr_mm = 0.995 * (c0_m_s / (4.0 * f_hz)) * 1e3
+    l_lo = max(0.02 * float(cav_h_mm), 1e-4)
+    l_hi = min(float(cav_h_mm) - min_gap_mm, max_qtr_mm)
+    if l_hi <= l_lo:
+        rod_l = max(1e-4, 0.85 * float(cav_h_mm))
+        return round(rod_l, 5), round(screw_depth_frac * max(1e-4, float(cav_h_mm) - rod_l), 5)
+
+    def _residual(l_mm: float) -> float:
+        theta = beta_per_mm * l_mm
+        gap = max(1e-6, float(cav_h_mm) - l_mm)
+        return math.cos(theta) - (omega0 * z0_cav * _c_top_farad(gap)) * math.sin(theta)
+
+    r_lo = _residual(l_lo)
+    r_hi = _residual(l_hi)
+    if r_lo <= 0.0:
+        rod_l = l_lo
+    elif r_hi >= 0.0:
+        rod_l = l_hi
+    else:
+        a, b = l_lo, l_hi
+        for _ in range(60):
+            mid = 0.5 * (a + b)
+            if _residual(mid) > 0.0:
+                a = mid
+            else:
+                b = mid
+        rod_l = 0.5 * (a + b)
+
+    gap_final = max(min_gap_mm, float(cav_h_mm) - rod_l)
+    screw_depth = screw_depth_frac * gap_final
+    return round(rod_l, 5), round(screw_depth, 5)
+
+
 def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
     """Build watertight 50-Ohm coaxial through-line + N alternating side-coupled combline notch cavities."""
     n = int(params.order)
@@ -102,20 +185,20 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
     lam0 = C0_MM_MHZ / f0
     g_vals = _resolve_g_values(params)
 
-    # Physically scaled combline cavity & 50-Ohm rectangular coaxial through-line bus
-    bus_w = round(max(2.4, min(14.0, 0.10 * lam0)), 3)
-    cav_w = round(max(2.6, min(26.0, 0.14 * lam0)), 3)
-    cav_h = round(max(bus_w + 1.2, min(38.0, 0.21 * lam0)), 3)
-    tw = round(max(0.9, min(3.0, 0.14 * cav_w)), 3)
-    ti = round(max(0.6, min(2.4, 0.11 * cav_w)), 3)
+    # Wavelength-scaled combline cavity & 50-Ohm rectangular coaxial through-line bus across [100 MHz, 180 GHz]
+    bus_w = round(0.095 * lam0, 5)
+    cav_w = round(0.14 * lam0, 5)
+    cav_h = round(0.24 * lam0, 5)
+    tw = round(max(0.04, min(12.0, 0.14 * cav_w)), 5)
+    ti = round(max(0.03, min(8.0, 0.11 * cav_w)), 5)
 
     # Quarter-wave pitch along bus; alternating +Y/-Y cavities avoid physical collision!
-    pitch_x = round(max(0.58 * (cav_w + tw), min(0.25 * lam0, 2.2 * cav_w)), 3)
+    pitch_x = round(max(0.58 * (cav_w + tw), min(0.25 * lam0, 2.2 * cav_w)), 5)
     # Ensure same-side neighboring cavities (spaced by 2*pitch_x) always have non-overlapping walls
     same_side_gap = 2.0 * pitch_x - cav_w
-    tw_cav_x = round(min(tw, max(0.4, 0.45 * same_side_gap)), 3)
+    tw_cav_x = round(min(tw, max(0.02, 0.45 * same_side_gap)), 5)
 
-    end_lead = round(max(0.55 * cav_w + tw_cav_x, 0.8 * bus_w), 3)
+    end_lead = round(max(0.55 * cav_w + tw_cav_x, 0.8 * bus_w), 5)
     x_first = -0.5 * (n - 1) * pitch_x
     x_last = +0.5 * (n - 1) * pitch_x
     bus_x0 = x_first - end_lead
@@ -123,22 +206,44 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
     by0 = -0.5 * bus_w
     by1 = +0.5 * bus_w
 
-    # 50-Ohm coaxial bus center conductor & end-wall SMA feedthrough
-    z_bus = round(min(0.42 * cav_h, 0.5 * bus_w), 3)
-    r_bus_rod = round(min(0.22 * bus_w, 0.36 * z_bus, 0.22 * (cav_h - z_bus)), 3)
+    # 50-Ohm coaxial bus center conductor & end-wall SMA/mmWave feedthrough
+    z_bus = round(min(0.42 * cav_h, 0.5 * bus_w), 5)
+    r_bus_rod = round(min(0.22 * bus_w, 0.36 * z_bus, 0.22 * (cav_h - z_bus)), 5)
     ptfe_50_ratio = math.exp(-50.0 * math.sqrt(2.1) / 59.9584916)
-    r_ptfe_lim = max(0.18, min(0.38 * bus_w, z_bus - 0.2, cav_h - z_bus - 0.2, 2.05))
+    z_port_margin = min(0.20, 0.15 * min(z_bus, cav_h - z_bus))
+    r_ptfe_lim = max(
+        0.015,
+        min(
+            0.38 * bus_w,
+            z_bus - z_port_margin,
+            cav_h - z_bus - z_port_margin,
+            max(2.05, 0.04 * bus_w),
+        ),
+    )
     r_pin = min(r_bus_rod, ptfe_50_ratio * r_ptfe_lim)
-    r_ptfe = max(0.18, min(r_ptfe_lim, r_pin / ptfe_50_ratio))
-    r_pin = r_ptfe * ptfe_50_ratio
-    port_r = max(r_ptfe + 0.3, min(2.6, 0.48 * bus_w))
-    barrel_len = round(max(1.5, min(5.5, 0.45 * bus_w)), 3)
+    r_ptfe = r_pin / ptfe_50_ratio
+    barrel_wall = min(0.30, max(0.015, 0.35 * r_ptfe))
+    port_r = max(r_ptfe + barrel_wall, min(max(2.6, 0.06 * bus_w), 0.46 * bus_w))
+    barrel_len = round(max(min(1.5, 0.45 * bus_w), min(5.5, 0.45 * bus_w)), 5)
 
-    rod_d = round(0.28 * cav_w, 3)
+    rod_d = round(0.28 * cav_w, 5)
     rod_r = 0.5 * rod_d
-    rod_l = round(min(cav_h - max(0.45, 0.16 * cav_h), 0.78 * cav_h), 3)
-    screw_r = round(min(0.42 * rod_r, max(0.25, 0.08 * cav_w)), 3)
-    screw_depth = round(max(0.25, 0.35 * (cav_h - rod_l)), 3)
+    screw_r = round(min(0.42 * rod_r, max(min(0.25, 0.06 * cav_w), 0.08 * cav_w)), 5)
+    rod_l, screw_depth = _solve_combline_notch_rod_length_mm(
+        f0_mhz=f0,
+        cav_w_mm=cav_w,
+        cav_h_mm=cav_h,
+        rod_d_mm=rod_d,
+        screw_r_mm=screw_r,
+        screw_depth_frac=0.35,
+    )
+    bore_pad = min(0.02, 0.08 * screw_r)
+    screw_bore_r = screw_r / math.cos(math.pi / 16.0) + bore_pad
+    z_lid_top = cav_h + tw
+    nut_h = min(1.2, max(min(0.45, 0.4 * tw), 0.4 * tw))
+    z_nut_1 = z_lid_top + nut_h
+    z_shaft_top = z_nut_1 + min(0.8, max(0.03, 1.1 * screw_r))
+    r_hex = screw_r * 1.65
 
     metal_color = "#cbd5e1" if params.housing_material == "silver" else "#d97706"
     lid_color = "#94a3b8"
@@ -283,6 +388,15 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
     neg_spans: list[tuple[float, float]] = []
     cav_centers_xy: list[tuple[float, float]] = []
     iris_widths: list[float] = []
+    bus_domain_box = [
+        round(bus_x0 - tw, 5),
+        round(by0 - ti, 5),
+        round(-tw, 5),
+        round(bus_x1 + tw, 5),
+        round(by1 + ti, 5),
+        round(cav_h + tw, 5),
+    ]
+    notch_cavity_boxes: list[list[float]] = []
 
     for k in range(n):
         cx = x_first + k * pitch_x
@@ -293,11 +407,31 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
             y_sep0, y_sep1 = by1, by1 + ti
             y_cav0, y_cav1 = y_sep1, y_sep1 + cav_w
             y_out0, y_out1 = y_cav1, y_cav1 + tw
+            notch_cavity_boxes.append(
+                [
+                    round(cx0 - tw_cav_x, 5),
+                    round(y_sep0, 5),
+                    round(-tw, 5),
+                    round(cx1 + tw_cav_x, 5),
+                    round(y_out1, 5),
+                    round(cav_h + tw, 5),
+                ]
+            )
         else:
             neg_spans.append((cx0, cx1))
             y_sep0, y_sep1 = by0 - ti, by0
             y_cav0, y_cav1 = y_sep0 - cav_w, y_sep0
             y_out0, y_out1 = y_cav0 - tw, y_cav0
+            notch_cavity_boxes.append(
+                [
+                    round(cx0 - tw_cav_x, 5),
+                    round(y_out0, 5),
+                    round(-tw, 5),
+                    round(cx1 + tw_cav_x, 5),
+                    round(y_sep1, 5),
+                    round(cav_h + tw, 5),
+                ]
+            )
         cy = 0.5 * (y_cav0 + y_cav1)
         cav_centers_xy.append((round(cx, 4), round(cy, 4)))
 
@@ -341,33 +475,32 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
                     category="housing",
                     material=params.housing_material,
                     color=metal_color,
+                    cutaway_hide=(side < 0 and w_sub in ("wall_end", "wall_l", "wall_r")),
                     primitives=[w_prim],
                 )
             )
-        parts.append(
-            _make_part(
-                part_id=f"bs_cav_{k + 1}_lid",
-                name=f"Notch Cavity {k + 1} Top Cover",
-                category="lid",
-                material=params.housing_material,
-                color=lid_color,
-                cutaway_hide=True,
-                primitives=[
-                    BoxPrimitive3D(
-                        cx0 - tw_cav_x,
-                        min(y_cav0, y_out0),
-                        cav_h,
-                        cx1 + tw_cav_x,
-                        max(y_cav1, y_out1),
-                        cav_h + tw,
-                        dxf_layer="OUTLINE",
-                        dxf_emit=False,
-                    )
-                ],
-            )
+        _append_panel_with_circular_holes(
+            parts=parts,
+            part_id_prefix=f"bs_cav_{k + 1}_lid",
+            name_prefix=f"Notch Cavity {k + 1} Top Cover",
+            category="lid",
+            material=params.housing_material,
+            color=lid_color,
+            axis="z",
+            u_min=cx0 - tw_cav_x,
+            u_max=cx1 + tw_cav_x,
+            v_min=min(y_cav0, y_out0),
+            v_max=max(y_cav1, y_out1),
+            w_min=cav_h,
+            w_max=cav_h + tw,
+            holes_uvr=[(cx, cy, screw_bore_r)],
+            opacity=0.34,
+            cutaway_hide=True,
+            dxf_layer="OUTLINE",
+            dxf_emit=False,
         )
 
-        # Combline quarter-wave notch resonator post + top tuning screw
+        # Combline quarter-wave notch resonator post + top tuning screw extending through lid with hex locknut
         parts.append(
             _make_part(
                 part_id=f"bs_resonator_{k + 1}",
@@ -387,6 +520,7 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
                 ],
             )
         )
+        z_screw_tip = cav_h - screw_depth
         parts.append(
             _make_part(
                 part_id=f"bs_tuning_screw_{k + 1}",
@@ -394,17 +528,33 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
                 category="tuning_screw",
                 material="brass",
                 color="#eab308",
-                cutaway_hide=True,
+                cutaway_hide=False,
                 primitives=[
                     CylinderPrimitive3D(
-                        center_start=(cx, cy, cav_h - screw_depth),
+                        center_start=(cx, cy, z_screw_tip),
                         axis="z",
-                        length=screw_depth,
+                        length=z_lid_top - z_screw_tip,
                         radius=screw_r,
                         segments=16,
                         dxf_layer="TUNING_SCREWS",
                         dxf_emit=False,
-                    )
+                    ),
+                    PolygonPrismPrimitive3D(
+                        points_xy=_hex_polygon_xy(cx, cy, r_hex),
+                        z_min=z_lid_top,
+                        z_max=z_nut_1,
+                        dxf_layer="TUNING_SCREWS",
+                        dxf_emit=False,
+                    ),
+                    CylinderPrimitive3D(
+                        center_start=(cx, cy, z_nut_1),
+                        axis="z",
+                        length=z_shaft_top - z_nut_1,
+                        radius=screw_r,
+                        segments=16,
+                        dxf_layer="TUNING_SCREWS",
+                        dxf_emit=False,
+                    ),
                 ],
             )
         )
@@ -414,6 +564,7 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
         ("pos_y", by1, by1 + ti, sorted(pos_spans)),
         ("neg_y", by0 - ti, by0, sorted(neg_spans)),
     ):
+        is_neg_y_bus = side_tag == "neg_y"
         cursor = bus_x0
         seg_idx = 0
         for sx0, sx1 in spans:
@@ -426,6 +577,7 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
                         category="housing",
                         material=params.housing_material,
                         color=metal_color,
+                        cutaway_hide=is_neg_y_bus,
                         primitives=[BoxPrimitive3D(cursor, y_w0, 0.0, sx0, y_w1, cav_h, dxf_layer="CAVITY_WALLS")],
                     )
                 )
@@ -439,6 +591,7 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
                     category="housing",
                     material=params.housing_material,
                     color=metal_color,
+                    cutaway_hide=is_neg_y_bus,
                     primitives=[BoxPrimitive3D(cursor, y_w0, 0.0, bus_x1, y_w1, cav_h, dxf_layer="CAVITY_WALLS")],
                 )
             )
@@ -459,10 +612,33 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
             "bus_width_mm": bus_w,
             "cavity_width_mm": cav_w,
             "cavity_height_mm": cav_h,
+            "wall_thickness_mm": tw,
             "quarter_wave_pitch_mm": pitch_x,
+            "rod_diameter_mm": rod_d,
             "rod_length_mm": rod_l,
+            "tuning_screw_diameter_mm": round(2.0 * screw_r, 5),
+            "tuning_screw_depths_mm": [screw_depth] * n,
             "iris_widths_mm": iris_widths,
             "cavity_centers_xy_mm": cav_centers_xy,
+            "domain_boxes_mm": [bus_domain_box, *notch_cavity_boxes],
+            "coax_feedthroughs": [
+                {
+                    "port": 1,
+                    "x_wall": [round(bus_x0 - tw, 5), round(bus_x0, 5)],
+                    "y_mm": 0.0,
+                    "z_mm": z_bus,
+                    "r_ptfe_mm": round(r_ptfe, 5),
+                    "r_pin_mm": round(r_pin, 5),
+                },
+                {
+                    "port": 2,
+                    "x_wall": [round(bus_x1, 5), round(bus_x1 + tw, 5)],
+                    "y_mm": 0.0,
+                    "z_mm": z_bus,
+                    "r_ptfe_mm": round(r_ptfe, 5),
+                    "r_pin_mm": round(r_pin, 5),
+                },
+            ],
             "port_specs": [
                 {
                     "port": 1,
@@ -495,6 +671,15 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
     )
 
 
+def _hammerstad_open_end_delta_l(w_mm: float, h_mm: float, er_eff: float) -> float:
+    """Hammerstad-Bekkadal microstrip open-end capacitive fringing extension Delta_L (mm)."""
+    wh = max(0.05, float(w_mm) / max(1e-4, float(h_mm)))
+    ee = max(1.01, float(er_eff))
+    num = (ee + 0.3) * (wh + 0.264)
+    den = max(1e-6, (ee - 0.258) * (wh + 0.8))
+    return float(0.412 * h_mm * (num / den))
+
+
 def _build_microstrip_stub_bandstop_model(params: Bandstop3DParams) -> Filter3DModel:
     """Build watertight 50-Ohm microstrip through-line + N alternating lambda_g/4 open shunt notch stubs."""
     n = int(params.order)
@@ -512,15 +697,21 @@ def _build_microstrip_stub_bandstop_model(params: Bandstop3DParams) -> Filter3DM
     lead_x = round(max(2.0 * w50, 0.12 * lam_g50), 4)
 
     stub_specs: list[tuple[float, float, float, float]] = []
+    stub_delta_ls: list[float] = []
     max_stub_l = 0.0
     for k in range(n):
         # Quarter-wave open shunt stub impedance: Z_s = Z0 * 4 / (pi * FBW * g_k)
         z_stub = max(22.0, min(125.0, (4.0 * z0) / max(0.15, math.pi * fbw * g_vals[k])))
-        w_s, er_eff_s = _microstrip_width_and_ereff(z_stub, h_sub, er)
-        # Keep adjacent same-side stubs cleanly separated
+        w_s, _ = _microstrip_width_and_ereff(z_stub, h_sub, er)
+        # Keep adjacent same-side stubs cleanly separated and recompute er_eff for actual physical width
         w_s = min(w_s, 0.45 * pitch_x)
-        l_s = 0.25 * (C0_MM_MHZ / f0) / math.sqrt(er_eff_s)
+        wh_s = max(0.08, w_s / h_sub)
+        er_eff_s = 0.5 * (er + 1.0) + 0.5 * (er - 1.0) / math.sqrt(1.0 + 12.0 / wh_s)
+        l_quarter = 0.25 * (C0_MM_MHZ / f0) / math.sqrt(er_eff_s)
+        dl_open = _hammerstad_open_end_delta_l(w_s, h_sub, er_eff_s)
+        l_s = max(0.35 * l_quarter, l_quarter - dl_open)
         max_stub_l = max(max_stub_l, l_s)
+        stub_delta_ls.append(round(dl_open, 4))
         stub_specs.append((round(w_s, 4), round(l_s, 4), round(z_stub, 2), round(er_eff_s, 3)))
 
     x_first = -0.5 * (n - 1) * pitch_x
@@ -612,6 +803,7 @@ def _build_microstrip_stub_bandstop_model(params: Bandstop3DParams) -> Filter3DM
             "quarter_wave_pitch_mm": pitch_x,
             "stub_widths_mm": [s[0] for s in stub_specs],
             "stub_lengths_mm": [s[1] for s in stub_specs],
+            "stub_open_end_delta_l_mm": stub_delta_ls,
             "stub_impedances_ohm": [s[2] for s in stub_specs],
             "port_specs": [
                 {

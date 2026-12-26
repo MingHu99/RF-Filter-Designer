@@ -9,7 +9,16 @@ export function buildCmeOverlayOption(
   const isLight = theme === 'light'
   const axisCol = isLight ? '#334155' : '#94a3b8'
   const gridCol = isLight ? '#cbd5e1' : '#1e293b'
-  const zip = (y: number[]) => result.freq_mhz.map((f, i) => [f, Number(y[i].toFixed(3))])
+  const zip = (y: number[]) => {
+    const n = Math.min(result.freq_mhz.length, y.length)
+    const pts: [number, number][] = []
+    for (let i = 0; i < n; i += 1) {
+      if (Number.isFinite(result.freq_mhz[i]) && Number.isFinite(y[i])) {
+        pts.push([result.freq_mhz[i], Number(y[i].toFixed(3))])
+      }
+    }
+    return pts
+  }
   return {
     animation: false,
     backgroundColor: 'transparent',
@@ -89,17 +98,20 @@ export function buildCmeDetuningBarOption(
   const axisCol = isLight ? '#334155' : '#94a3b8'
   const gridCol = isLight ? '#cbd5e1' : '#1e293b'
   const labels = result.resonator_detunings.map((d) => d.label)
-  const vals = result.resonator_detunings.map((d) => ({
-    value: Number(d.delta_freq_mhz.toFixed(3)),
-    itemStyle: {
-      color:
-        Math.abs(d.delta_freq_mhz) <= 0.5
-          ? '#10b981'
-          : d.delta_freq_mhz > 0
-            ? '#f43f5e'
-            : '#f59e0b',
-    },
-  }))
+  const vals = result.resonator_detunings.map((d) => {
+    const df = Number.isFinite(d.delta_freq_mhz) ? d.delta_freq_mhz : 0
+    return {
+      value: Number(df.toFixed(3)),
+      itemStyle: {
+        color:
+          Math.abs(df) <= 0.5
+            ? '#10b981'
+            : df > 0
+              ? '#f43f5e'
+              : '#f59e0b',
+      },
+    }
+  })
   return {
     animation: false,
     backgroundColor: 'transparent',
@@ -145,7 +157,8 @@ export function buildCmeCouplingBarOption(
   const gridCol = isLight ? '#cbd5e1' : '#1e293b'
   const labels = result.coupling_errors.map((c) => c.label.replace(/^M/, ''))
   const vals = result.coupling_errors.map((c) => {
-    const pct = c.error_pct ?? 0
+    const rawPct = c.error_pct ?? 0
+    const pct = Number.isFinite(rawPct) ? rawPct : 0
     return {
       value: Number(pct.toFixed(2)),
       itemStyle: {

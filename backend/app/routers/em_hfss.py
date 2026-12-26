@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from fastapi import APIRouter, HTTPException
+from pydantic import Field, FiniteFloat
 
 from app.core.coax_loading import TopDielectricRingSpec
 from app.core.matrix import CouplingMatrix
@@ -28,6 +29,7 @@ from app.schemas import (
     HfssStoragePruneRequest,
     HfssUpdateVariablesRequest,
     SpaceMappingRequest,
+    StrictBaseModel,
 )
 from app.services.em_bridge_client import (
     build_3d_geometry_mesh,
@@ -260,7 +262,7 @@ def api_em_geometry_preview(req: Geometry3DRequest) -> ApiEnvelope[dict]:
     try:
         payload = _resolve_geometry_payload(req)
         mesh = build_3d_geometry_mesh(payload)
-    except ValueError as exc:
+    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return ApiEnvelope(
         ok=True,
@@ -276,7 +278,7 @@ def api_em_geometry_export(req: Geometry3DRequest) -> ApiEnvelope[dict]:
     try:
         payload = _resolve_geometry_payload(req)
         exported = export_3d_geometry_file(payload)
-    except ValueError as exc:
+    except (ValueError, TypeError, KeyError, RuntimeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return ApiEnvelope(
         ok=True,
@@ -307,6 +309,14 @@ def api_em_geometry_bom(req: Geometry3DRequest) -> ApiEnvelope[dict]:
             from bridge_em.waveguide_bom import build_waveguide_bom
 
             bom = build_waveguide_bom(build_model_from_payload(payload), payload)
+        elif req.filter_kind in {"dielectric_resonator", "diplexer_manifold"} or (
+            req.filter_kind == "bandstop_notch"
+            and str(payload.get("implementation_style") or payload.get("style") or "") != "microstrip_stub"
+        ):
+            from app.services.release_pack import build_extended_family_bom
+
+            mdl_ext = build_model_from_payload(payload)
+            bom = build_extended_family_bom(mdl_ext, payload)
         else:
             from app.core.planar_synth import PLANAR_LPF_KINDS
             from bridge_em import gerber_export
@@ -388,7 +398,13 @@ def api_em_geometry_bom(req: Geometry3DRequest) -> ApiEnvelope[dict]:
                         [g.model_dump() for g in req.rejection_goals] if req.rejection_goals else None
                     ),
                 ).dfm
-            bom = build_pcb_fabrication_bom(mdl, dfm=dfm_rep)
+            extra_cpwg_drills: list[tuple[float, float, float]] = []
+            try:
+                gerb_preview = gerber_export.export_pcb_gerber_bundle(mdl)
+                extra_cpwg_drills = list((gerb_preview.get("summary") or {}).get("cpwg_vias_xy_d_mm") or ())
+            except Exception:
+                extra_cpwg_drills = []
+            bom = build_pcb_fabrication_bom(mdl, dfm=dfm_rep, extra_drills=extra_cpwg_drills)
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return ApiEnvelope(
@@ -788,5 +804,121 @@ def api_em_hfss_auto_asm_writeback(job_id: str, req: HfssAutoAsmWritebackRequest
     return ApiEnvelope(
         ok=True,
         data=wb,
+        diagnostics=Diagnostics(elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3)),
+    )
+
+
+# --- Solver-Agnostic External-S2P / openEMS / Palace Interactive ASM Session ---
+
+
+class ExternalAsmStartRequest(StrictBaseModel):
+    filter_kind: str
+    matrix: list[list[FiniteFloat]]
+    topology: str = "folded"
+    center_freq_mhz: FiniteFloat = Field(gt=0.0, le=300_000.0)
+    bandwidth_mhz: FiniteFloat = Field(gt=0.0, le=100_000.0)
+    base_payload: dict[str, Any] = Field(default_factory=dict)
+    target_rl_db: FiniteFloat = Field(default=20.0, gt=5.0, lt=50.0)
+    snap_grid_mm: FiniteFloat = Field(default=0.01, ge=0.0, le=0.5)
+    symmetric: bool = True
+    mode: Literal["design_screwless", "screw_tune"] = "design_screwless"
+
+
+class ExternalAsmStepRequest(StrictBaseModel):
+    s2p_text: str | None = None
+    opensource_job_id: str | None = None
+    damping_factor: FiniteFloat = Field(default=1.0, gt=0.1, le=1.5)
+
+
+class ExternalAsmRollbackRequest(StrictBaseModel):
+    target_iteration: int | None = None
+
+
+@router.post("/api/v1/em/asm/session/start", response_model=ApiEnvelope[dict])
+def api_em_external_asm_start(req: ExternalAsmStartRequest) -> ApiEnvelope[dict]:
+    """Start a solver-agnostic interactive Space Mapping session (openEMS / Palace / CST / HFSS / VNA)."""
+    from app.services.external_asm_session import external_asm_session_manager
+
+    t0 = time.perf_counter()
+    try:
+        data = external_asm_session_manager.start_session(
+            filter_kind=req.filter_kind,
+            target_matrix=req.matrix,
+            topology=req.topology,
+            center_freq_mhz=req.center_freq_mhz,
+            bandwidth_mhz=req.bandwidth_mhz,
+            base_payload=req.base_payload,
+            target_rl_db=req.target_rl_db,
+            snap_grid_mm=req.snap_grid_mm,
+            symmetric=req.symmetric,
+            mode=req.mode,
+        )
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ApiEnvelope(
+        ok=True,
+        data=data,
+        diagnostics=Diagnostics(elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3)),
+    )
+
+
+@router.post("/api/v1/em/asm/session/{session_id}/step", response_model=ApiEnvelope[dict])
+def api_em_external_asm_step(session_id: str, req: ExternalAsmStepRequest) -> ApiEnvelope[dict]:
+    """Feed an external .s2p or completed openEMS/Palace job into ASM and get the next geometry payload."""
+    from app.services.external_asm_session import external_asm_session_manager
+
+    t0 = time.perf_counter()
+    try:
+        data = external_asm_session_manager.step_session(
+            session_id,
+            s2p_text=req.s2p_text,
+            opensource_job_id=req.opensource_job_id,
+            damping_factor=req.damping_factor,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ApiEnvelope(
+        ok=True,
+        data=data,
+        diagnostics=Diagnostics(elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3)),
+    )
+
+
+@router.post("/api/v1/em/asm/session/{session_id}/rollback", response_model=ApiEnvelope[dict])
+def api_em_external_asm_rollback(session_id: str, req: ExternalAsmRollbackRequest) -> ApiEnvelope[dict]:
+    """Roll back an interactive ASM session to a prior iteration (default: best_iter)."""
+    from app.services.external_asm_session import external_asm_session_manager
+
+    t0 = time.perf_counter()
+    try:
+        data = external_asm_session_manager.rollback_session(
+            session_id, target_iteration=req.target_iteration
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ApiEnvelope(
+        ok=True,
+        data=data,
+        diagnostics=Diagnostics(elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3)),
+    )
+
+
+@router.get("/api/v1/em/asm/session/{session_id}", response_model=ApiEnvelope[dict])
+def api_em_external_asm_get(session_id: str) -> ApiEnvelope[dict]:
+    """Inspect current state, variables, and history of an interactive external-S2P ASM session."""
+    from app.services.external_asm_session import external_asm_session_manager
+
+    t0 = time.perf_counter()
+    try:
+        data = external_asm_session_manager.get_session(session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return ApiEnvelope(
+        ok=True,
+        data=data,
         diagnostics=Diagnostics(elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3)),
     )

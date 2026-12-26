@@ -320,6 +320,8 @@ def build_design_review_report(
     geometry_summary: dict[str, Any] | None = None,
     pcb_blueprint_svg: str | None = None,
     geometry_payload: dict[str, Any] | None = None,
+    reliability_summary: dict[str, Any] | None = None,
+    bench_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a standalone, offline-printable HTML Engineering Design Review Report."""
     esc = html.escape
@@ -412,6 +414,38 @@ def build_design_review_report(
         s11_arr = bs_sim["s11_db"].tolist()
         s21_arr = bs_sim["s21_db"].tolist()
         gd_arr = bs_sim["group_delay_ns"].tolist()
+    elif filter_kind == "diplexer_manifold" and (
+        len(f_arr) < 2 or len(s11_arr) != len(f_arr) or len(s21_arr) != len(f_arr)
+    ):
+        from app.core.diplexer import DiplexerChannelSpec, synthesize_diplexer
+
+        gp = geometry_payload if isinstance(geometry_payload, dict) else {}
+        ch1_spec = DiplexerChannelSpec(
+            order=int(gp.get("low_order") or gp.get("ch1_order") or order or 4),
+            center_freq_mhz=float(gp.get("low_freq_mhz") or gp.get("ch1_center_freq_mhz") or center_freq_mhz or 1950.0),
+            bandwidth_mhz=float(gp.get("low_bw_mhz") or gp.get("ch1_bandwidth_mhz") or bandwidth_mhz or 60.0),
+            return_loss_db=float(gp.get("low_return_loss_db") or gp.get("ch1_return_loss_db") or target_rl_db or 20.0),
+        )
+        ch2_spec = DiplexerChannelSpec(
+            order=int(gp.get("high_order") or gp.get("ch2_order") or order or 4),
+            center_freq_mhz=float(
+                gp.get("high_freq_mhz")
+                or gp.get("ch2_center_freq_mhz")
+                or (ch1_spec.center_freq_mhz + max(150.0, 2.5 * ch1_spec.bandwidth_mhz))
+            ),
+            bandwidth_mhz=float(gp.get("high_bw_mhz") or gp.get("ch2_bandwidth_mhz") or ch1_spec.bandwidth_mhz),
+            return_loss_db=float(gp.get("high_return_loss_db") or gp.get("ch2_return_loss_db") or ch1_spec.return_loss_db),
+        )
+        dip = synthesize_diplexer(ch1_spec, ch2_spec, optimize_junction=True, num_points=301)
+        f_arr = dip.response.freq_mhz.tolist()
+        s11_arr = dip.response.s11_db.tolist()
+        # Show dominant forward transmission envelope max(S21, S31) in 2-curve summary chart
+        s21_arr = np.maximum(dip.response.s21_db, dip.response.s31_db).tolist()
+        if dip.response.freq_mhz.size >= 3:
+            ph_lo = np.unwrap(np.angle(dip.response.s21))
+            gd_arr = np.clip(-np.gradient(ph_lo, 2.0 * math.pi * dip.response.freq_mhz * 1e6) * 1e9, 0.0, 1e4).tolist()
+        center_freq_mhz = ch1_spec.center_freq_mhz
+        kpi_bw_mhz = ch1_spec.bandwidth_mhz
     elif effective_matrix is not None and (
         len(f_arr) < 2 or len(s11_arr) != len(f_arr) or len(s21_arr) != len(f_arr)
     ):
@@ -512,6 +546,23 @@ def build_design_review_report(
             "<table class='std-tbl'><thead><tr><th>检查项</th><th>状态</th><th>实测 / 明细</th></tr></thead>"
             f"<tbody>{chk_rows}</tbody></table></section>"
         )
+
+    rel_bench_section = ""
+    for sec_title, sec_dict in (
+        ("6. 可靠性与环境裕量评估 (Stage 5)", reliability_summary),
+        ("7. 实测调谐 / CME / CAT 闭环记录 (Stage 4)", bench_summary),
+    ):
+        if isinstance(sec_dict, dict) and sec_dict:
+            rows_rb = "".join(
+                f"<tr><th>{esc(str(k))}</th><td class='mono'>{esc(str(v))}</td></tr>"
+                for k, v in sec_dict.items()
+                if v is not None and str(v) != ""
+            )
+            if rows_rb:
+                rel_bench_section += (
+                    f"<section class='card avoid-break'><h2>{esc(sec_title)}</h2>"
+                    f"<table class='kv-tbl'><tbody>{rows_rb}</tbody></table></section>"
+                )
 
     family_label = _FILTER_KIND_LABELS.get(filter_kind, filter_kind)
     qu_label = str(unloaded_q) if unloaded_q is not None else "无损 (∞)"
@@ -654,6 +705,7 @@ def build_design_review_report(
   {geom_rows}
   {f'<section class="card avoid-break"><h2>平面制板 2D 工程蓝图 (1:1 Metric)</h2><div style="overflow:hidden;border-radius:6px">{pcb_blueprint_svg}</div></section>' if pcb_blueprint_svg else ''}
   {check_section}
+  {rel_bench_section}
 
   <section class="card avoid-break">
     <h2>工程评审签核 (Sign-Off)</h2>

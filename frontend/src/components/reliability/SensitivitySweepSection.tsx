@@ -3,7 +3,7 @@ import type { EChartsOption } from 'echarts'
 import { AlertTriangle, ArrowRight, BarChart3, Loader2, Play, SlidersHorizontal, X } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { postJsonEnvelope } from '../../lib/apiClient'
-import { isPlanarLpfKind } from '../../lib/payloads/planarAndWaveguidePayload'
+import { isPcbOrSiwFilterKind, isPlanarLpfKind } from '../../lib/payloads/planarAndWaveguidePayload'
 import { computeMatrixSignature } from '../../lib/requestEpoch'
 import { useFilterStore } from '../../store/useFilterStore'
 import { EChartBox } from '../EChartBox'
@@ -102,16 +102,16 @@ function computeSensitivityDesignSig(state: {
 }
 
 export function SensitivitySweepSection({ isActiveVisible = true }: { isActiveVisible?: boolean }) {
-  const { activeMatrix, spec, cavityConfig, setReliabilitySubMode } = useFilterStore(
+  const { activeMatrix, spec, cavityConfig, setReliabilitySubMode, clearStageStale } = useFilterStore(
     useShallow((s) => ({
       activeMatrix: s.activeMatrix,
       spec: s.spec,
       cavityConfig: s.cavityConfig,
       setReliabilitySubMode: s.setReliabilitySubMode,
+      clearStageStale: s.clearStageStale,
     })),
   )
-  const isPcbOrSiw =
-    cavityConfig.filterKind !== 'coaxial_cavity' && cavityConfig.filterKind !== 'waveguide_iris'
+  const isPcbOrSiw = isPcbOrSiwFilterKind(cavityConfig.filterKind)
   const isMatrixlessLpf =
     isPlanarLpfKind(cavityConfig.filterKind) || (!activeMatrix && spec.filter_type === 'lowpass')
 
@@ -306,6 +306,7 @@ export function SensitivitySweepSection({ isActiveVisible = true }: { isActiveVi
       }
       if (data) {
         setTornado(data)
+        clearStageStale('analysis')
       }
     } catch (e) {
       if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
@@ -334,6 +335,7 @@ export function SensitivitySweepSection({ isActiveVisible = true }: { isActiveVi
     spec.unloaded_q,
     freqTolMhz,
     couplingTolPct,
+    clearStageStale,
   ])
 
   const runSweep = useCallback(
@@ -411,6 +413,7 @@ export function SensitivitySweepSection({ isActiveVisible = true }: { isActiveVi
         }
         if (data) {
           setSweepData(data)
+          clearStageStale('analysis')
         }
       } catch (e) {
         if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return

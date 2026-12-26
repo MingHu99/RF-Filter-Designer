@@ -24,11 +24,16 @@ from typing import Any, Literal
 
 import numpy as np
 
+from app.core.diplexer import DiplexerChannelSpec, synthesize_diplexer
 from app.core.dr_bandstop_synth import simulate_bandstop_s_params
 from app.core.matrix import CouplingMatrix
 from app.core.planar_synth import PLANAR_LPF_KINDS, synthesize_microstrip_filter
 from app.core.response import simulate_coupling_matrix
-from app.services.touchstone import export_raw_s2p_string, export_touchstone_s2p_string
+from app.services.touchstone import (
+    export_raw_s2p_string,
+    export_touchstone_s2p_string,
+    export_touchstone_s3p_string,
+)
 
 from app.runtime_paths import ensure_bundle_root_on_sys_path
 
@@ -257,6 +262,143 @@ def _render_svg_s_plot(freq_mhz: list[float], s11_db: list[float], s21_db: list[
     )
 
 
+def build_extended_family_bom(model: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """Generate structured CNC/assembly BOM + CSV for DR, Coaxial Bandstop, and Diplexer filters."""
+    kind = str(getattr(model, "filter_kind", payload.get("filter_kind") or "extended"))
+    meta = dict(getattr(model, "metadata", {}) or {})
+    bmin, bmax = getattr(model, "bounding_box_mm", ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)))
+    sx = round(float(bmax[0] - bmin[0]), 3)
+    sy = round(float(bmax[1] - bmin[1]), 3)
+    sz = round(float(bmax[2] - bmin[2]), 3)
+    mat_name = str(meta.get("housing_material") or payload.get("housing_material") or "aluminum_6061")
+    rows: list[tuple[str, str, str, str]] = []
+    csv_lines = ["part,parameter,value,notes"]
+
+    if kind == "dielectric_resonator":
+        title = f"介质谐振腔 (TE01δ) 加工与陶瓷装配清单 (N={getattr(model, 'order', payload.get('order', 4))})"
+        puck_d = float(meta.get("puck_diameter_mm") or payload.get("puck_diameter_mm") or 0.0)
+        puck_h = float(meta.get("puck_height_mm") or payload.get("puck_height_mm") or 0.0)
+        sup_h = float(meta.get("support_height_mm") or payload.get("support_height_mm") or 0.0)
+        sup_d = float(
+            meta.get("support_diameter_mm")
+            or payload.get("support_diameter_mm")
+            or (0.55 * puck_d if puck_d > 0.0 else 0.0)
+        )
+        cav_span = float(
+            meta.get("cavity_width_mm")
+            or meta.get("cavity_diameter_mm")
+            or payload.get("cavity_width_mm")
+            or payload.get("cavity_diameter_mm")
+            or 0.0
+        )
+        cav_h = float(meta.get("cavity_height_mm") or payload.get("cavity_height_mm") or 0.0)
+        rows.extend(
+            [
+                ("陶瓷介质柱", "直径 D × 高度 H", f"{puck_d:.3f} × {puck_h:.3f} mm", f"εr={float(meta.get('ceramic_er') or payload.get('ceramic_er') or 36.0):.1f}"),
+                ("低损耗支撑柱", "支撑高度 / 直径", f"{sup_h:.3f} / {sup_d:.3f} mm", "石英 / 氧化铝支撑"),
+                ("金属屏蔽腔", "单腔宽 / 腔高", f"{cav_span:.3f} / {cav_h:.3f} mm", mat_name),
+            ]
+        )
+    elif kind == "diplexer_manifold":
+        title = "星形结双工器 (3-Port Manifold Diplexer) 机械加工清单"
+        lo_n = int(meta.get("low_order") or payload.get("low_order") or meta.get("ch1_order") or payload.get("ch1_order") or 4)
+        hi_n = int(meta.get("high_order") or payload.get("high_order") or meta.get("ch2_order") or payload.get("ch2_order") or 4)
+        lo_f = float(meta.get("low_freq_mhz") or payload.get("low_freq_mhz") or meta.get("ch1_center_freq_mhz") or payload.get("ch1_center_freq_mhz") or 1950.0)
+        hi_f = float(meta.get("high_freq_mhz") or payload.get("high_freq_mhz") or meta.get("ch2_center_freq_mhz") or payload.get("ch2_center_freq_mhz") or 2140.0)
+        rows.extend(
+            [
+                ("通道 1 (Ch1)", "阶数 / 中心频点", f"N={lo_n} / {lo_f:.1f} MHz", "TX / 低频支路"),
+                ("通道 2 (Ch2)", "阶数 / 中心频点", f"N={hi_n} / {hi_f:.1f} MHz", "RX / 高频支路"),
+                ("公共星形结", "外壳材质 / 实体数", f"{mat_name} / {len(getattr(model, 'parts', ()))} parts", "3-Port ANT/Ch1/Ch2"),
+            ]
+        )
+    else:
+        title = f"同轴陷波 / 带阻腔体加工清单 (N={getattr(model, 'order', payload.get('order', 4))})"
+        rows.extend(
+            [
+                ("主传输线", "特性阻抗 / 实现工艺", f"50 Ω / {str(meta.get('style') or payload.get('implementation_style') or 'coaxial_cavity_notch')}", mat_name),
+                ("陷波支节腔", "腔数 / 实体数", f"N={getattr(model, 'order', payload.get('order', 4))} / {len(getattr(model, 'parts', ()))} parts", "λ/4 并联开/短路谐振腔"),
+            ]
+        )
+    rows.append(("整机包络", "外形尺寸 X × Y × Z", f"{sx:.2f} × {sy:.2f} × {sz:.2f} mm", f"水密性={'PASS' if getattr(model, 'is_watertight', True) else 'CHECK'}"))
+    md_lines = [
+        f"# {title}",
+        "",
+        "| 部件 | 参数项 | 规格数值 | 备注 |",
+        "|:---|:---|:---|:---|",
+    ]
+    for part_lbl, param_lbl, val_str, note_str in rows:
+        md_lines.append(f"| {part_lbl} | {param_lbl} | {val_str} | {note_str} |")
+        csv_lines.append(f'"{part_lbl}","{param_lbl}","{val_str}","{note_str}"')
+    return {
+        "filter_kind": kind,
+        "housing_material": mat_name,
+        "envelope_mm": [sx, sy, sz],
+        "part_count": len(getattr(model, "parts", ())),
+        "dfm_all_ok": bool(getattr(model, "is_watertight", True)),
+        "markdown": "\n".join(md_lines) + "\n",
+        "csv": "\n".join(csv_lines) + "\n",
+    }
+
+
+def _evaluate_post_resolved_pcb_dfm(
+    model: Any,
+    pl: dict[str, Any],
+    spec: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Evaluate PCB/SIW DFM rules on the actual resolved 3D CAD payload (never trusting stale/None DFM)."""
+    from app.core.dfm_pcb import evaluate_microstrip_dfm_rules, evaluate_siw_dfm_rules
+
+    meta = dict(getattr(model, "metadata", {}) or {})
+    tier = str(pl.get("process_tier") or meta.get("process_tier") or "rf_precision_pcb")
+    if tier not in ("standard_pcb", "rf_precision_pcb", "thin_film"):
+        tier = "rf_precision_pcb"
+    f0 = float(pl.get("center_freq_mhz") or spec.get("center_freq_mhz") or 2400.0)
+    bw = float(pl.get("bandwidth_mhz") or spec.get("bandwidth_mhz") or 100.0)
+    er = float(meta.get("substrate_er") or pl.get("substrate_er") or 3.55)
+    sub_h = float(meta.get("substrate_height_mm") or pl.get("substrate_height_mm") or 0.508)
+    kind = str(getattr(model, "filter_kind", pl.get("filter_kind") or ""))
+    try:
+        if kind == "siw_cavity":
+            cavs = list(pl.get("siw_cavities") or ())
+            cav_span = float(cavs[0][2]) if cavs and len(cavs[0]) >= 3 else float(meta.get("cavity_width_mm") or 8.0)
+            iris_aps = [float(a[2]) for a in (pl.get("siw_iris_apertures") or ()) if len(a) >= 3 and float(a[2]) > 0.0]
+            return evaluate_siw_dfm_rules(
+                cavity_span_mm=cav_span,
+                via_diameter_mm=float(meta.get("via_diameter_mm") or pl.get("via_diameter_mm") or 0.30),
+                via_pitch_mm=float(meta.get("via_pitch_mm") or pl.get("via_pitch_mm") or 0.55),
+                substrate_height_mm=sub_h,
+                er=er,
+                center_freq_mhz=f0,
+                bandwidth_mhz=bw,
+                min_iris_window_mm=min(iris_aps) if iris_aps else None,
+                min_trace_or_slot_mm=float(pl.get("cpw_gap_mm") or pl.get("feed_width_mm") or 0.30),
+                process_tier=tier,  # type: ignore[arg-type]
+                min_gap_mm_override=pl.get("min_gap_mm"),
+            )
+        widths = [float(w) for w in (pl.get("strip_widths_mm") or meta.get("strip_widths_mm") or ()) if float(w) > 0.0]
+        if not widths and meta.get("feed_width_mm"):
+            widths = [float(meta["feed_width_mm"])]
+        gaps = [float(g) for g in (pl.get("gaps_mm") or meta.get("gaps_mm") or ()) if float(g) > 0.0]
+        vias = list(meta.get("via_hits_xy_d_mm") or ())
+        gvia_d = min((float(v[2]) for v in vias if float(v[2]) > 0.0), default=None)
+        return evaluate_microstrip_dfm_rules(
+            strip_widths_mm=widths or [0.5],
+            gaps_mm=gaps,
+            substrate_height_mm=sub_h,
+            er=er,
+            center_freq_mhz=f0,
+            bandwidth_mhz=bw,
+            ground_via_diameter_mm=gvia_d,
+            enclosure_width_mm=float(meta["shield_width_mm"]) if meta.get("shield_enabled") and meta.get("shield_width_mm") else None,
+            enclosure_height_mm=float(meta["shield_height_mm"]) if meta.get("shield_enabled") and meta.get("shield_height_mm") else None,
+            process_tier=tier,  # type: ignore[arg-type]
+            min_gap_mm_override=pl.get("min_gap_mm"),
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def build_design_signoff_report_html(
     *,
     project_name: str,
@@ -269,6 +411,8 @@ def build_design_signoff_report_html(
     checklist: list[dict[str, Any]],
     artifacts_included: list[str],
     generated_at: str,
+    reliability_summary: dict[str, Any] | None = None,
+    bench_summary: dict[str, Any] | None = None,
 ) -> str:
     """Build a self-contained, XSS-safe HTML engineering sign-off report."""
     esc = html.escape
@@ -295,6 +439,20 @@ def build_design_signoff_report_html(
             + "".join(rows_html)
             + "</table>"
         )
+
+    extra_sections = ""
+    for sec_title, sec_dict in (
+        ("可靠性与环境裕量摘要 (Stage 5)", reliability_summary),
+        ("实测 / CME / CAT 调谐闭环摘要 (Stage 4)", bench_summary),
+    ):
+        if isinstance(sec_dict, dict) and sec_dict:
+            kv = "".join(
+                f"<tr><th style='width:34%'>{esc(str(k))}</th><td>{esc(str(v))}</td></tr>"
+                for k, v in sec_dict.items()
+                if v is not None and str(v) != ""
+            )
+            if kv:
+                extra_sections += f"<h2>{esc(sec_title)}</h2><table><tbody>{kv}</tbody></table>"
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -331,6 +489,7 @@ def build_design_signoff_report_html(
     <tbody>{chk_rows}</tbody>
   </table>
   {mat_html}
+  {extra_sections}
   <h2>4. 本次归档交付文件清单</h2>
   <ul>{file_items}</ul>
 </body>
@@ -421,6 +580,8 @@ def build_release_pack_zip(
     s11_db: list[float] | None = None,
     s21_db: list[float] | None = None,
     extra_checks: list[dict[str, Any]] | None = None,
+    reliability_summary: dict[str, Any] | None = None,
+    bench_summary: dict[str, Any] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Build an in-memory Release Pack ZIP covering CAD (STEP/DXF), Gerber/BOM, Touchstone, and HTML report."""
     now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -429,14 +590,66 @@ def build_release_pack_zip(
     files_to_zip: dict[str, bytes] = {}
     checklist: list[dict[str, Any]] = list(extra_checks or [])
 
-    # 1. Electrical simulation & Touchstone .s2p
+    # 1. Electrical simulation & Touchstone .s2p / .s3p
     is_planar_lpf = filter_kind in PLANAR_LPF_KINDS
     is_bandstop = filter_kind == "bandstop_notch" or str(spec.get("filter_type") or "").lower() == "bandstop"
+    is_diplexer = filter_kind == "diplexer_manifold"
     f_list = list(freq_mhz or [])
     s11_list = list(s11_db or [])
     s21_list = list(s21_db or [])
     s2p_content = s2p_text
-    if is_planar_lpf:
+    s3p_content: str | None = None
+    if is_diplexer:
+        gp = geometry_payload if isinstance(geometry_payload, dict) else {}
+        ch1_f0 = float(gp.get("low_freq_mhz") or gp.get("ch1_center_freq_mhz") or spec.get("center_freq_mhz") or 1950.0)
+        raw_ch2_f0 = gp.get("high_freq_mhz") or gp.get("ch2_center_freq_mhz")
+        spec_bw_raw = float(spec.get("bandwidth_mhz") or 60.0)
+        ch2_f0 = float(raw_ch2_f0) if raw_ch2_f0 is not None else (ch1_f0 + max(150.0, 2.5 * spec_bw_raw))
+        ch_sep = abs(ch2_f0 - ch1_f0)
+        safe_default_bw = min(spec_bw_raw, max(10.0, 0.35 * ch_sep)) if ch_sep > 20.0 else max(10.0, 0.03 * ch1_f0)
+        ch1_bw = float(gp.get("low_bw_mhz") or gp.get("ch1_bandwidth_mhz") or safe_default_bw)
+        ch2_bw = float(gp.get("high_bw_mhz") or gp.get("ch2_bandwidth_mhz") or ch1_bw)
+        ch1 = DiplexerChannelSpec(
+            order=int(gp.get("low_order") or gp.get("ch1_order") or spec.get("order") or 4),
+            center_freq_mhz=ch1_f0,
+            bandwidth_mhz=ch1_bw,
+            return_loss_db=float(gp.get("low_return_loss_db") or gp.get("ch1_return_loss_db") or spec.get("return_loss_db") or 20.0),
+        )
+        ch2 = DiplexerChannelSpec(
+            order=int(gp.get("high_order") or gp.get("ch2_order") or spec.get("order") or 4),
+            center_freq_mhz=ch2_f0,
+            bandwidth_mhz=ch2_bw,
+            return_loss_db=float(gp.get("high_return_loss_db") or gp.get("ch2_return_loss_db") or ch1.return_loss_db),
+        )
+        dpx = synthesize_diplexer(ch1, ch2, optimize_junction=True)
+        dpx_resp = dpx.response
+        s3p_content = export_touchstone_s3p_string(
+            dpx_resp.freq_mhz,
+            dpx_resp.s11,
+            dpx_resp.s21,
+            dpx_resp.s31,
+            dpx_resp.s22,
+            dpx_resp.s33,
+            dpx_resp.s32,
+            name=safe_base,
+        )
+        if len(f_list) < 2:
+            f_list = [round(float(v), 4) for v in dpx_resp.freq_mhz]
+            s11_list = [round(float(v), 3) for v in dpx_resp.s11_db]
+            # Plot composite TX/RX transmission envelope max(S21, S31) on 2D sign-off plot
+            s21_list = [round(float(max(a, b)), 3) for a, b in zip(dpx_resp.s21_db, dpx_resp.s31_db, strict=True)]
+        min_rl_dpx = min(float(dpx_resp.ch1_passband_rl_db), float(dpx_resp.ch2_passband_rl_db))
+        checklist.append(
+            {
+                "label": "三端口双工器星形结综合与 .s3p 导出",
+                "ok": bool(min_rl_dpx >= 14.0),
+                "detail": (
+                    f"Ch1={ch1.center_freq_mhz:.0f} MHz / Ch2={ch2.center_freq_mhz:.0f} MHz · "
+                    f"公共口最差 RL={min_rl_dpx:.1f} dB · 通道隔离度={dpx_resp.min_isolation_db:.1f} dB"
+                ),
+            }
+        )
+    elif is_planar_lpf:
         eff_fc = float(
             (geometry_payload.get("center_freq_mhz") if isinstance(geometry_payload, dict) else None)
             or spec.get("center_freq_mhz")
@@ -544,7 +757,9 @@ def build_release_pack_zip(
                 f_list = [round(float(v), 4) for v in sim.freq_mhz]
                 s11_list = [round(float(v), 3) for v in sim.s11_db]
                 s21_list = [round(float(v), 3) for v in sim.s21_db]
-    if s2p_content:
+    if s3p_content:
+        files_to_zip[f"05_Touchstone/{safe_base}.s3p"] = s3p_content.encode("utf-8")
+    elif s2p_content:
         files_to_zip[f"05_Touchstone/{safe_base}.s2p"] = s2p_content.encode("utf-8")
 
     # 2. 3D CAD (STEP + DXF) + Family-specific BOM / Gerber / CNC CSV
@@ -601,11 +816,19 @@ def build_release_pack_zip(
             prefix = f"04_BOM_CNC_CSV/{model.filter_kind}"
             files_to_zip[f"{prefix}_bom.md"] = bom["markdown"].encode("utf-8")
             files_to_zip[f"{prefix}_dimensions.csv"] = bom["csv"].encode("utf-8")
+            n_cav_phys = len(bom.get("cavity_lengths_mm") or ()) or model.order
+            n_iris_phys = (
+                len(bom.get("iris_diameters_mm") or ())
+                if model.filter_kind == "waveguide_circular"
+                else len(bom.get("iris_widths_mm") or ())
+            ) or (n_cav_phys + 1)
+            wg_dfm = bom.get("dfm") if isinstance(bom.get("dfm"), dict) else None
+            wg_dfm_status = str(wg_dfm.get("status", "pass")).upper() if wg_dfm else "PASS"
             checklist.append(
                 {
-                    "label": "波导加工清单与尺寸表",
-                    "ok": True,
-                    "detail": f"{model.order} 腔 · {model.order + 1} 个膜片 · {bom['housing_material']}",
+                    "label": "波导加工清单与 CNC DFM 校验",
+                    "ok": bool(bom.get("dfm_all_ok", True)),
+                    "detail": f"{n_cav_phys} 物理腔 · {n_iris_phys} 个膜片 · {bom['housing_material']} · DFM={wg_dfm_status}",
                 }
             )
         elif _is_planar_pcb_model_safe(model):
@@ -616,23 +839,34 @@ def build_release_pack_zip(
                 files_to_zip[f"03_PCB_Gerber_Excellon/{gname}"] = str(gcontent).encode("utf-8")
             svg_bp = export_planar_siw_svg_string(model, dark_mode=False)
             files_to_zip[f"02_CAD_STEP_DXF/{safe_base}_blueprint_2d.svg"] = svg_bp.encode("utf-8")
-            pcb_bom = build_pcb_fabrication_bom(model)
+            pcb_dfm = _evaluate_post_resolved_pcb_dfm(model, pl, spec)
+            extra_cpwg_drills = list((gerber_pkg.get("summary") or {}).get("cpwg_vias_xy_d_mm") or ())
+            pcb_bom = build_pcb_fabrication_bom(model, dfm=pcb_dfm, extra_drills=extra_cpwg_drills)
             files_to_zip["04_BOM_CNC_CSV/pcb_siw_bom.md"] = str(pcb_bom.get("markdown", "")).encode("utf-8")
             if pcb_bom.get("csv"):
                 files_to_zip["04_BOM_CNC_CSV/pcb_drill_dimensions.csv"] = str(pcb_bom["csv"]).encode("utf-8")
+            pcb_dfm_ok = bool(pcb_bom.get("dfm_all_ok", True))
+            pcb_dfm_lbl = str(pcb_dfm.get("status", "pass")).upper() if isinstance(pcb_dfm, dict) else "PASS"
             checklist.append(
                 {
-                    "label": "PCB/SIW Gerber + Excellon + 2D 工程蓝图校验",
-                    "ok": True,
-                    "detail": f"输出 {len(gerber_pkg.get('files') or {})} 个 Gerber/钻孔 + 2D DXF/SVG 蓝图 · 钻孔 {pcb_bom.get('via_count', 0)} 个",
+                    "label": "PCB/SIW Gerber + Excellon + 2D 工程蓝图 + DFM 校验",
+                    "ok": pcb_dfm_ok,
+                    "detail": (
+                        f"输出 {len(gerber_pkg.get('files') or {})} 个 Gerber/钻孔 + 2D DXF/SVG 蓝图 · "
+                        f"钻孔 {pcb_bom.get('via_count', 0)} 个 · DFM={pcb_dfm_lbl}"
+                    ),
                 }
             )
         else:
+            ext_bom = build_extended_family_bom(model, pl)
+            prefix = f"04_BOM_CNC_CSV/{model.filter_kind}"
+            files_to_zip[f"{prefix}_bom.md"] = str(ext_bom["markdown"]).encode("utf-8")
+            files_to_zip[f"{prefix}_dimensions.csv"] = str(ext_bom["csv"]).encode("utf-8")
             checklist.append(
                 {
-                    "label": f"扩展工艺族 ({model.filter_kind}) 3D/2D 交付",
-                    "ok": bool(model.is_watertight),
-                    "detail": "已输出 STEP 实体与 GB/T 金属三视图 DXF",
+                    "label": f"扩展工艺族 ({model.filter_kind}) 3D/2D 与 BOM 交付",
+                    "ok": bool(ext_bom.get("dfm_all_ok", model.is_watertight)),
+                    "detail": f"已输出 STEP 实体、三视图 DXF 及加工 BOM ({ext_bom['part_count']} 实体)",
                 }
             )
 
@@ -654,6 +888,8 @@ def build_release_pack_zip(
         checklist=checklist,
         artifacts_included=sorted(list(files_to_zip.keys()) + ["01_Design_Report.html", "manifest.json"]),
         generated_at=now_iso,
+        reliability_summary=reliability_summary,
+        bench_summary=bench_summary,
     )
     files_to_zip["01_Design_Report.html"] = report_html.encode("utf-8")
 

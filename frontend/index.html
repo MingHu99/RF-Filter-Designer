@@ -4,9 +4,60 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>RF Filter Designer — Synthesis &amp; CME Workbench</title>
+    <script>
+      ;(function () {
+        try {
+          var t = localStorage.getItem('rf_ui_theme') === 'light' ? 'light' : 'dark'
+          document.documentElement.setAttribute('data-theme', t)
+          if (t === 'dark') document.documentElement.classList.add('dark')
+        } catch (e) {}
+      })()
+    </script>
+    <style>
+      html[data-theme="dark"] {
+        background-color: #05080f;
+        color: #ebf1f8;
+      }
+      html[data-theme="light"] {
+        background-color: #f1f5fa;
+        color: #0f172a;
+      }
+      @keyframes rf-boot-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      .rf-boot-shell {
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        font-family: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      }
+      .rf-boot-ring {
+        width: 26px;
+        height: 26px;
+        border-radius: 999px;
+        border: 2.5px solid rgba(56, 189, 248, 0.22);
+        border-top-color: #38bdf8;
+        animation: rf-boot-spin 0.75s linear infinite;
+      }
+    </style>
   </head>
   <body class="bg-[var(--s0)] text-[var(--t0)] antialiased selection:bg-[var(--ac-m)] selection:text-[var(--t0)]">
-    <div id="root"></div>
+    <div id="root">
+      <div class="rf-boot-shell" aria-busy="true" aria-label="正在加载 RF Filter Designer 工作台">
+        <div class="rf-boot-ring"></div>
+        <div style="font-size: 13px; font-weight: 600; letter-spacing: 0.02em; opacity: 0.92;">
+          RF Filter Designer
+        </div>
+        <div style="font-size: 11px; opacity: 0.62;">
+          正在初始化射频滤波器综合与 3D 工程工作台…
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

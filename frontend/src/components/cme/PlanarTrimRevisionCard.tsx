@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Download, Layers, Loader2, Sparkles, Upload, Wrench } from 'lucide-react'
+import { Check, Download, Layers, Loader2, Sparkles, Upload, Wrench } from 'lucide-react'
 import { postJsonEnvelope } from '../../lib/apiClient'
 import { downloadBase64Blob, downloadTextBlob } from '../../lib/download'
 import {
@@ -8,6 +8,7 @@ import {
 } from '../../lib/payloads/planarAndWaveguidePayload'
 import {
   computeMatrixSignature,
+  computePlanarConfigSignature,
   matchesPlanarConverged,
   sanitizePlanarExportPayload,
 } from '../../lib/requestEpoch'
@@ -77,9 +78,13 @@ export function PlanarTrimRevisionCard() {
   const cmeS2pText = useFilterStore((s) => s.cmeS2pText)
   const cmeResultData = useFilterStore((s) => s.cmeResultData)
   const planarAsmConverged = useFilterStore((s) => s.planarAsmConverged)
+  const projectImportNonce = useFilterStore((s) => s.projectImportNonce)
+  const setPlanarAsmConverged = useFilterStore((s) => s.setPlanarAsmConverged)
+  const notify = useFilterStore((s) => s.notify)
 
   const [dispBusy, setDispBusy] = useState(false)
   const [dispData, setDispData] = useState<DispersiveResult | null>(null)
+  const [allowIoDispersion, setAllowIoDispersion] = useState(false)
   const [trimBusy, setTrimBusy] = useState(false)
   const [trimData, setTrimData] = useState<TrimGuidanceResult | null>(null)
   const [trimUsedConverged, setTrimUsedConverged] = useState(false)
@@ -90,43 +95,67 @@ export function PlanarTrimRevisionCard() {
 
   const dispAbortRef = useRef<AbortController | null>(null)
   const trimAbortRef = useRef<AbortController | null>(null)
+  const batchAbortRef = useRef<AbortController | null>(null)
   const dispEpochRef = useRef<number>(0)
   const trimEpochRef = useRef<number>(0)
+  const batchEpochRef = useRef<number>(0)
+  const planarCfgSig = computePlanarConfigSignature(cfg, cfg.filterKind)
 
   const targetMat = activeMatrix || goldenResult?.matrix || null
+  const isCoaxial = cfg.filterKind === 'coaxial_cavity'
+  const isRectWaveguide =
+    cfg.filterKind === 'waveguide_iris' && cfg.waveguideMode !== 'circular'
   const isPlanar = cfg.filterKind !== 'coaxial_cavity' && cfg.filterKind !== 'waveguide_iris'
   const isSteppedLpf = isPlanarLpfKind(cfg.filterKind)
+  const canTrimFamily = (isPlanar && !isSteppedLpf) || isRectWaveguide
   const hasS2p = Boolean(cmeS2pText.trim())
   const extractedMat =
     (cmeResultData as { extracted_matrix?: { matrix?: number[][] } } | null)?.extracted_matrix
       ?.matrix ?? null
   const canRunDispersive = hasS2p && Boolean(targetMat)
-  const canRunTrim = hasS2p && Boolean(cmeResultData) && Boolean(extractedMat) && Boolean(targetMat)
+  const canRunTrim =
+    canTrimFamily && hasS2p && Boolean(cmeResultData) && Boolean(extractedMat) && Boolean(targetMat)
 
   useEffect(() => {
     return () => {
       dispEpochRef.current += 1
       trimEpochRef.current += 1
+      batchEpochRef.current += 1
       dispAbortRef.current?.abort()
       trimAbortRef.current?.abort()
+      batchAbortRef.current?.abort()
     }
   }, [])
 
-  // Clear stale revision guidance whenever active filter kind or core electrical spec changes
+  // Clear stale revision guidance whenever active filter kind, substrate config, project, or core electrical spec changes
   useEffect(() => {
     dispEpochRef.current += 1
     trimEpochRef.current += 1
+    batchEpochRef.current += 1
     dispAbortRef.current?.abort()
     dispAbortRef.current = null
     trimAbortRef.current?.abort()
     trimAbortRef.current = null
+    batchAbortRef.current?.abort()
+    batchAbortRef.current = null
     setDispBusy(false)
     setTrimBusy(false)
+    setBatchBusy(false)
     setTrimData(null)
     setTrimUsedConverged(false)
     setDispData(null)
+    setBatchData(null)
     setErr(null)
-  }, [cfg.filterKind, spec.order, spec.center_freq_mhz, spec.bandwidth_mhz, targetMat])
+  }, [
+    cfg.filterKind,
+    cfg.substratePreset,
+    planarCfgSig,
+    projectImportNonce,
+    spec.order,
+    spec.center_freq_mhz,
+    spec.bandwidth_mhz,
+    targetMat,
+  ])
 
   // Clear stale dispersive/trim outputs whenever the loaded S2P text changes
   useEffect(() => {
@@ -148,6 +177,7 @@ export function PlanarTrimRevisionCard() {
     centerFreqMhz: spec.center_freq_mhz,
     bandwidthMhz: spec.bandwidth_mhz,
     substratePreset: cfg.substratePreset,
+    configSig: computePlanarConfigSignature(cfg, cfg.filterKind),
     matrixSig: computeMatrixSignature(targetMat),
   })
 
@@ -172,6 +202,7 @@ export function PlanarTrimRevisionCard() {
           order: spec.order,
           target_topology: spec.topology,
           target_matrix: targetMat,
+          allow_io_dispersion: allowIoDispersion,
         },
         { signal: controller.signal, fallbackError: '宽带色散 CME 提取失败', timeoutMs: 60_000 },
       )
@@ -201,8 +232,8 @@ export function PlanarTrimRevisionCard() {
       setErr('阶跃阻抗低通属于非谐振拓扑，不适用带通 CME 改版修寸；请使用阶段 ③ 宽带 ASM 自动优化。')
       return
     }
-    if (!isPlanar || !hasS2p || !targetMat || !extractedMat) {
-      setErr('请先针对平面/SIW 带通滤波器导入 .s2p 并运行一次 CME 矩阵提取。')
+    if (!canTrimFamily || !hasS2p || !targetMat || !extractedMat) {
+      setErr('请先针对平面/SIW/矩形波导带通滤波器导入 .s2p 并运行一次 CME 矩阵提取。')
       return
     }
     trimAbortRef.current?.abort()
@@ -300,8 +331,37 @@ export function PlanarTrimRevisionCard() {
     }
   }
 
+  const handleWritebackRev2ToStage2 = () => {
+    if (!trimData?.rev2_payload || Object.keys(trimData.rev2_payload).length === 0) return
+    setPlanarAsmConverged({
+      filterKind: cfg.filterKind,
+      order: spec.order,
+      centerFreqMhz: spec.center_freq_mhz,
+      bandwidthMhz: spec.bandwidth_mhz,
+      substratePreset: cfg.substratePreset,
+      configSig: computePlanarConfigSignature(cfg, cfg.filterKind),
+      matrixSig: computeMatrixSignature(targetMat),
+      jobId: `cme-rev2-${Date.now()}`,
+      status: 'completed',
+      bestRlDb: null,
+      bestIlDb: null,
+      bestVarsMm: { ...(trimData.rev2_vars_mm || {}) },
+      bestPayload: { ...trimData.rev2_payload },
+      updatedAt: Date.now(),
+    })
+    notify(
+      'success',
+      '已将 Rev2 修寸几何回写至 Stage ② 与工作区',
+      `后续 3D 预览、2D 工程图与 STEP/DXF/Gerber 交付将自动采用本次 ${trimData.significant_change_count} 项 Rev2 修订尺寸`,
+    )
+  }
+
   const handleBatchUpload = async (files: FileList | null) => {
     if (!files || files.length === 0 || batchBusy) return
+    batchAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    batchAbortRef.current = ctrl
+    const myEpoch = ++batchEpochRef.current
     setBatchBusy(true)
     setErr(null)
     try {
@@ -309,6 +369,7 @@ export function PlanarTrimRevisionCard() {
       for (const f of Array.from(files)) {
         units.push({ name: f.name.replace(/\.s2p$/i, ''), s2p_text: await f.text() })
       }
+      if (ctrl.signal.aborted || myEpoch !== batchEpochRef.current) return
       const { data } = await postJsonEnvelope<BatchOverlayResult>(
         '/api/v1/cme/batch-overlay',
         {
@@ -317,13 +378,18 @@ export function PlanarTrimRevisionCard() {
           bandwidth_mhz: spec.bandwidth_mhz,
           target_rl_db: Math.max(14, spec.return_loss_db - 2),
         },
-        { fallbackError: '批量 S2P 叠加失败', timeoutMs: 60_000 },
+        { signal: ctrl.signal, fallbackError: '批量 S2P 叠加失败', timeoutMs: 60_000 },
       )
+      if (ctrl.signal.aborted || myEpoch !== batchEpochRef.current) return
       setBatchData(data)
     } catch (e) {
+      if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
-      setBatchBusy(false)
+      if (batchAbortRef.current === ctrl) {
+        batchAbortRef.current = null
+        setBatchBusy(false)
+      }
     }
   }
 
@@ -334,8 +400,6 @@ export function PlanarTrimRevisionCard() {
         ? 'var(--wa)'
         : 'var(--er)'
 
-  if (cfg.filterKind === 'coaxial_cavity') return null
-
   return (
     <div
       className="mx-2 mb-2 rounded-lg p-2.5 space-y-2 text-[11px]"
@@ -344,9 +408,28 @@ export function PlanarTrimRevisionCard() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--t0)' }}>
           <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--ac)' }} />
-          <span>宽带色散 CME (M0+M&apos;·ω) · 无螺钉改版修寸 · 批量 S2P 统计</span>
+          <span>
+            {isCoaxial
+              ? "宽带色散 CME (M0+M'·ω) · 批量实测 S2P 良率统计"
+              : isRectWaveguide
+                ? "宽带色散 CME (M0+M'·ω) · 波导膜片 Rev2 物理修寸 · 批量 S2P 统计"
+                : "宽带色散 CME (M0+M'·ω) · 无螺钉改版修寸 · 批量 S2P 统计"}
+          </span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          <label
+            className="inline-flex items-center gap-1 text-[10.5px] cursor-pointer select-none"
+            style={{ color: 'var(--t2)' }}
+            title="允许输入/输出外部耦合 (M_S1, M_NL) 随频率呈线性色散变化（宽带大耦合或强色散探针推荐开启）"
+          >
+            <input
+              type="checkbox"
+              checked={allowIoDispersion}
+              onChange={(e) => setAllowIoDispersion(e.target.checked)}
+              className="accent-cyan-500"
+            />
+            <span>含端口 I/O 色散</span>
+          </label>
           <button
             type="button"
             onClick={() => void runDispersiveCme()}
@@ -365,7 +448,7 @@ export function PlanarTrimRevisionCard() {
             {dispBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Layers className="w-3 h-3" />}{' '}
             {dispBusy ? '色散拟合中...' : '宽带色散 CME'}
           </button>
-          {isPlanar && !isSteppedLpf && (
+          {canTrimFamily && (
             <button
               type="button"
               onClick={() => void runPlanarTrim()}
@@ -379,7 +462,9 @@ export function PlanarTrimRevisionCard() {
                       ? '请先运行一次 CME 矩阵提取，再生成 Rev2 物理修寸清单'
                       : !targetMat
                         ? '请先在阶段 ① 完成理想耦合矩阵综合'
-                        : '根据 CME 提取矩阵与目标矩阵偏差生成 PCB/SIW Rev2 修寸清单'
+                        : isRectWaveguide
+                          ? '根据 CME 提取矩阵与目标矩阵偏差生成矩形波导腔长/膜片 Rev2 物理修寸清单'
+                          : '根据 CME 提取矩阵与目标矩阵偏差生成 PCB/SIW Rev2 修寸清单'
               }
               className="rf-btn sm pri"
             >
@@ -441,7 +526,9 @@ export function PlanarTrimRevisionCard() {
         <div className="rounded p-2 space-y-1.5" style={{ background: 'var(--s2)', border: '1px solid var(--ln)' }}>
           <div className="flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex items-center gap-1.5">
-              <span className="font-semibold">PCB / SIW Rev2 物理修寸建议 ({trimData.significant_change_count} 项显著修改)</span>
+              <span className="font-semibold">
+                {isRectWaveguide ? '矩形波导' : 'PCB / SIW'} Rev2 物理修寸建议 ({trimData.significant_change_count} 项显著修改)
+              </span>
               <span
                 className="text-[9.5px] px-1.5 py-0.5 rounded rf-mono"
                 style={{
@@ -452,21 +539,31 @@ export function PlanarTrimRevisionCard() {
                 {trimUsedConverged ? '基线: Auto-ASM 收敛版' : '基线: 解析初值'}
               </span>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                disabled={exportBusy !== null}
-                onClick={() => void handleExportRev2Gerber()}
-                className="rf-btn sm pri"
-                title={exportBusy !== null ? '正在导出文件，请稍候' : '按 Rev2 修寸尺寸生成并下载 Gerber 制板压缩包'}
+                onClick={handleWritebackRev2ToStage2}
+                className="rf-btn sm ok"
+                title="将本次 Rev2 修寸几何写回 Stage ② 与工作区状态，3D/2D/导出中心将自动采用修订尺寸"
               >
-                {exportBusy === 'gerber' ? (
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                ) : (
-                  <Download className="w-3 h-3" />
-                )}{' '}
-                {exportBusy === 'gerber' ? '导出 Gerber 中...' : '一键重出 Rev2 Gerber'}
+                <Check className="w-3 h-3" /> 回写至 Stage ② / 工作区
               </button>
+              {!isRectWaveguide && (
+                <button
+                  type="button"
+                  disabled={exportBusy !== null}
+                  onClick={() => void handleExportRev2Gerber()}
+                  className="rf-btn sm pri"
+                  title={exportBusy !== null ? '正在导出文件，请稍候' : '按 Rev2 修寸尺寸生成并下载 Gerber 制板压缩包'}
+                >
+                  {exportBusy === 'gerber' ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Download className="w-3 h-3" />
+                  )}{' '}
+                  {exportBusy === 'gerber' ? '导出 Gerber 中...' : '一键重出 Rev2 Gerber'}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={exportBusy !== null}
@@ -503,11 +600,30 @@ export function PlanarTrimRevisionCard() {
               批量实测良率: <b style={{ color: batchYieldColor }}>{batchData.batch_yield_pct}%</b> ({batchData.pass_count}/{batchData.unit_count})
             </span>
             <span>中心频率: {batchData.f0_mean_mhz} ± {batchData.f0_std_mhz} MHz</span>
-            {batchData.envelope && (
+            {batchData.units.length > 0 ? (
               <span style={{ color: 'var(--t2)' }}>
-                包络最差 RL: {(-Math.max(...batchData.envelope.s11_worst_db)).toFixed(1)} dB · 最差 IL: {(-Math.min(...batchData.envelope.s21_worst_db)).toFixed(2)} dB
+                通带最差 RL: {Math.min(...batchData.units.map((u) => u.inband_rl_db)).toFixed(1)} dB · 最差 IL:{' '}
+                {Math.max(...batchData.units.map((u) => u.inband_il_db)).toFixed(2)} dB
               </span>
-            )}
+            ) : batchData.envelope && batchData.freq_mhz ? (
+              (() => {
+                const pbIdx = batchData.freq_mhz
+                  .map((f, idx) => ({ f, idx }))
+                  .filter(
+                    ({ f }) =>
+                      Math.abs(f - spec.center_freq_mhz) <= 0.5 * Math.max(1e-6, spec.bandwidth_mhz),
+                  )
+                  .map(({ idx }) => idx)
+                const indices = pbIdx.length > 0 ? pbIdx : batchData.freq_mhz.map((_, i) => i)
+                const worstRl = -Math.max(...indices.map((i) => batchData.envelope!.s11_worst_db[i] ?? -40))
+                const worstIl = -Math.min(...indices.map((i) => batchData.envelope!.s21_worst_db[i] ?? 0))
+                return (
+                  <span style={{ color: 'var(--t2)' }}>
+                    通带最差 RL: {worstRl.toFixed(1)} dB · 最差 IL: {worstIl.toFixed(2)} dB
+                  </span>
+                )
+              })()
+            ) : null}
           </div>
           {batchData.freq_mhz && batchData.envelope && (
             <BatchS2pEnvelopeChart

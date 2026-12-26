@@ -2,6 +2,7 @@ import { useCallback, useRef } from 'react'
 import {
   Play,
   RefreshCw,
+  Square,
   X,
 } from 'lucide-react'
 import { useDialogFocusTrap } from '../../lib/useDialogFocusTrap'
@@ -28,6 +29,7 @@ export function HfssCompanionDrawer() {
     autoAsmShowGui,
     autoAsmTargetRl,
     autoAsmVerifyFull,
+    cancelLocalHfssJob,
     cavityConfig,
     cncTolBusy,
     cncTolResult,
@@ -35,6 +37,7 @@ export function HfssCompanionDrawer() {
     effectiveIrisScrewDiameters,
     effectiveTuningScrewDiameters,
     exportAutoAsmReport,
+    hfssCancelling,
     hfssDrawerW,
     hfssHalfSymmetry,
     hfssInstalls,
@@ -393,18 +396,31 @@ export function HfssCompanionDrawer() {
                         <span className="rf-tag warn">历史快照（规格已变更）</span>
                       )}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setHfssJob(null)}
-                      className="rf-btn sm ghost"
-                      title={
-                        isHfssJobRunning
-                          ? '强制重置前端任务状态（用于后端重启或任务卡死时恢复）'
-                          : '清除当前 HFSS 作业日志'
-                      }
-                    >
-                      {isHfssJobRunning ? '强制重置' : '清除'}
-                    </button>
+                    <div className="flex items-center gap-1">
+                      {isHfssJobRunning && (
+                        <button
+                          type="button"
+                          disabled={hfssCancelling}
+                          onClick={() => void cancelLocalHfssJob()}
+                          className="rf-btn sm danger"
+                          title="向后端发送取消指令中止正在运行的本机 HFSS 任务"
+                        >
+                          <Square className="w-2.5 h-2.5" /> {hfssCancelling ? '取消中…' : '取消'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setHfssJob(null)}
+                        className="rf-btn sm ghost"
+                        title={
+                          isHfssJobRunning
+                            ? '强制重置前端任务状态（用于后端重启或任务卡死时恢复）'
+                            : '清除当前 HFSS 作业日志'
+                        }
+                      >
+                        {isHfssJobRunning ? '强制重置' : '清除'}
+                      </button>
+                    </div>
                   </div>
                   <div
                     className={`rf-banner rf-mono text-[10.5px] flex-col items-stretch ${

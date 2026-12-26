@@ -91,6 +91,17 @@ export function PlanarGoalOptDrawer({
   } | null>(null)
   const storedGoalsSig = JSON.stringify(cfg.planarRejectionGoals ?? [])
   const lastSyncedGoalsSigRef = useRef(storedGoalsSig)
+  const designSig = [
+    cfg.filterKind,
+    spec.order,
+    spec.center_freq_mhz,
+    spec.bandwidth_mhz,
+    spec.return_loss_db,
+    cfg.substratePreset,
+    cfg.substrateEr,
+    cfg.substrateHeightMm,
+  ].join('|')
+  const prevDesignSigRef = useRef(designSig)
 
   useDialogFocusTrap(open, drawerRef, onClose)
 
@@ -109,25 +120,27 @@ export function PlanarGoalOptDrawer({
     }
   }, [storedGoalsSig, isLpfKind, cfg.planarRejectionGoals])
 
-  // Cancel any in-flight optimization & refresh incompatible goals whenever filterKind changes
+  // Cancel any in-flight optimization & clear stale overlay whenever filterKind, spec, or substrate changes
   useEffect(() => {
-    if (prevKindRef.current === cfg.filterKind) return
+    if (prevDesignSigRef.current === designSig) return
     const prevWasLpf = isPlanarLpfKind(prevKindRef.current)
+    const kindChanged = prevKindRef.current !== cfg.filterKind
     prevKindRef.current = cfg.filterKind
+    prevDesignSigRef.current = designSig
     preOptSpecRef.current = null
     abortRef.current?.abort()
     epochRef.current += 1
     setOptBusy(false)
     setOptErr(null)
     onOptResult(null)
-    if (prevWasLpf !== isLpfKind) {
+    if (kindChanged && prevWasLpf !== isLpfKind) {
       setDraftGoals(
         isLpfKind && cfg.planarRejectionGoals?.length
           ? cfg.planarRejectionGoals
           : buildDefaultGoals(isLpfKind, effFreqMhz, effBwMhz),
       )
     }
-  }, [cfg.filterKind, cfg.planarRejectionGoals, isLpfKind, effFreqMhz, effBwMhz, onOptResult])
+  }, [designSig, cfg.filterKind, cfg.planarRejectionGoals, isLpfKind, effFreqMhz, effBwMhz, onOptResult])
 
   const addPresetGoal = (freqMhz: number, minRejectionDb: number) => {
     if (draftGoals.length >= 6) {

@@ -74,12 +74,15 @@ export function buildCoaxialPostAndScrew(
   const zPostTop = inverted ? zLidBot : zFloorTop + rodLen
   const zPostOpenTip = inverted ? zLidBot - rodLen : zFloorTop + rodLen
   const isMmW = dOut < 5 || cavHeight < 5
+  const minScrewD = isMmW ? Math.min(0.6, dOut * 0.12) : 0.6
   const rawScrewDia =
     unit.tuning_screw_diameter_mm !== undefined
-      ? clamp(unit.tuning_screw_diameter_mm, 0.6, dOut * 0.62)
-      : unit.post_style !== undefined || unit.tap_style !== undefined || unit.kind === 'coaxial_dual_iris'
-        ? 3.0
-        : dIn * 0.52
+      ? clamp(unit.tuning_screw_diameter_mm, minScrewD, Math.max(minScrewD, dOut * 0.62))
+      : isMmW
+        ? dIn * 0.52
+        : unit.post_style !== undefined || unit.tap_style !== undefined || unit.kind === 'coaxial_dual_iris'
+          ? 3.0
+          : dIn * 0.52
   const effTopDiel =
     postStyle === 'straight_rod' && unit.top_diel_enabled && !isSquarePost
       ? resolveEffectiveTopDielectricDims({
@@ -548,14 +551,22 @@ export function buildCoaxialPostAndScrew(
   // Tuning screw sizing & live vertical penetration (top-lid downward or bottom-floor upward when inverted)
   const rScrew =
     postStyle === 'hollow_post'
-      ? clamp(rawScrewDia * 0.5, dOut < 5 ? 0.12 : 0.4, Math.max(dOut < 5 ? 0.14 : 0.35, rHollow * 0.84))
-      : clamp(rawScrewDia * 0.5, dOut < 5 ? 0.25 : 0.6, Math.max(dOut < 5 ? 0.45 : 1.1, rBore * 0.42))
+      ? clamp(
+          rawScrewDia * 0.5,
+          dOut < 5 ? Math.min(0.12, dOut * 0.05) : 0.4,
+          Math.max(dOut < 5 ? Math.min(0.14, dOut * 0.06) : 0.35, rHollow * 0.84),
+        )
+      : clamp(
+          rawScrewDia * 0.5,
+          dOut < 5 ? Math.min(0.25, dOut * 0.06) : 0.6,
+          Math.max(dOut < 5 ? Math.min(0.45, rBore * 0.42) : 1.1, rBore * 0.42),
+        )
 
   const rScrewClear = rScrew * 1.08
-  const bossMin = rScrewClear + (dOut < 5 ? 0.14 : 1.2)
-  const bossMax = Math.max(bossMin + 0.06, rBore * 0.65)
+  const bossMin = rScrewClear + (dOut < 5 ? Math.min(0.14, dOut * 0.04) : 1.2)
+  const bossMax = Math.max(bossMin + (dOut < 5 ? 0.02 : 0.06), rBore * 0.65)
   const bossRadius = clamp(rScrew * 2.1, bossMin, bossMax)
-  const bossHeight = clamp(lidThick * 0.9, dOut < 5 ? 0.4 : 1.5, 3.6)
+  const bossHeight = clamp(lidThick * 0.9, dOut < 5 ? Math.min(0.4, lidThick * 0.6) : 1.5, 3.6)
 
   const screwBlockedByCeramic = Boolean(
     effTopDiel &&
@@ -752,11 +763,16 @@ export function buildCoaxialPostAndScrew(
 
   // Standing-wave Capacitive E-field & Base Inductive H-field overlays
   const ePhase = inverted ? Math.PI : 0
+  const minTipClr = isMmW ? Math.min(0.15, cavHeight * 0.03) : 0.15
+  const minOverlapE = isMmW ? Math.min(0.25, cavHeight * 0.05) : 0.25
+  const minAxialGapE = isMmW ? Math.min(0.2, cavHeight * 0.03) : 0.2
+  const refGapNum = isMmW ? Math.min(2.4, cavHeight * 0.12) : 2.4
+  const refGapFloor = isMmW ? Math.min(0.35, cavHeight * 0.04) : 0.35
   if (inverted) {
     if (postStyle === 'hollow_post' && zScrewTip > zPostOpenTip) {
       const zBoreCeiling = zLidBot - solidBaseHeight
-      const clampedTip = Math.min(zBoreCeiling - 0.15, zScrewTip)
-      const overlapLen = Math.max(0.25, clampedTip - zPostOpenTip)
+      const clampedTip = Math.min(zBoreCeiling - minTipClr, zScrewTip)
+      const overlapLen = Math.max(minOverlapE, clampedTip - zPostOpenTip)
       const zOverlapMid = zPostOpenTip + overlapLen * 0.5
       const boreSleeve = makeExtrudedFullAnnulusZUp(
         rScrew * 1.04,
@@ -785,14 +801,14 @@ export function buildCoaxialPostAndScrew(
         position: [cx, cy, zPostOpenTip],
       })
     } else {
-      const axialGap = Math.max(0.2, zPostOpenTip - zScrewTip)
+      const axialGap = Math.max(minAxialGapE, zPostOpenTip - zScrewTip)
       const zGapMid = 0.5 * (zPostOpenTip + zScrewTip)
-      const gapCompression = clamp(2.4 / Math.max(0.35, axialGap), 0.72, 1.38) * fieldScale
+      const gapCompression = clamp(refGapNum / Math.max(refGapFloor, axialGap), 0.72, 1.38) * fieldScale
 
       const coreEGeom = makeVerticalCylinder(
         rCapTop * 0.92,
         rScrew * 1.25,
-        Math.max(0.2, axialGap * 0.96),
+        Math.max(minAxialGapE, axialGap * 0.96),
         0,
         0,
         0,
@@ -828,8 +844,8 @@ export function buildCoaxialPostAndScrew(
     }
   } else if (postStyle === 'hollow_post' && zScrewTip < zPostTop) {
     const zBoreFloor = zFloorTop + solidBaseHeight
-    const clampedTip = Math.max(zBoreFloor + 0.15, zScrewTip)
-    const overlapLen = Math.max(0.25, zPostTop - clampedTip)
+    const clampedTip = Math.max(zBoreFloor + minTipClr, zScrewTip)
+    const overlapLen = Math.max(minOverlapE, zPostTop - clampedTip)
     const zOverlapMid = clampedTip + overlapLen * 0.5
     const boreSleeve = makeExtrudedFullAnnulusZUp(
       rScrew * 1.04,
@@ -858,14 +874,14 @@ export function buildCoaxialPostAndScrew(
       position: [cx, cy, zPostTop],
     })
   } else {
-    const axialGap = Math.max(0.2, zScrewTip - zPostTop)
+    const axialGap = Math.max(minAxialGapE, zScrewTip - zPostTop)
     const zGapMid = 0.5 * (zPostTop + zScrewTip)
-    const gapCompression = clamp(2.4 / Math.max(0.35, axialGap), 0.72, 1.38) * fieldScale
+    const gapCompression = clamp(refGapNum / Math.max(refGapFloor, axialGap), 0.72, 1.38) * fieldScale
 
     const coreEGeom = makeVerticalCylinder(
       rScrew * 1.25,
       rCapTop * 0.92,
-      Math.max(0.2, axialGap * 0.96),
+      Math.max(minAxialGapE, axialGap * 0.96),
       0,
       0,
       0,
@@ -907,9 +923,10 @@ export function buildCoaxialPostAndScrew(
       { zFrac: 0.4, rFrac: 0.5, tube: 0.055, opacity: 0.2, color: '#38bdf8' },
       { zFrac: 0.14, rFrac: 0.64, tube: 0.05, opacity: 0.22, color: '#0ea5e9' },
     ]
+    const minTubeR = isMmW ? Math.min(0.18, Math.max(0.012, (rBore - rPost) * 0.045)) : 0.18
     for (const hSpec of hLevels) {
       const rLoop = rPost + (rBore - rPost) * hSpec.rFrac
-      const rTube = Math.max(0.18, (rBore - rPost) * hSpec.tube)
+      const rTube = Math.max(minTubeR, (rBore - rPost) * hSpec.tube)
       const torus = new THREE.TorusGeometry(rLoop, rTube, 18, 56)
       addFieldPart(ctx, torus, {
         color: hSpec.color,

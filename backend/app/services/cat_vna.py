@@ -20,9 +20,11 @@ from app.core.cat_tuner import (
     CatFrameDiagnosis,
     ScrewDescriptor,
     TuningStrategy,
+    build_cat_initial_jacobian,
     build_screw_map,
     diagnose_and_advise_cat_frame,
     update_adapted_slopes,
+    update_cat_broyden_jacobian,
 )
 from app.core.matrix import CouplingMatrix
 from app.core.response import simulate_coupling_matrix
@@ -658,19 +660,30 @@ class NanoVnaSerialVna:
                 continue
             if text.startswith("ch>"):
                 rem = text[3:].strip()
+                # Real ChibiOS NanoVNA echoes `ch> <cmd>` on line 1 before emitting data rows!
+                if rem == cmd and not lines:
+                    continue
                 if rem and rem != cmd:
                     lines.append(rem)
                 break
             lines.append(text)
         return lines
 
+    @property
+    def supports_s22(self) -> bool:
+        return False
+
     def check_calibration_status(self) -> bool | None:
         try:
             lines = self._send_command("cal")
-            joined = " ".join(lines).lower()
-            if "off" in joined:
+            # Ignore ChibiOS help/usage lines (`usage: cal [on|off|...]`) that contain both words
+            meaningful = [ln.strip().lower() for ln in lines if ln.strip() and not ln.strip().lower().startswith("usage:")]
+            if not meaningful:
+                return None
+            joined = " ".join(meaningful)
+            if "cal off" in joined or "calibration off" in joined or joined.strip() == "off":
                 return False
-            if "on" in joined or "active" in joined:
+            if "cal on" in joined or "calibration on" in joined or "active" in joined or joined.strip() == "on":
                 return True
         except Exception:  # noqa: BLE001
             return None
@@ -811,13 +824,18 @@ def _t_to_s_matrix(t_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarra
 
 
 def _interp_fixture_to_t(fixture: ParsedTouchstoneS2P, freq_mhz: np.ndarray) -> np.ndarray:
-    """Interpolate a parsed 2-port fixture .s2p onto target freq_mhz and return its T-matrix stack."""
-    def _ci(arr: np.ndarray) -> np.ndarray:
-        re = np.interp(freq_mhz, fixture.freq_mhz, np.real(arr))
-        im = np.interp(freq_mhz, fixture.freq_mhz, np.imag(arr))
-        return re + 1j * im
+    """Interpolate a parsed 2-port fixture .s2p in (Mag, unwrapped Phase) onto target freq_mhz."""
+    def _ci_polar(arr: np.ndarray) -> np.ndarray:
+        mag = np.interp(freq_mhz, fixture.freq_mhz, np.abs(arr))
+        phase = np.interp(freq_mhz, fixture.freq_mhz, np.unwrap(np.angle(arr)))
+        return mag * np.exp(1j * phase)
 
-    return _s_to_t_matrix(_ci(fixture.s11), _ci(fixture.s21), _ci(fixture.s12), _ci(fixture.s22))
+    return _s_to_t_matrix(
+        _ci_polar(fixture.s11),
+        _ci_polar(fixture.s21),
+        _ci_polar(fixture.s12),
+        _ci_polar(fixture.s22),
+    )
 
 
 def _invert_t_stack(t_mat: np.ndarray) -> np.ndarray:
@@ -839,8 +857,13 @@ def apply_port_extension_and_deembed(
     port2_delay_ps: float = 0.0,
     fixture_left: ParsedTouchstoneS2P | None = None,
     fixture_right: ParsedTouchstoneS2P | None = None,
+    supports_s22: bool = True,
 ) -> VnaSweepFrame:
     """Remove 2-port test fixtures (T_dut = T_L^-1 T_meas T_R^-1) and electrical-delay port extensions."""
+    if (fixture_left is not None or fixture_right is not None) and not supports_s22:
+        raise ValueError(
+            "单向 T/R 矢网（无独立 S22 通道）不支持 2 端口夹具 T 矩阵去嵌，请改用标量端口延迟补偿 (port1_delay_ps / port2_delay_ps)。"
+        )
     if (
         fixture_left is None
         and fixture_right is None
@@ -1018,7 +1041,8 @@ class VirtualDetunedVna:
             if sc.row != sc.col:
                 m[sc.col, sc.row] += dm
                 # Realistic coupling-screw parasitic frequency pull on adjacent resonators
-                pull = 0.08 * dm
+                # Pushing any coupling screw IN (t_eff > 0) adds capacitive loading -> lowers f_res -> raises M_ii > 0
+                pull = 0.08 * t_eff * abs(float(self.true_slopes[idx]))
                 if 1 <= sc.row <= n:
                     m[sc.row, sc.row] += pull
                 if 1 <= sc.col <= n:
@@ -1036,8 +1060,9 @@ class VirtualDetunedVna:
             unloaded_q=self.unloaded_q,
         )
         w = sim.omega_norm
-        p1 = self.port1_phase_rad + self.port1_slope * w
-        p2 = self.port2_phase_rad + self.port2_slope * w
+        u_phys = 2.0 * (f_arr - float(self.center_freq_mhz)) / max(1e-9, float(self.bandwidth_mhz))
+        p1 = self.port1_phase_rad + self.port1_slope * u_phys
+        p2 = self.port2_phase_rad + self.port2_slope * u_phys
         s11 = sim.s11 * np.exp(2j * p1)
         s21 = sim.s21 * np.exp(1j * (p1 + p2))
         s22 = sim.s22 * np.exp(2j * p2)
@@ -1049,6 +1074,21 @@ class VirtualDetunedVna:
             s22 = s22 + sig_n * (self._rng.standard_normal(len(w)) + 1j * self._rng.standard_normal(len(w)))
 
         return VnaSweepFrame(freq_mhz=f_arr, s11=s11, s21=s21, s22=s22, timestamp=time.time())
+
+
+@dataclass
+class CatStepSnapshot:
+    """Undoable CAT step checkpoint."""
+
+    step: int
+    tracked_screw_positions: np.ndarray
+    vna_screw_positions: np.ndarray | None
+    adapted_slopes: np.ndarray
+    adapted_jacobian: np.ndarray | None
+    applied_turns: dict[str, float]
+    diagnosis: CatFrameDiagnosis | None
+    frame: VnaSweepFrame | None
+    stagnation_count: int
 
 
 @dataclass
@@ -1066,6 +1106,10 @@ class CatSession:
     screws: tuple[ScrewDescriptor, ...]
     adapted_slopes: np.ndarray
     tracked_screw_positions: np.ndarray
+    adapted_jacobian: np.ndarray | None = None
+    interaction_mask: np.ndarray | None = None
+    min_screw_positions: np.ndarray | None = None
+    max_screw_positions: np.ndarray | None = None
     unloaded_q_ref: float | None = 4000.0
     sweep_points: int = 401
     port1_delay_ps: float = 0.0
@@ -1075,6 +1119,9 @@ class CatSession:
     lock: threading.RLock = field(default_factory=threading.RLock)
     stop_event: threading.Event = field(default_factory=threading.Event)
     step: int = 0
+    stagnation_count: int = 0
+    best_step: int = 0
+    best_rl_db: float = -999.0
     port_phase_cache: Any = None
     last_diagnosis: CatFrameDiagnosis | None = None
     last_frame: VnaSweepFrame | None = None
@@ -1082,6 +1129,7 @@ class CatSession:
     calibration_active: bool | None = None
     last_accessed: float = field(default_factory=time.time)
     history: list[dict[str, Any]] = field(default_factory=list)
+    undo_stack: list[CatStepSnapshot] = field(default_factory=list)
 
     @property
     def stop_requested(self) -> bool:
@@ -1261,6 +1309,7 @@ class CatSessionManager:
                 ) from exc
 
         slopes = np.array([sc.nominal_slope_per_turn for sc in screws], dtype=np.float64)
+        init_jac, inter_mask = build_cat_initial_jacobian(screws)
         init_positions = (
             vna.screw_positions.copy()
             if isinstance(vna, VirtualDetunedVna)
@@ -1278,6 +1327,10 @@ class CatSessionManager:
             screws=screws,
             adapted_slopes=slopes,
             tracked_screw_positions=init_positions,
+            adapted_jacobian=init_jac,
+            interaction_mask=inter_mask,
+            min_screw_positions=np.full(len(screws), -25.0, dtype=np.float64),
+            max_screw_positions=np.full(len(screws), 25.0, dtype=np.float64),
             unloaded_q_ref=unloaded_q if device_resource == "VIRTUAL::DETUNED_VNA::0" else None,
             sweep_points=pts,
             port1_delay_ps=float(port1_delay_ps),
@@ -1327,12 +1380,20 @@ class CatSessionManager:
     def _measure_and_diagnose(self, session: CatSession) -> CatFrameDiagnosis:
         t0 = time.perf_counter()
         raw_frame = session.vna.capture_sweep()
+        vna_supports_s22 = bool(
+            getattr(
+                session.vna,
+                "supports_s22",
+                getattr(getattr(session.vna, "dialect", None), "supports_s22", True),
+            )
+        )
         frame = apply_port_extension_and_deembed(
             raw_frame,
             port1_delay_ps=session.port1_delay_ps,
             port2_delay_ps=session.port2_delay_ps,
             fixture_left=session.fixture_left,
             fixture_right=session.fixture_right,
+            supports_s22=vna_supports_s22,
         )
         session.last_accessed = time.time()
         diag = diagnose_and_advise_cat_frame(
@@ -1349,8 +1410,23 @@ class CatSessionManager:
             screws=session.screws,
             adapted_slopes=session.adapted_slopes,
             port_phase_cache=session.port_phase_cache,
+            use_s22=vna_supports_s22,
+            adapted_jacobian=session.adapted_jacobian,
+            current_positions=session.tracked_screw_positions,
+            min_positions=session.min_screw_positions,
+            max_positions=session.max_screw_positions,
+            stagnation_count=session.stagnation_count,
         )
         latency_ms = (time.perf_counter() - t0) * 1000.0
+        prev_rl = session.last_diagnosis.current_passband_rl_db if session.last_diagnosis is not None else -999.0
+        if session.step > 0:
+            if diag.current_passband_rl_db <= prev_rl + 0.15 and not diag.converged:
+                session.stagnation_count += 1
+            else:
+                session.stagnation_count = 0
+        if diag.current_passband_rl_db > session.best_rl_db:
+            session.best_rl_db = round(float(diag.current_passband_rl_db), 2)
+            session.best_step = session.step
         session.last_frame = frame
         session.last_diagnosis = diag
         session.port_phase_cache = diag.port_phase_cache
@@ -1416,6 +1492,11 @@ class CatSessionManager:
             if isinstance(session.vna, VirtualDetunedVna)
             else None
         )
+        prev_slopes = session.adapted_slopes.copy()
+        prev_jac = session.adapted_jacobian.copy() if session.adapted_jacobian is not None else None
+        prev_diag = session.last_diagnosis
+        prev_frame = session.last_frame
+        prev_stag = session.stagnation_count
         prev_step = session.step
 
         if isinstance(session.vna, VirtualDetunedVna):
@@ -1436,7 +1517,23 @@ class CatSessionManager:
                 session.vna.screw_positions[:] = prev_vna_pos
             raise
 
-        # Online secant slope adaptation
+        session.undo_stack.append(
+            CatStepSnapshot(
+                step=prev_step,
+                tracked_screw_positions=prev_tracked,
+                vna_screw_positions=prev_vna_pos,
+                adapted_slopes=prev_slopes,
+                adapted_jacobian=prev_jac,
+                applied_turns={k: float(v) for k, v in applied.items()},
+                diagnosis=prev_diag,
+                frame=prev_frame,
+                stagnation_count=prev_stag,
+            )
+        )
+        if len(session.undo_stack) > 50:
+            del session.undo_stack[:-50]
+
+        # Online secant slope + sparse Broyden multi-screw Jacobian adaptation
         session.adapted_slopes = update_adapted_slopes(
             session.adapted_slopes,
             prev_cm,
@@ -1444,7 +1541,85 @@ class CatSessionManager:
             turns_vec,
             session.screws,
         )
+        if session.adapted_jacobian is not None and session.interaction_mask is not None:
+            session.adapted_jacobian = update_cat_broyden_jacobian(
+                session.adapted_jacobian,
+                session.interaction_mask,
+                prev_cm,
+                diag.extracted_matrix,
+                turns_vec,
+                session.screws,
+            )
         return session
+
+    def undo_session(self, session_id: str) -> tuple[CatSession, dict[str, float]]:
+        """Revert the last CAT tuning step and return reverse-turn instructions for bench VNAs."""
+        session = self.get(session_id)
+        if session is None:
+            raise KeyError(f"CAT session '{session_id}' not found.")
+        with session.lock:
+            if not session.undo_stack:
+                raise ValueError("当前会话没有可回退的调谐步骤。")
+            snap = session.undo_stack.pop()
+            reverse_turns = {k: round(-float(v), 4) for k, v in snap.applied_turns.items()}
+            session.step = snap.step
+            session.tracked_screw_positions = snap.tracked_screw_positions.copy()
+            session.adapted_slopes = snap.adapted_slopes.copy()
+            session.adapted_jacobian = (
+                snap.adapted_jacobian.copy() if snap.adapted_jacobian is not None else None
+            )
+            session.stagnation_count = snap.stagnation_count
+            if snap.vna_screw_positions is not None and isinstance(session.vna, VirtualDetunedVna):
+                session.vna.screw_positions = snap.vna_screw_positions.copy()
+            session.last_diagnosis = snap.diagnosis
+            session.last_frame = snap.frame
+            if session.history:
+                session.history.pop()
+            if session.history:
+                best_entry = max(
+                    session.history,
+                    key=lambda item: float(item.get("passband_rl_db", -999.0)),
+                )
+                session.best_rl_db = round(float(best_entry.get("passband_rl_db", -999.0)), 2)
+                session.best_step = int(best_entry.get("step", snap.step))
+            else:
+                session.best_rl_db = round(float(snap.diagnosis.current_passband_rl_db), 2)
+                session.best_step = snap.step
+            session.last_accessed = time.time()
+            return session, reverse_turns
+
+    def export_session_s2p(self, session_id: str) -> tuple[str, str]:
+        """Export the latest measured/de-embedded CAT VNA sweep frame as Touchstone v1.0 .s2p."""
+        session = self.get(session_id)
+        if session is None:
+            raise KeyError(f"CAT session '{session_id}' not found.")
+        with session.lock:
+            frame = session.last_frame
+            if frame is None:
+                raise ValueError("当前 CAT 会话尚未采集到有效 S 参数扫描帧。")
+            supports_s22 = bool(
+                getattr(
+                    session.vna,
+                    "supports_s22",
+                    getattr(getattr(session.vna, "dialect", None), "supports_s22", True),
+                )
+            )
+            lines = [
+                f"! RF Filter Designer CAT Session {session.session_id} Step {session.step}",
+                f"! Resource: {session.device_resource} | S22_measured={supports_s22}",
+                "# MHz S RI R 50",
+            ]
+            for f_val, s11_v, s21_v, s22_v in zip(
+                frame.freq_mhz, frame.s11, frame.s21, frame.s22, strict=True
+            ):
+                lines.append(
+                    f"{float(f_val):.6f} {s11_v.real:.8f} {s11_v.imag:.8f} "
+                    f"{s21_v.real:.8f} {s21_v.imag:.8f} "
+                    f"{s21_v.real:.8f} {s21_v.imag:.8f} "
+                    f"{s22_v.real:.8f} {s22_v.imag:.8f}"
+                )
+            fname = f"{session.session_id}_step{session.step}.s2p"
+            return fname, "\n".join(lines) + "\n"
 
     def step_session(
         self,
@@ -1467,6 +1642,10 @@ class CatSessionManager:
         session = self.get(session_id)
         if session is None:
             raise KeyError(f"CAT session '{session_id}' not found.")
+        if not isinstance(session.vna, VirtualDetunedVna):
+            raise ValueError(
+                "真实硬件矢网需要人工拧动螺钉后再采集下一帧，不支持无人值守自动连续调谐；请使用单步确认或实时监控刷新。"
+            )
         with session.lock:
             if resume:
                 session.stop_event.clear()

@@ -15,6 +15,7 @@ Implements:
 
 from __future__ import annotations
 
+import copy
 import html
 import json
 import math
@@ -355,7 +356,7 @@ def build_asm_variable_plan(
     if channel_mode == "open_channel":
         max_span_p = max(
             rod_d,
-            float(hat_d) if (hat_d and post_style in ("top_hat_disk", "stepped_sir")) else rod_d,
+            float(hat_d) if (hat_d and post_style in ("top_hat_disk", "stepped_sir", "t_shaped_sir")) else rod_d,
         )
         p_lo = max_span_p + 0.25
         p_hi = max(p_lo + 0.5, 2.4 * cavity_w)
@@ -426,7 +427,7 @@ def build_asm_variable_plan(
     # variables that actually exist in the generated native HFSS design — supporting
     # mixed positive open irises + negative capacitive probes on 2xM box_grid topologies!)
     seen_pairs: set[tuple[int, int]] = set()
-    r_post = 0.5 * (hat_d if (hat_d and post_style in ("top_hat_disk", "stepped_sir")) else rod_d)
+    r_post = 0.5 * (hat_d if (hat_d and post_style in ("top_hat_disk", "stepped_sir", "t_shaped_sir")) else rod_d)
     all_cross_candidates: list[tuple[int, int]] = list(cross_pairs)
     if active_cross_probe_pairs:
         for p_pr in sorted(active_cross_probe_pairs):
@@ -658,6 +659,8 @@ def _reconstruct_design_dict(
     iris_screw_diameters: list[float] | None = None,
     channel_mode: str = "iris_septum",
     base_post_spacings: list[float] | None = None,
+    out_tap_inverted: bool = False,
+    cavity_height_mm: float = 0.0,
 ) -> dict[str, Any]:
     rods = list(base_rods)
     screws = list(base_screws)
@@ -688,9 +691,13 @@ def _reconstruct_design_dict(
                 isc[order - 2 - i] = v
         elif vs.kind == "tap":
             side = vs.index[0]
-            taps[side] = v
+            if side == 1 and out_tap_inverted and cavity_height_mm > 0.0:
+                # Convert HFSS world-Z tap_h_out back to root-relative distance from ceiling post root
+                taps[1] = round(max(0.05, float(cavity_height_mm) - v), 4)
+            else:
+                taps[side] = v
             if half_symmetry:
-                taps[1] = v
+                taps[1] = taps[0]
         elif vs.kind == "pitch":
             has_pitch_var = True
             i = vs.index[0]
@@ -904,15 +911,15 @@ class AutoAsmJobState:
             "best_iter": self.best_iter,
             "best_rl_db": self.best_rl_db,
             "best_err_norm": self.best_err_norm,
-            "best_design": self.best_design,
-            "best_payload": self.best_payload,
+            "best_design": copy.deepcopy(self.best_design),
+            "best_payload": copy.deepcopy(self.best_payload),
             "best_s2p_path": self.best_s2p_path,
-            "writeback_result": self.writeback_result,
+            "writeback_result": copy.deepcopy(self.writeback_result),
             "project_path": self.project_path,
             "freq_mhz": list(self.freq_mhz),
-            "history": list(self.history),
-            "full_verify_result": self.full_verify_result,
-            "tolerance_margin_report": self.tolerance_margin_report,
+            "history": copy.deepcopy(self.history),
+            "full_verify_result": copy.deepcopy(self.full_verify_result),
+            "tolerance_margin_report": copy.deepcopy(self.tolerance_margin_report),
             "used_adjoint_derivatives": self.used_adjoint_derivatives,
             "used_design_centering": self.used_design_centering,
             "diagnostics_warnings": list(self.diagnostics_warnings),
@@ -960,7 +967,8 @@ class HfssAutoAsmManager:
             if st is None:
                 raise ValueError(f"未找到运行中的 Auto-ASM 任务: {clean_id}")
             st.stop_event.set()
-            st.message = "已收到停止请求，本轮结束后自动回写历史最优解并安全退出..."
+            if st.status in ("starting", "running", "verifying_full"):
+                st.message = "已收到停止请求，本轮结束后自动回写历史最优解并安全退出..."
             return {"job_id": clean_id, "status": st.status, "message": st.message}
 
     def snapshot_recent_jobs(self, limit: int = 10) -> list[dict[str, Any]]:
@@ -1296,10 +1304,12 @@ class HfssAutoAsmManager:
                     "fixed_screw_depth_mm": float(fixed_screw_depth_mm),
                     "nominal_iris_screw_depth_mm": float(nominal_iris_screw_depth_mm),
                     "auto_escalate_coupling_screws": bool(auto_escalate_coupling_screws),
+                    "show_gui": bool(show_gui),
                     "auto_screw_sizing": bool(auto_screw_sizing),
                     "aedt_version": aedt_version,
                     "aedt_exe_path": aedt_exe_path,
                     "resumed_from": resumed_from,
+                    "auto_writeback_project_id": auto_writeback_project_id,
                     "use_adjoint_derivatives": bool(use_adjoint_derivatives),
                     "enable_margin_barrier": bool(enable_margin_barrier),
                     "enable_design_centering": bool(enable_design_centering),
@@ -1526,6 +1536,8 @@ class HfssAutoAsmManager:
                             iris_screw_diameters=resolved_iris_diams,
                             channel_mode=eff_channel_mode,
                             base_post_spacings=init_post_spacings,
+                            out_tap_inverted=(cross_style == "interdigital_inline") and ((n - 1) % 2 == 1),
+                            cavity_height_mm=float(coax_params.cavity_height_mm),
                         )
 
                         max_s21_db = float(max(metrics["s21_db"])) if metrics.get("s21_db") else -120.0
@@ -1586,7 +1598,8 @@ class HfssAutoAsmManager:
                             "par_m24": par_m24,
                             "design": design_snap,
                         }
-                        st.history.append(rec)
+                        with self._lock:
+                            st.history.append(rec)
 
                         # Backtracking divergence guard with strict lexicographic quality tiers:
                         # tier 0 = clean CME, tier 1 = high-RMSE CME, tier 2 = out-of-band/unreliable.
@@ -1648,9 +1661,10 @@ class HfssAutoAsmManager:
                                     if int(adj_meta.get("cols_updated", 0)) > 0:
                                         B = B_adj
                                         adj_updated_indices = set(int(c_i) for c_i in adj_meta["updated_indices"])
-                                        st.used_adjoint_derivatives = True
-                                        rec["adjoint_cols_updated"] = int(adj_meta["cols_updated"])
-                                        rec["adjoint_fit_rel_err"] = float(adj_meta["mean_fit_rel_err"])
+                                        with self._lock:
+                                            st.used_adjoint_derivatives = True
+                                            rec["adjoint_cols_updated"] = int(adj_meta["cols_updated"])
+                                            rec["adjoint_fit_rel_err"] = float(adj_meta["mean_fit_rel_err"])
 
                             # Trust-region gain-ratio controller + Schubert sparse Broyden on non-adjoint columns
                             # Skip secant update across coarse -> fine mesh refinement (avoids attributing mesh shift to dx)
@@ -1725,7 +1739,8 @@ class HfssAutoAsmManager:
                                 s11_fine_deemb=disp_meta["deembedded_s11"],
                                 paired_symmetry=plan_paired_sym,
                             )
-                            rec["worst_case_rl_db"] = cur_tol_report["worst_case_rl_db"]
+                            with self._lock:
+                                rec["worst_case_rl_db"] = cur_tol_report["worst_case_rl_db"]
 
                         yield_promoted = (
                             centering_applied
@@ -1774,16 +1789,18 @@ class HfssAutoAsmManager:
                                 best_rank_key = rank_key
                             best_err = min(best_err, err_norm) if (rl_global_promoted or yield_promoted) else err_norm
                             best_rl = cur_rl
-                            st.best_iter = it
-                            st.best_rl_db = round(best_rl, 2)
-                            st.best_err_norm = round(err_norm, 4)
-                            st.best_design = design_snap
-                            st.best_s2p_path = str(s2p_path)
-                            if cur_tol_report is not None:
-                                st.tolerance_margin_report = cur_tol_report
-                                best_worst_case_rl = float(cur_tol_report["worst_case_rl_db"])
+                            with self._lock:
+                                st.best_iter = it
+                                st.best_rl_db = round(best_rl, 2)
+                                st.best_err_norm = round(err_norm, 4)
+                                st.best_design = copy.deepcopy(design_snap)
+                                st.best_s2p_path = str(s2p_path)
+                                if cur_tol_report is not None:
+                                    st.tolerance_margin_report = copy.deepcopy(cur_tol_report)
+                                    best_worst_case_rl = float(cur_tol_report["worst_case_rl_db"])
                         elif cur_tol_report is not None and st.tolerance_margin_report is None:
-                            st.tolerance_margin_report = cur_tol_report
+                            with self._lock:
+                                st.tolerance_margin_report = copy.deepcopy(cur_tol_report)
                             best_worst_case_rl = float(cur_tol_report["worst_case_rl_db"])
 
                         # Live mechanical-bound & cross-coupling probe clearance diagnostics
@@ -1806,9 +1823,14 @@ class HfssAutoAsmManager:
                                             f"但跨耦合 {float(x_c[idx_v]):.4f} 仍强于目标 {float(x_c_star[idx_v]):.4f}；建议减细飞线或增厚隔墙。"
                                         )
                                 elif vs.kind == "tap":
-                                    if val_v >= hi_v - 0.08 and float(x_c[idx_v]) < float(x_c_star[idx_v]) - 0.04:
+                                    at_strong_limit = (
+                                        (val_v <= lo_v + 0.08)
+                                        if vs.init_diag_sens < 0.0
+                                        else (val_v >= hi_v - 0.08)
+                                    )
+                                    if at_strong_limit and float(x_c[idx_v]) < float(x_c_star[idx_v]) - 0.04:
                                         iter_warns.append(
-                                            f"端口抽头 {vs.name} 已达高度上限 ({val_v:.2f}/{hi_v:.2f} mm) 但外部耦合仍偏弱"
+                                            f"端口抽头 {vs.name} 已达耦合上限 ({val_v:.2f} mm) 但外部耦合仍偏弱"
                                             f"（{float(x_c[idx_v]):.3f} vs 目标 {float(x_c_star[idx_v]):.3f}）；建议加宽抽头臂或缩小端口腔间距。"
                                         )
                             st.diagnostics_warnings = iter_warns
@@ -1855,7 +1877,8 @@ class HfssAutoAsmManager:
                                     x_centered = np.clip(x_cur + dx_center, lo_vec, hi_vec)
                                     if float(np.linalg.norm(x_centered - x_cur)) > 1e-4:
                                         centering_applied = True
-                                        rec["design_centering_shift"] = c_diag
+                                        with self._lock:
+                                            rec["design_centering_shift"] = copy.deepcopy(c_diag)
                                         prev_x = None
                                         prev_xc = None
                                         prev_active_err = None
@@ -2236,6 +2259,33 @@ class HfssAutoAsmManager:
                                 trust_radius=step_radius,
                             )
                         x_next = np.clip(x_cur + dx, lo_vec, hi_vec)
+                        # Dynamic coupled clamp: ensure tap_h stays physically on the current resonator post
+                        # even if rod_L1 / rod_LN shrank during ASM iterations.
+                        _cav_h_dyn = float(coax_params.cavity_height_mm)
+                        tap_margin_dyn = max(0.10, min(0.8, 0.10 * _cav_h_dyn)) if _cav_h_dyn < 8.0 else 0.8
+                        rod_l_first = float(cur_rod_base[0])
+                        rod_l_last = float(cur_rod_base[-1])
+                        for _idx_r, _vs_r in enumerate(cur_vars_plan):
+                            if _vs_r.kind == "rod":
+                                if _vs_r.index[0] == 0:
+                                    rod_l_first = float(x_next[_idx_r])
+                                    if plan_paired_sym:
+                                        rod_l_last = rod_l_first
+                                elif _vs_r.index[0] == n - 1:
+                                    rod_l_last = float(x_next[_idx_r])
+                        _out_inv_dyn = (cross_style == "interdigital_inline") and ((n - 1) % 2 == 1)
+                        for _idx_t, _vs_t in enumerate(cur_vars_plan):
+                            if _vs_t.kind == "tap":
+                                if _vs_t.index[0] == 0:
+                                    dyn_hi = max(float(lo_vec[_idx_t]), rod_l_first - tap_margin_dyn)
+                                    x_next[_idx_t] = min(float(x_next[_idx_t]), dyn_hi)
+                                elif _vs_t.index[0] == 1:
+                                    if _out_inv_dyn:
+                                        dyn_lo = min(float(hi_vec[_idx_t]), _cav_h_dyn - rod_l_last + tap_margin_dyn)
+                                        x_next[_idx_t] = max(float(x_next[_idx_t]), dyn_lo)
+                                    else:
+                                        dyn_hi = max(float(lo_vec[_idx_t]), rod_l_last - tap_margin_dyn)
+                                        x_next[_idx_t] = min(float(x_next[_idx_t]), dyn_hi)
                         if float(np.linalg.norm(x_next - x_cur)) < 1e-5 and use_fine:
                             break
                         x_cur = x_next
@@ -2538,6 +2588,7 @@ class HfssAutoAsmManager:
             fixed_screw_depth_mm=float(prev_req.get("fixed_screw_depth_mm", 0.5)),
             nominal_iris_screw_depth_mm=orig_nom_isc,
             auto_escalate_coupling_screws=bool(prev_req.get("auto_escalate_coupling_screws", True)),
+            show_gui=bool(prev_req.get("show_gui", False)),
             auto_screw_sizing=bool(prev_req.get("auto_screw_sizing", False)),
             aedt_version=prev_req.get("aedt_version"),
             aedt_exe_path=prev_req.get("aedt_exe_path"),
@@ -2545,6 +2596,7 @@ class HfssAutoAsmManager:
             resumed_from=clean_id,
             escalated_iris_indices=saved_esc or None,
             preserve_screw_depths=bool(best_design),
+            auto_writeback_project_id=prev_req.get("auto_writeback_project_id"),
             use_adjoint_derivatives=bool(prev_req.get("use_adjoint_derivatives", False)),
             enable_margin_barrier=bool(prev_req.get("enable_margin_barrier", True)),
             enable_design_centering=bool(prev_req.get("enable_design_centering", False)),

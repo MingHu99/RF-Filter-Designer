@@ -29,6 +29,7 @@ from bridge_em.geometry_3d import (
     _compute_model_bbox,
     _make_part,
 )
+from bridge_em.gerber_export import _collect_cpwg_launch_features, _prim_xy_bounds
 
 
 def _mitered_u_polygon(
@@ -327,6 +328,8 @@ def _build_coupled_line_microstrip(params: Microstrip3DParams) -> Filter3DModel:
             upper_y_bot[k] = shared_top - widths[k]
             lower_y_bot[k] = upper_y_bot[k] - gaps[k] - widths[k]
 
+        dx_lead_in = max(0.35, 1.5 * gaps[0])
+        dx_lead_out = max(0.35, 1.5 * gaps[n])
         y_in_mid = upper_y_bot[0] + 0.5 * widths[0]
         copper_specs.append(
             (
@@ -334,10 +337,10 @@ def _build_coupled_line_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                 f"Port 1 Microstrip Feed (W={feed_w:.2f} mm)",
                 "port",
                 (
-                    (-feed_l, y_in_mid - 0.5 * feed_w),
-                    (0.0, y_in_mid - 0.5 * feed_w),
-                    (0.0, y_in_mid + 0.5 * feed_w),
-                    (-feed_l, y_in_mid + 0.5 * feed_w),
+                    (-dx_lead_in - feed_l, y_in_mid - 0.5 * feed_w),
+                    (-dx_lead_in, y_in_mid - 0.5 * feed_w),
+                    (-dx_lead_in, y_in_mid + 0.5 * feed_w),
+                    (-dx_lead_in - feed_l, y_in_mid + 0.5 * feed_w),
                 ),
             )
         )
@@ -347,10 +350,10 @@ def _build_coupled_line_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                 f"Input Coupled Arm (W={widths[0]:.2f} mm)",
                 "copper_trace",
                 (
-                    (stage_x[0], upper_y_bot[0]),
+                    (-dx_lead_in, upper_y_bot[0]),
                     (stage_x[1], upper_y_bot[0]),
                     (stage_x[1], upper_y_bot[0] + widths[0]),
-                    (stage_x[0], upper_y_bot[0] + widths[0]),
+                    (-dx_lead_in, upper_y_bot[0] + widths[0]),
                 ),
             )
         )
@@ -396,8 +399,8 @@ def _build_coupled_line_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                 "copper_trace",
                 (
                     (stage_x[n], y_out_bot),
-                    (x_end, y_out_bot),
-                    (x_end, y_out_bot + widths[n]),
+                    (x_end + dx_lead_out, y_out_bot),
+                    (x_end + dx_lead_out, y_out_bot + widths[n]),
                     (stage_x[n], y_out_bot + widths[n]),
                 ),
             )
@@ -408,10 +411,10 @@ def _build_coupled_line_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                 f"Port 2 Microstrip Feed (W={feed_w:.2f} mm)",
                 "port",
                 (
-                    (x_end, y_out_mid - 0.5 * feed_w),
-                    (x_end + feed_l, y_out_mid - 0.5 * feed_w),
-                    (x_end + feed_l, y_out_mid + 0.5 * feed_w),
-                    (x_end, y_out_mid + 0.5 * feed_w),
+                    (x_end + dx_lead_out, y_out_mid - 0.5 * feed_w),
+                    (x_end + dx_lead_out + feed_l, y_out_mid - 0.5 * feed_w),
+                    (x_end + dx_lead_out + feed_l, y_out_mid + 0.5 * feed_w),
+                    (x_end + dx_lead_out, y_out_mid + 0.5 * feed_w),
                 ),
             )
         )
@@ -428,18 +431,53 @@ def _build_coupled_line_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                 cur_y = prev_y0 - gaps[i - 1] - wi
             strip_boxes.append((cur_x, cur_y, cur_x + li, cur_y + wi))
 
-        first_x0, first_y0, _, first_y1 = strip_boxes[0]
-        y_in_mid = 0.5 * (first_y0 + first_y1)
+        g_in = (
+            float(params.io_coupled_gap_mm)
+            if params.io_coupled_gap_mm is not None and params.io_coupled_gap_mm > 0.0
+            else (float(gaps[0]) if gaps else 0.25)
+        )
+        raw_g_out = getattr(params, "io_coupled_gap_out_mm", None)
+        g_out = (
+            float(raw_g_out)
+            if raw_g_out is not None and float(raw_g_out) > 0.0
+            else (
+                float(params.io_coupled_gap_mm)
+                if params.io_coupled_gap_mm is not None and params.io_coupled_gap_mm > 0.0
+                else (float(gaps[-1]) if gaps else g_in)
+            )
+        )
+        dx_lead_in = max(0.35, 1.5 * g_in)
+        dx_lead_out = max(0.35, 1.5 * g_out)
+
+        first_x0, _first_y0, first_x1, first_y1 = strip_boxes[0]
+        w_arm_in = widths[0]
+        y_arm_in_bot = first_y1 + g_in
+        y_arm_in_top = y_arm_in_bot + w_arm_in
+        y_in_mid = 0.5 * (y_arm_in_bot + y_arm_in_top)
+        x_arm_in_end = first_x0 + 0.5 * (first_x1 - first_x0)
         copper_specs.append(
             (
                 "port_in",
                 f"Port 1 Microstrip Feed (W={feed_w:.2f} mm)",
                 "port",
                 (
-                    (first_x0 - feed_l, y_in_mid - 0.5 * feed_w),
-                    (first_x0, y_in_mid - 0.5 * feed_w),
-                    (first_x0, y_in_mid + 0.5 * feed_w),
-                    (first_x0 - feed_l, y_in_mid + 0.5 * feed_w),
+                    (first_x0 - dx_lead_in - feed_l, y_in_mid - 0.5 * feed_w),
+                    (first_x0 - dx_lead_in, y_in_mid - 0.5 * feed_w),
+                    (first_x0 - dx_lead_in, y_in_mid + 0.5 * feed_w),
+                    (first_x0 - dx_lead_in - feed_l, y_in_mid + 0.5 * feed_w),
+                ),
+            )
+        )
+        copper_specs.append(
+            (
+                "coupled_arm_in",
+                f"Input Coupled Arm (W={w_arm_in:.2f}, g={g_in:.2f} mm)",
+                "copper_trace",
+                (
+                    (first_x0 - dx_lead_in, y_arm_in_bot),
+                    (x_arm_in_end, y_arm_in_bot),
+                    (x_arm_in_end, y_arm_in_top),
+                    (first_x0 - dx_lead_in, y_arm_in_top),
                 ),
             )
         )
@@ -452,18 +490,35 @@ def _build_coupled_line_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                     ((sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)),
                 )
             )
-        _, last_y0, last_x1, last_y1 = strip_boxes[-1]
-        y_out_mid = 0.5 * (last_y0 + last_y1)
+        last_x0, last_y0, last_x1, _last_y1 = strip_boxes[-1]
+        w_arm_out = widths[-1]
+        y_arm_out_top = last_y0 - g_out
+        y_arm_out_bot = y_arm_out_top - w_arm_out
+        y_out_mid = 0.5 * (y_arm_out_bot + y_arm_out_top)
+        x_arm_out_start = last_x0 + 0.5 * (last_x1 - last_x0)
+        copper_specs.append(
+            (
+                "coupled_arm_out",
+                f"Output Coupled Arm (W={w_arm_out:.2f}, g={g_out:.2f} mm)",
+                "copper_trace",
+                (
+                    (x_arm_out_start, y_arm_out_bot),
+                    (last_x1 + dx_lead_out, y_arm_out_bot),
+                    (last_x1 + dx_lead_out, y_arm_out_top),
+                    (x_arm_out_start, y_arm_out_top),
+                ),
+            )
+        )
         copper_specs.append(
             (
                 "port_out",
                 f"Port 2 Microstrip Feed (W={feed_w:.2f} mm)",
                 "port",
                 (
-                    (last_x1, y_out_mid - 0.5 * feed_w),
-                    (last_x1 + feed_l, y_out_mid - 0.5 * feed_w),
-                    (last_x1 + feed_l, y_out_mid + 0.5 * feed_w),
-                    (last_x1, y_out_mid + 0.5 * feed_w),
+                    (last_x1 + dx_lead_out, y_out_mid - 0.5 * feed_w),
+                    (last_x1 + dx_lead_out + feed_l, y_out_mid - 0.5 * feed_w),
+                    (last_x1 + dx_lead_out + feed_l, y_out_mid + 0.5 * feed_w),
+                    (last_x1 + dx_lead_out, y_out_mid + 0.5 * feed_w),
                 ),
             )
         )
@@ -540,12 +595,15 @@ def _build_hairpin_microstrip(params: Microstrip3DParams) -> Filter3DModel:
     x_last_r = hairpin_spans_x[-1][1]
     if params.feed_mode == "coupled" and params.io_coupled_gap_mm is not None and params.io_coupled_gap_mm > 0.0:
         # Parallel edge-coupled feed arms flanking outer arms of Hairpin 1 & Hairpin N
-        g_io = float(params.io_coupled_gap_mm)
-        arm_w_io = min(feed_w, widths[0])
-        arm_l_in = 0.72 * arm_heights[0]
-        arm_l_out = 0.72 * arm_heights[-1]
-        x_arm1_r = x_first_l - g_io
-        x_arm1_l = x_arm1_r - arm_w_io
+        g_io_in = float(params.io_coupled_gap_mm)
+        raw_g_io_out = getattr(params, "io_coupled_gap_out_mm", None)
+        g_io_out = float(raw_g_io_out) if raw_g_io_out is not None and float(raw_g_io_out) > 0.0 else g_io_in
+        arm_w_io_in = min(feed_w, widths[0])
+        arm_w_io_out = min(feed_w, widths[-1])
+        arm_l_in = max(0.72 * arm_heights[0], feed_w + 0.15)
+        arm_l_out = max(0.72 * arm_heights[-1], feed_w + 0.15)
+        x_arm1_r = x_first_l - g_io_in
+        x_arm1_l = x_arm1_r - arm_w_io_in
         y_arm1_b = -0.5 * arm_heights[0]
         y_arm1_t = y_arm1_b + arm_l_in
         y_p1_mid = y_arm1_b + 0.5 * feed_w
@@ -553,7 +611,7 @@ def _build_hairpin_microstrip(params: Microstrip3DParams) -> Filter3DModel:
             0,
             (
                 "port_in",
-                f"Port 1 Coupled Feed (W={feed_w:.2f}, g_io={g_io:.2f} mm)",
+                f"Port 1 Coupled Feed (W={feed_w:.2f}, g_io={g_io_in:.2f} mm)",
                 "port",
                 (
                     (x_arm1_l - feed_l, y_p1_mid - 0.5 * feed_w),
@@ -567,13 +625,13 @@ def _build_hairpin_microstrip(params: Microstrip3DParams) -> Filter3DModel:
             1,
             (
                 "coupled_arm_in",
-                f"Hairpin Input Coupled Arm (g={g_io:.2f} mm)",
+                f"Hairpin Input Coupled Arm (g={g_io_in:.2f} mm)",
                 "copper_trace",
                 ((x_arm1_l, y_arm1_b), (x_arm1_r, y_arm1_b), (x_arm1_r, y_arm1_t), (x_arm1_l, y_arm1_t)),
             ),
         )
-        x_armn_l = x_last_r + g_io
-        x_armn_r = x_armn_l + arm_w_io
+        x_armn_l = x_last_r + g_io_out
+        x_armn_r = x_armn_l + arm_w_io_out
         if (n - 1) % 2 == 1:
             y_armn_t = 0.5 * arm_heights[-1]
             y_armn_b = y_armn_t - arm_l_out
@@ -585,7 +643,7 @@ def _build_hairpin_microstrip(params: Microstrip3DParams) -> Filter3DModel:
         copper_specs.append(
             (
                 "coupled_arm_out",
-                f"Hairpin Output Coupled Arm (g={g_io:.2f} mm)",
+                f"Hairpin Output Coupled Arm (g={g_io_out:.2f} mm)",
                 "copper_trace",
                 ((x_armn_l, y_armn_b), (x_armn_r, y_armn_b), (x_armn_r, y_armn_t), (x_armn_l, y_armn_t)),
             ),
@@ -593,7 +651,7 @@ def _build_hairpin_microstrip(params: Microstrip3DParams) -> Filter3DModel:
         copper_specs.append(
             (
                 "port_out",
-                f"Port 2 Coupled Feed (W={feed_w:.2f}, g_io={g_io:.2f} mm)",
+                f"Port 2 Coupled Feed (W={feed_w:.2f}, g_io={g_io_out:.2f} mm)",
                 "port",
                 (
                     (x_armn_r, y_p2_mid - 0.5 * feed_w),
@@ -698,6 +756,7 @@ def _build_open_loop_microstrip(params: Microstrip3DParams) -> Filter3DModel:
         elif n >= 4:
             cross_map[(1, n)] = (float(params.cross_coupling_gap_mm), bool(params.cross_coupling_electric))
 
+    mc = max(0.0, float(params.miter_cut_mm))
     has_cross = bool(cross_map)
     use_folded_even = has_cross and n >= 4 and (n % 2 == 0)
     use_ct_triplet = has_cross and n == 3
@@ -752,8 +811,8 @@ def _build_open_loop_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                 )
             )
         # Input port on R1 left edge, Output port on RN left edge (folded CQ); honor independent I/O tap offsets!
-        tap_lim_in = max(0.0, 0.5 * sides[0] - 0.5 * feed_w - 0.15 * w)
-        tap_lim_out = max(0.0, 0.5 * sides[-1] - 0.5 * feed_w - 0.15 * w)
+        tap_lim_in = max(0.0, 0.5 * sides[0] - 0.5 * feed_w - 0.15 * w - mc)
+        tap_lim_out = max(0.0, 0.5 * sides[-1] - 0.5 * feed_w - 0.15 * w - mc)
         raw_tap_in = (
             float(params.tap_offset_in_mm)
             if params.tap_offset_in_mm is not None and params.tap_offset_in_mm >= 0.0
@@ -821,8 +880,8 @@ def _build_open_loop_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                     _open_loop_polygon(cx_t, cy_t, s_t, w, params.open_loop_gap_mm, gap_dir=gd_t, miter=params.miter_cut_mm),
                 )
             )
-        tap_lim_in = max(0.0, 0.5 * s1 - 0.5 * feed_w - 0.15 * w)
-        tap_lim_out = max(0.0, 0.5 * s3 - 0.5 * feed_w - 0.15 * w)
+        tap_lim_in = max(0.0, 0.5 * s1 - 0.5 * feed_w - 0.15 * w - mc)
+        tap_lim_out = max(0.0, 0.5 * s3 - 0.5 * feed_w - 0.15 * w - mc)
         raw_tap_in = (
             float(params.tap_offset_in_mm)
             if params.tap_offset_in_mm is not None and params.tap_offset_in_mm >= 0.0
@@ -903,8 +962,8 @@ def _build_open_loop_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                     _open_loop_polygon(cx, cy, si, w, params.open_loop_gap_mm, gap_dir=gdir, miter=params.miter_cut_mm),
                 )
             )
-        tap_lim_in = max(0.0, 0.5 * sides[0] - 0.5 * feed_w - 0.15 * w)
-        tap_lim_out = max(0.0, 0.5 * sides[-1] - 0.5 * feed_w - 0.15 * w)
+        tap_lim_in = max(0.0, 0.5 * sides[0] - 0.5 * feed_w - 0.15 * w - mc)
+        tap_lim_out = max(0.0, 0.5 * sides[-1] - 0.5 * feed_w - 0.15 * w - mc)
         raw_tap_in = (
             float(params.tap_offset_in_mm)
             if params.tap_offset_in_mm is not None and params.tap_offset_in_mm >= 0.0
@@ -955,8 +1014,8 @@ def _build_open_loop_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                     _open_loop_polygon(cur_x, 0.0, si, w, params.open_loop_gap_mm, gap_dir=gdir, miter=params.miter_cut_mm),
                 )
             )
-        tap_lim_in = max(0.0, 0.5 * sides[0] - 0.5 * feed_w - 0.15 * w)
-        tap_lim_out = max(0.0, 0.5 * sides[-1] - 0.5 * feed_w - 0.15 * w)
+        tap_lim_in = max(0.0, 0.5 * sides[0] - 0.5 * feed_w - 0.15 * w - mc)
+        tap_lim_out = max(0.0, 0.5 * sides[-1] - 0.5 * feed_w - 0.15 * w - mc)
         raw_tap_in = (
             float(params.tap_offset_in_mm)
             if params.tap_offset_in_mm is not None and params.tap_offset_in_mm >= 0.0
@@ -1280,6 +1339,92 @@ def _finalize_microstrip_model(
             )
         )
 
+    # Emit 3D CPWG edge-launch ground pads, mmWave signal-pin tapers, and plated stitching vias
+    base_rf_boxes: list[tuple[float, float, float, float]] = []
+    edge_launch_ports: list[dict[str, Any]] = []
+    for part in parts:
+        if part.category not in ("copper_trace", "port"):
+            continue
+        for prim in part.primitives:
+            bb = _prim_xy_bounds(prim)
+            if bb is None:
+                continue
+            base_rf_boxes.append(bb)
+            if part.category == "port":
+                px0, py0, px1, py1 = bb
+                touches_left = abs(px0 - x_board_min) <= 0.25
+                touches_right = abs(px1 - x_board_max) <= 0.25
+                if touches_left or touches_right:
+                    edge_launch_ports.append(
+                        {
+                            "part_id": part.id,
+                            "side": "left" if touches_left else "right",
+                            "x0": px0,
+                            "x1": px1,
+                            "yc": 0.5 * (py0 + py1),
+                            "w": max(0.05, py1 - py0),
+                            "len": max(0.1, px1 - px0),
+                        }
+                    )
+
+    cpwg_feat = _collect_cpwg_launch_features(
+        bx0=x_board_min,
+        by0=y_board_min,
+        bx1=x_board_max,
+        by1=y_board_max,
+        rf_boxes=base_rf_boxes,
+        edge_launch_ports=edge_launch_ports,
+        existing_vias=shifted_vias,
+    )
+    for idx_tp, (_port_ref, wing_neg, wing_pos) in enumerate(cpwg_feat["taper_wing_pairs"], start=1):
+        parts.append(
+            _make_part(
+                part_id=f"cpwg_pin_taper_{idx_tp}",
+                name=f"CPWG Signal Pin Taper {idx_tp}",
+                category="copper_trace",
+                material="copper",
+                color="#f59e0b",
+                primitives=[
+                    PolygonPrismPrimitive3D(points_xy=wing_neg, z_min=z0, z_max=z1, dxf_layer="COPPER_TOP"),
+                    PolygonPrismPrimitive3D(points_xy=wing_pos, z_min=z0, z_max=z1, dxf_layer="COPPER_TOP"),
+                ],
+            )
+        )
+    for idx_gp, gpoly in enumerate(cpwg_feat["ground_polys"], start=1):
+        parts.append(
+            _make_part(
+                part_id=f"cpwg_gnd_pad_{idx_gp}",
+                name=f"CPWG Launch Ground Pad {idx_gp}",
+                category="copper_trace",
+                material="copper",
+                color="#b45309",
+                primitives=[
+                    PolygonPrismPrimitive3D(points_xy=gpoly, z_min=z0, z_max=z1, dxf_layer="COPPER_TOP"),
+                ],
+            )
+        )
+    for idx_sv, (svx, svy, svd) in enumerate(cpwg_feat["cpwg_vias"], start=1):
+        parts.append(
+            _make_part(
+                part_id=f"cpwg_stitch_via_{idx_sv}",
+                name=f"CPWG Stitching Via {idx_sv} (D={svd:.2f} mm)",
+                category="via",
+                material="copper",
+                color="#e5e7eb",
+                primitives=[
+                    CylinderPrimitive3D(
+                        center_start=(svx, svy, -params.copper_thickness_mm),
+                        axis="z",
+                        length=params.substrate_height_mm + 2.0 * params.copper_thickness_mm,
+                        radius=0.5 * svd,
+                        segments=16,
+                        dxf_layer="TUNING_SCREWS",
+                        dxf_emit=True,
+                    )
+                ],
+            )
+        )
+
     if params.shield_enabled:
         wt = max(0.5, float(params.shield_wall_thickness_mm))
         z_air_top = params.substrate_height_mm + max(1.0, float(params.shield_air_height_mm))
@@ -1318,6 +1463,7 @@ def _finalize_microstrip_model(
                     material="aluminum",
                     color="#64748b",
                     opacity=0.35,
+                    cutaway_hide=(wid == "shield_wall_front"),
                     primitives=[
                         BoxPrimitive3D(x0w, y0w, 0.0, x1w, y1w, z_air_top, dxf_layer="OUTLINE", dxf_emit=False)
                     ],
@@ -1789,12 +1935,17 @@ def _planar_ring_loop_poly(
     *,
     shape: str = "octagonal",
     sign_y: float = 1.0,
+    l_lead: float = 0.0,
 ) -> tuple[tuple[float, float], ...]:
-    """Single-layer hole-free CCW planar ring/loop inductor ribbon polygon spanning [x0, x0 + d_out]."""
+    """Single-layer hole-free CCW planar ring/loop inductor ribbon polygon with optional y=0 horizontal leads."""
     w = max(0.06, float(w_trace))
     d = max(2.6 * w, float(d_out))
-    x1 = x0 + d
+    lead = max(0.0, float(l_lead))
+    x_l0 = x0 + lead
+    x_l1 = x_l0 + d
+    x_end = x_l1 + lead
     y_bot = -0.5 * w
+    y_neck_top = 0.5 * w
     y_top = d - 0.5 * w
 
     c = min(0.28 * d, 0.35 * (d - 2.0 * w)) if shape == "octagonal" else 0.0
@@ -1803,44 +1954,58 @@ def _planar_ring_loop_poly(
 
     pts: list[tuple[float, float]] = [
         (x0, y_bot),
-        (x0 + w, y_bot),
+        (x_l0 + w, y_bot),
     ]
     if c_in > 1e-4:
         pts.extend(
             [
-                (x0 + w, y_top - w - c_in),
-                (x0 + w + c_in, y_top - w),
-                (x1 - w - c_in, y_top - w),
-                (x1 - w, y_top - w - c_in),
+                (x_l0 + w, y_top - w - c_in),
+                (x_l0 + w + c_in, y_top - w),
+                (x_l1 - w - c_in, y_top - w),
+                (x_l1 - w, y_top - w - c_in),
             ]
         )
     else:
         pts.extend(
             [
-                (x0 + w, y_top - w),
-                (x1 - w, y_top - w),
+                (x_l0 + w, y_top - w),
+                (x_l1 - w, y_top - w),
             ]
         )
     pts.extend(
         [
-            (x1 - w, y_bot),
-            (x1, y_bot),
+            (x_l1 - w, y_bot),
+            (x_end, y_bot),
         ]
     )
+    if lead > 1e-4:
+        pts.extend(
+            [
+                (x_end, y_neck_top),
+                (x_l1, y_neck_top),
+            ]
+        )
     if c > 1e-4:
         pts.extend(
             [
-                (x1, y_top - c),
-                (x1 - c, y_top),
-                (x0 + c, y_top),
-                (x0, y_top - c),
+                (x_l1, y_top - c),
+                (x_l1 - c, y_top),
+                (x_l0 + c, y_top),
+                (x_l0, y_top - c),
             ]
         )
     else:
         pts.extend(
             [
-                (x1, y_top),
-                (x0, y_top),
+                (x_l1, y_top),
+                (x_l0, y_top),
+            ]
+        )
+    if lead > 1e-4:
+        pts.extend(
+            [
+                (x_l0, y_neck_top),
+                (x0, y_neck_top),
             ]
         )
 
@@ -2108,10 +2273,11 @@ def _build_spiral_lc_microstrip(params: Microstrip3DParams) -> Filter3DModel:
             shape = str(st.get("shape", params.spiral_shape))
             d_out = max(2.6 * w_i, l_i)
             d_in = max(0.25 * w_i, d_out - 2.0 * w_i)
+            l_lead = max(0.35, 1.2 * w_i, 0.5 * params.substrate_height_mm)
             # Alternate +Y and -Y loop orientation to reduce mutual magnetic crosstalk
             sign_y = 1.0 if (loop_count % 2 == 0) else -1.0
             loop_count += 1
-            poly_ring = _planar_ring_loop_poly(x_cur, d_out, w_i, shape=shape, sign_y=sign_y)
+            poly_ring = _planar_ring_loop_poly(x_cur, d_out, w_i, shape=shape, sign_y=sign_y, l_lead=l_lead)
             copper_specs.append(
                 (
                     f"loop_inductor_{idx + 1}",
@@ -2120,7 +2286,7 @@ def _build_spiral_lc_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                     poly_ring,
                 )
             )
-            x_cur += d_out
+            x_cur += d_out + 2.0 * l_lead
             st.update(
                 {
                     "index": idx + 1,
@@ -2130,6 +2296,7 @@ def _build_spiral_lc_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                     "length_mm": round(d_out, 4),
                     "d_out_mm": round(d_out, 4),
                     "d_in_mm": round(d_in, 4),
+                    "l_lead_mm": round(l_lead, 4),
                 }
             )
         else:
@@ -2247,6 +2414,15 @@ def microstrip_params_from_synth(synth: Any) -> Microstrip3DParams:
                 or (not getattr(synth, "feed_mode", None) and style == "coupled_line")
             )
             and getattr(synth, "io_coupled_gap_in_mm", None) is not None
+            else None
+        ),
+        io_coupled_gap_out_mm=(
+            float(getattr(synth, "io_coupled_gap_out_mm", None))
+            if (
+                str(getattr(synth, "feed_mode", "")).lower() == "coupled"
+                or (not getattr(synth, "feed_mode", None) and style == "coupled_line")
+            )
+            and getattr(synth, "io_coupled_gap_out_mm", None) is not None
             else None
         ),
         ground_via_diameter_mm=float(synth.ground_via_diameter_mm or 0.30),

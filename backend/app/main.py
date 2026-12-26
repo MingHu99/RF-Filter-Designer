@@ -29,6 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.core.benchmarks import load_golden_benchmarks
+from app.routers.app_updates import router as _app_updates_router
 from app.routers.cme_extract import router as _cme_extract_router
 from app.routers.delivery_revisions import router as _delivery_router
 from app.routers.dimension_cal import router as _dimension_cal_router
@@ -105,6 +106,7 @@ app = FastAPI(
 )
 
 # Register domain routers
+app.include_router(_app_updates_router)
 app.include_router(_p1_router)
 app.include_router(_p2_router)
 app.include_router(_delivery_router)

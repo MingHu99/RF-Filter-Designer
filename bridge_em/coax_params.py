@@ -1151,6 +1151,7 @@ class Microstrip3DParams:
     tap_offset_out_mm: float | None = None
     feed_mode: Literal["tapped", "coupled"] = "coupled"
     io_coupled_gap_mm: float | None = None
+    io_coupled_gap_out_mm: float | None = None
     ground_via_diameter_mm: float = 0.30
     open_loop_side_mm: float | None = None
     open_loop_gap_mm: float = 0.40
@@ -1233,6 +1234,18 @@ class Microstrip3DParams:
         object.__setattr__(self, "strip_widths_mm", widths)
         object.__setattr__(self, "strip_lengths_mm", lengths)
         object.__setattr__(self, "gaps_mm", gaps)
+        if self.io_coupled_gap_mm is not None:
+            object.__setattr__(
+                self,
+                "io_coupled_gap_mm",
+                _require_finite_positive("io_coupled_gap_mm", self.io_coupled_gap_mm),
+            )
+        if self.io_coupled_gap_out_mm is not None:
+            object.__setattr__(
+                self,
+                "io_coupled_gap_out_mm",
+                _require_finite_positive("io_coupled_gap_out_mm", self.io_coupled_gap_out_mm),
+            )
         if self.stages:
             object.__setattr__(self, "stages", tuple(dict(s) for s in self.stages))
 

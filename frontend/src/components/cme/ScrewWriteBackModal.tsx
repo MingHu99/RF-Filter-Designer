@@ -24,6 +24,7 @@ export interface ScrewWriteBackModalProps {
   applyPostAction: ScrewWriteBackPostAction
   onApplyPostActionChange: (val: ScrewWriteBackPostAction) => void
   rows: ScrewWriteBackRow[]
+  minSafeClearanceMm?: number
   onClose: () => void
   onConfirm: () => void
 }
@@ -38,6 +39,7 @@ export function ScrewWriteBackModal({
   applyPostAction,
   onApplyPostActionChange,
   rows,
+  minSafeClearanceMm = 0.7,
   onClose,
   onConfirm,
 }: ScrewWriteBackModalProps) {
@@ -202,7 +204,7 @@ export function ScrewWriteBackModal({
                 color: 'var(--er-tx)',
               }}
             >
-              ⚠ 存在写后螺钉间隙小于 0.70 mm 的腔体，高功率场景请注意击穿风险。
+              ⚠ 存在写后螺钉间隙小于 {minSafeClearanceMm.toFixed(2)} mm 的腔体，高功率场景请注意击穿风险。
             </div>
           )}
 

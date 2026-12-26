@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::Manager;
@@ -359,6 +360,8 @@ struct ManagedProcesses {
     data_dir: Mutex<Option<String>>,
     projects_dir: Mutex<Option<String>>,
     api_token: Mutex<Option<String>>,
+    startup_in_progress: AtomicBool,
+    shutting_down: AtomicBool,
 }
 
 fn generate_ephemeral_token() -> String {
@@ -691,11 +694,28 @@ fn resolve_projects_dir(app: &tauri::AppHandle, data_dir: &Path) -> PathBuf {
 
 fn persist_projects_dir(data_dir: &Path, projects_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
-    let settings = WorkspaceSettings {
-        projects_dir: Some(projects_dir.to_string_lossy().into_owned()),
-    };
-    let payload = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    fs::write(data_dir.join(WORKSPACE_SETTINGS_FILE), payload).map_err(|e| e.to_string())
+    let settings_path = data_dir.join(WORKSPACE_SETTINGS_FILE);
+    let mut root_obj = fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    root_obj.insert(
+        "projects_dir".to_string(),
+        serde_json::Value::String(projects_dir.to_string_lossy().into_owned()),
+    );
+    let payload = serde_json::to_string_pretty(&serde_json::Value::Object(root_obj))
+        .map_err(|e| e.to_string())?;
+    let tmp_path = data_dir.join(format!("{}.{}.tmp", WORKSPACE_SETTINGS_FILE, std::process::id()));
+    fs::write(&tmp_path, payload).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(&tmp_path, &settings_path) {
+        let _ = fs::remove_file(&settings_path);
+        if let Err(err2) = fs::rename(&tmp_path, &settings_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed to replace {}: {} / {}", settings_path.display(), err, err2));
+        }
+    }
+    Ok(())
 }
 
 fn resolve_standalone_sidecar(app: &tauri::AppHandle) -> Option<PathBuf> {
@@ -831,6 +851,8 @@ fn spawn_local_backend(
 
 fn shutdown_managed_backend(app: &tauri::AppHandle) {
     let state = app.state::<ManagedProcesses>();
+    state.shutting_down.store(true, Ordering::SeqCst);
+    state.startup_in_progress.store(false, Ordering::SeqCst);
     let port = state.port.lock().map(|g| *g).unwrap_or(DEFAULT_BACKEND_PORT);
     let token = state.api_token.lock().ok().and_then(|g| g.clone());
     if let Ok(mut guard) = state.backend.lock() {
@@ -936,14 +958,23 @@ fn pick_projects_dir(
         let Some(chosen) = chosen_opt else {
             return Ok(None);
         };
-        let chosen_pb = PathBuf::from(&chosen);
+        let norm = chosen.trim().replace('/', "\\");
+        let norm_upper = norm.to_ascii_uppercase();
+        if norm.starts_with("\\\\") || norm_upper.starts_with("\\\\?\\UNC\\") {
+            return Err("不允许将远程 UNC 网络路径设为工程保存目录。".to_string());
+        }
+        let chosen_pb = PathBuf::from(chosen.trim());
+        if chosen_pb.parent().is_none() {
+            return Err("不允许将磁盘根目录直接设为工程保存目录，请选择子文件夹。".to_string());
+        }
         fs::create_dir_all(&chosen_pb)
             .map_err(|e| format!("无法创建所选目录 {}: {}", chosen, e))?;
         persist_projects_dir(&data_dir, &chosen_pb)?;
+        let chosen_clean = chosen.trim().to_string();
         if let Ok(mut pd_guard) = state.projects_dir.lock() {
-            *pd_guard = Some(chosen.clone());
+            *pd_guard = Some(chosen_clean.clone());
         }
-        Ok(Some(chosen))
+        Ok(Some(chosen_clean))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -990,7 +1021,15 @@ async fn backend_status(state: tauri::State<'_, ManagedProcesses>) -> Result<Bac
     }
 
     let mut exited_msg: Option<String> = None;
-    let running = if let Ok(mut guard) = state.backend.lock() {
+    let startup_busy = state.startup_in_progress.load(Ordering::SeqCst);
+    let running = if startup_busy {
+        // Do not reap/clear child while the startup monitor thread supervises attempt-0 port retry
+        state
+            .backend
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    } else if let Ok(mut guard) = state.backend.lock() {
         match guard.as_mut() {
             Some(child) => match child.try_wait() {
                 Ok(None) => true,
@@ -1072,6 +1111,8 @@ pub fn run() {
             data_dir: Mutex::new(None),
             projects_dir: Mutex::new(None),
             api_token: Mutex::new(None),
+            startup_in_progress: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             backend_status,
@@ -1111,6 +1152,7 @@ pub fn run() {
                         if let Ok(mut guard) = state.backend.lock() {
                             *guard = Some(child);
                         }
+                        state.startup_in_progress.store(true, Ordering::SeqCst);
                         if let Ok(mut lp_guard) = state.log_path.lock() {
                             *lp_guard = log_path;
                         }
@@ -1125,18 +1167,28 @@ pub fn run() {
                         let app_handle = app.handle().clone();
                         let auth_token = token.clone();
                         std::thread::spawn(move || {
+                            struct StartupGuard(tauri::AppHandle);
+                            impl Drop for StartupGuard {
+                                fn drop(&mut self) {
+                                    let st = self.0.state::<ManagedProcesses>();
+                                    st.startup_in_progress.store(false, Ordering::SeqCst);
+                                }
+                            }
+                            let _startup_guard = StartupGuard(app_handle.clone());
                             let mut active_port = chosen_port;
                             for attempt in 0..2u8 {
                                 let mut retry_on_fresh_port = false;
                                 for _ in 0..120 {
+                                    let st = app_handle.state::<ManagedProcesses>();
+                                    if st.shutting_down.load(Ordering::SeqCst) {
+                                        return;
+                                    }
                                     if probe_authenticated_local_backend(active_port, &auth_token) {
-                                        let st = app_handle.state::<ManagedProcesses>();
                                         if let Ok(mut err_guard) = st.startup_error.lock() {
                                             *err_guard = None;
                                         }
                                         return;
                                     }
-                                    let st = app_handle.state::<ManagedProcesses>();
                                     let mut early_exit: Option<(Option<i32>, String)> = None;
                                     let mut monitor_err: Option<String> = None;
                                     if let Ok(mut guard) = st.backend.lock() {
@@ -1171,6 +1223,9 @@ pub fn run() {
                                         return;
                                     }
                                     if let Some((exit_code, msg)) = early_exit {
+                                        if st.shutting_down.load(Ordering::SeqCst) {
+                                            return;
+                                        }
                                         let non_zero = exit_code != Some(0);
                                         if non_zero && attempt == 0 {
                                             eprintln!(
@@ -1186,15 +1241,24 @@ pub fn run() {
                                                 *pg = fresh_port;
                                             }
                                             match spawn_local_backend(&app_handle, fresh_port, &auth_token) {
-                                                Ok((new_child, new_log, new_dd, new_pd)) => {
-                                                    #[cfg(target_os = "windows")]
-                                                    if let Some(job_guard) = win_native::WinJobGuard::attach_child(&new_child) {
-                                                        if let Ok(mut jg) = st.backend_job.lock() {
-                                                            *jg = Some(job_guard);
+                                                Ok((mut new_child, new_log, new_dd, new_pd)) => {
+                                                    let mut aborted_for_shutdown = false;
+                                                    if let Ok(mut bg) = st.backend.lock() {
+                                                        if st.shutting_down.load(Ordering::SeqCst) {
+                                                            kill_child_tree(&mut new_child, fresh_port, Some(&auth_token));
+                                                            aborted_for_shutdown = true;
+                                                        } else {
+                                                            #[cfg(target_os = "windows")]
+                                                            if let Some(job_guard) = win_native::WinJobGuard::attach_child(&new_child) {
+                                                                if let Ok(mut jg) = st.backend_job.lock() {
+                                                                    *jg = Some(job_guard);
+                                                                }
+                                                            }
+                                                            *bg = Some(new_child);
                                                         }
                                                     }
-                                                    if let Ok(mut bg) = st.backend.lock() {
-                                                        *bg = Some(new_child);
+                                                    if aborted_for_shutdown {
+                                                        return;
                                                     }
                                                     if let Ok(mut lg) = st.log_path.lock() {
                                                         *lg = new_log;

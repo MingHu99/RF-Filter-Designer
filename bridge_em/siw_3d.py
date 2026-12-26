@@ -28,6 +28,7 @@ from bridge_em.geometry_3d import (
     _compute_model_bbox,
     _make_part,
 )
+from bridge_em.gerber_export import _collect_cpwg_launch_features, _prim_xy_bounds
 
 SiwShape3D = Literal["rectangular", "circular", "hexagonal"]
 SiwLayout3D = Literal["inline", "folded_cq", "triplet_ct", "box_grid", "cul_de_sac"]
@@ -57,6 +58,8 @@ class Siw3DParams:
     iris_apertures: tuple[tuple[int, int, float], ...] = ()
     # Optional top-metal capacitive cross-coupling slots: (cx, cy, length_mm, width_mm, angle_deg)
     cross_slots: tuple[tuple[float, float, float, float, float], ...] = ()
+    # Optional 1-based resonator pair (a, b) for each entry in cross_slots
+    cross_slot_pairs: tuple[tuple[int, int], ...] = ()
     feed_width_mm: float = 0.78
     feed_length_mm: float = 2.20
     taper_width_mm: float = 1.60
@@ -79,6 +82,127 @@ def _poly_area_2d(pts: Sequence[tuple[float, float]]) -> float:
         x1, y1 = pts[(i + 1) % n]
         acc += x0 * y1 - x1 * y0
     return 0.5 * acc
+
+
+def _clip_poly_linear_halfplane(
+    poly: Sequence[tuple[float, float]],
+    *,
+    nx: float,
+    ny: float,
+    rhs: float,
+) -> list[tuple[float, float]]:
+    """Sutherland-Hodgman clip of a 2D polygon against nx * x + ny * y <= rhs."""
+    if len(poly) < 3:
+        return []
+    eps = 1e-9
+
+    def _eval(pt: tuple[float, float]) -> float:
+        return nx * pt[0] + ny * pt[1] - rhs
+
+    out: list[tuple[float, float]] = []
+    prev = poly[-1]
+    prev_val = _eval(prev)
+    prev_in = prev_val <= eps
+    for curr in poly:
+        curr_val = _eval(curr)
+        curr_in = curr_val <= eps
+        if curr_in:
+            if not prev_in:
+                denom = prev_val - curr_val
+                t = max(0.0, min(1.0, prev_val / denom)) if abs(denom) > 1e-12 else 0.0
+                out.append((prev[0] + t * (curr[0] - prev[0]), prev[1] + t * (curr[1] - prev[1])))
+            out.append(curr)
+        elif prev_in:
+            denom = prev_val - curr_val
+            t = max(0.0, min(1.0, prev_val / denom)) if abs(denom) > 1e-12 else 0.0
+            out.append((prev[0] + t * (curr[0] - prev[0]), prev[1] + t * (curr[1] - prev[1])))
+        prev = curr
+        prev_val = curr_val
+        prev_in = curr_in
+
+    cleaned: list[tuple[float, float]] = []
+    for pt in out:
+        if not cleaned or math.hypot(pt[0] - cleaned[-1][0], pt[1] - cleaned[-1][1]) > 1e-7:
+            cleaned.append(pt)
+    if len(cleaned) >= 2 and math.hypot(cleaned[0][0] - cleaned[-1][0], cleaned[0][1] - cleaned[-1][1]) <= 1e-7:
+        cleaned.pop()
+    return cleaned if len(cleaned) >= 3 else []
+
+
+def _clip_adjacent_siw_cavity_pads(
+    cavity_polys: list[tuple[tuple[float, float], ...]],
+    cavities: Sequence[tuple[float, float, float, float]],
+    shape: SiwShape3D,
+    pad_ext: float,
+) -> list[tuple[tuple[float, float], ...]]:
+    """Clip adjacent SIW cavity top copper pads along shared via-wall midlines (zero coplanar overlap!)."""
+    n_cavs = len(cavity_polys)
+    clipped = [list(poly) for poly in cavity_polys]
+    for i in range(n_cavs):
+        cxi, cyi, wi, li = cavities[i]
+        for j in range(i + 1, n_cavs):
+            cxj, cyj, wj, lj = cavities[j]
+            if shape == "rectangular":
+                hli_p, hwi_p = 0.5 * li + pad_ext, 0.5 * wi + pad_ext
+                hlj_p, hwj_p = 0.5 * lj + pad_ext, 0.5 * wj + pad_ext
+                if (
+                    min(cxi + hli_p, cxj + hlj_p) - max(cxi - hli_p, cxj - hlj_p) <= 1e-6
+                    or min(cyi + hwi_p, cyj + hwj_p) - max(cyi - hwi_p, cyj - hwj_p) <= 1e-6
+                ):
+                    continue
+                xi0, xi1 = cxi - 0.5 * li, cxi + 0.5 * li
+                yi0, yi1 = cyi - 0.5 * wi, cyi + 0.5 * wi
+                xj0, xj1 = cxj - 0.5 * lj, cxj + 0.5 * lj
+                yj0, yj1 = cyj - 0.5 * wj, cyj + 0.5 * wj
+                gap_x = max(xi0 - xj1, xj0 - xi1)
+                gap_y = max(yi0 - yj1, yj0 - yi1)
+                if gap_x >= -1e-4 and gap_y >= -1e-4:
+                    # Diagonal corner-only touch: chamfer cleanly along 45-deg corner bisector
+                    sx = 1.0 if cxj >= cxi else -1.0
+                    sy = 1.0 if cyj >= cyi else -1.0
+                    mx = 0.5 * ((xi1 + xj0) if sx > 0 else (xi0 + xj1))
+                    my = 0.5 * ((yi1 + yj0) if sy > 0 else (yi0 + yj1))
+                    inv_rt2 = 1.0 / math.sqrt(2.0)
+                    nx_c, ny_c = sx * inv_rt2, sy * inv_rt2
+                    rhs_c = nx_c * mx + ny_c * my
+                elif gap_x >= gap_y:
+                    sx = 1.0 if cxj >= cxi else -1.0
+                    x_mid = 0.5 * ((xi1 + xj0) if sx > 0 else (xi0 + xj1))
+                    nx_c, ny_c, rhs_c = sx, 0.0, sx * x_mid
+                else:
+                    sy = 1.0 if cyj >= cyi else -1.0
+                    y_mid = 0.5 * ((yi1 + yj0) if sy > 0 else (yi0 + yj1))
+                    nx_c, ny_c, rhs_c = 0.0, sy, sy * y_mid
+            else:
+                dx = cxj - cxi
+                dy = cyj - cyi
+                dist = math.hypot(dx, dy)
+                if dist <= 1e-6:
+                    continue
+                scale = (2.0 / math.sqrt(3.0)) if shape == "hexagonal" else 1.0
+                ri_p = scale * (0.5 * wi + pad_ext)
+                rj_p = scale * (0.5 * wj + pad_ext)
+                if dist >= ri_p + rj_p - 1e-6:
+                    continue
+                nx_c, ny_c = dx / dist, dy / dist
+                s_mid = 0.5 * (dist + 0.5 * wi - 0.5 * wj)
+                mx = cxi + s_mid * nx_c
+                my = cyi + s_mid * ny_c
+                rhs_c = nx_c * mx + ny_c * my
+
+            cand_i = _clip_poly_linear_halfplane(clipped[i], nx=nx_c, ny=ny_c, rhs=rhs_c)
+            cand_j = _clip_poly_linear_halfplane(clipped[j], nx=-nx_c, ny=-ny_c, rhs=-rhs_c)
+            if len(cand_i) >= 3 and abs(_poly_area_2d(cand_i)) > 1e-6:
+                clipped[i] = cand_i
+            if len(cand_j) >= 3 and abs(_poly_area_2d(cand_j)) > 1e-6:
+                clipped[j] = cand_j
+
+    out_polys: list[tuple[tuple[float, float], ...]] = []
+    for pts in clipped:
+        if _poly_area_2d(pts) < 0.0:
+            pts = list(reversed(pts))
+        out_polys.append(tuple(pts))
+    return out_polys
 
 
 def _clip_poly_halfplane(
@@ -219,6 +343,7 @@ def siw_params_from_synth(synth: Any, *, equivalent_wall_mode: bool = False) -> 
         if a.aperture_width_mm > 0.0
     )
     slots: list[tuple[float, float, float, float, float]] = []
+    slot_pairs: list[tuple[int, int]] = []
     for a in synth.apertures:
         if a.kind == "cross_slot" and a.slot_length_mm > 0.0 and a.slot_width_mm > 0.0:
             c1 = synth.cavities[a.i - 1]
@@ -234,6 +359,7 @@ def siw_params_from_synth(synth: Any, *, equivalent_wall_mode: bool = False) -> 
                 my = 0.5 * (c1.center_y_mm + c2.center_y_mm)
                 ang = math.degrees(math.atan2(c2.center_y_mm - c1.center_y_mm, c2.center_x_mm - c1.center_x_mm))
             slots.append((mx, my, a.slot_length_mm, a.slot_width_mm, ang))
+            slot_pairs.append((min(int(a.i), int(a.j)), max(int(a.i), int(a.j))))
 
     sub = synth.substrate
     fd = synth.feed
@@ -254,6 +380,7 @@ def siw_params_from_synth(synth: Any, *, equivalent_wall_mode: bool = False) -> 
         cavities=cavs,
         iris_apertures=irises,
         cross_slots=tuple(slots),
+        cross_slot_pairs=tuple(slot_pairs),
         feed_width_mm=float(fd.feed_width_mm),
         feed_length_mm=float(fd.feed_length_mm),
         taper_width_mm=float(fd.taper_width_mm),
@@ -448,6 +575,11 @@ def build_siw_filter_model(params: Siw3DParams) -> Filter3DModel:
             raw_vias.append((tx2, p2_throat[1] - dy2))
             raw_vias.append((tx2, p2_throat[1] + dy2))
 
+    # Clip adjacent top copper cavity pads along shared via-wall midlines so zero coplanar Z-fighting occurs
+    cavity_polys = _clip_adjacent_siw_cavity_pads(
+        cavity_polys, params.cavities, params.cavity_shape, pad_ext
+    )
+
     # Filter out vias inside any open iris/port window or inside an adjacent overlapping cavity's interior
     filtered_vias: list[tuple[float, float]] = []
     for vx, vy in raw_vias:
@@ -487,12 +619,28 @@ def build_siw_filter_model(params: Siw3DParams) -> Filter3DModel:
 
         for p_idx, (throat, sgn) in enumerate(((p1_throat, in_dir), (p2_throat, out_dir)), start=1):
             tx0, ty = throat
-            # Overlap taper slightly inward into cavity top copper so circular/hex edges merge seamlessly
-            in_ov = max(0.5 * d_via, 0.18 * (in_half_x if p_idx == 1 else out_half_x))
-            tx_in = tx0 - sgn * in_ov
             tx_taper_end = tx0 + sgn * tl
             tx_port_edge = x_board_min if sgn < 0 else x_board_max
             fl_eff = abs(tx_port_edge - tx_taper_end)
+            cav_ref = c_in if p_idx == 1 else c_out
+            r_in_ref = 0.5 * cav_ref[2]
+            if (
+                params.cavity_shape in ("rectangular", "hexagonal")
+                and tl > pad_ext + 0.15
+                and (
+                    params.cavity_shape == "rectangular"
+                    or 0.5 * tw <= (r_in_ref + pad_ext) / math.sqrt(3.0) + 1e-5
+                )
+            ):
+                # Butt-join taper flush against the flat outer edge of the top cavity pad (zero coplanar overlap!)
+                tx_in = tx0 + sgn * pad_ext
+            elif params.cavity_shape == "circular":
+                r_pad_c = r_in_ref + pad_ext
+                chord_x = math.sqrt(max(0.0, r_pad_c * r_pad_c - (0.5 * tw) ** 2))
+                tx_in = cav_ref[0] + sgn * chord_x
+            else:
+                in_ov = max(0.5 * d_via, 0.18 * (in_half_x if p_idx == 1 else out_half_x))
+                tx_in = tx0 - sgn * in_ov
             # Linear taper trapezoid connecting SIW throat (width tw) to feed strip (width fw)
             taper_poly = (
                 (tx_in, ty - 0.5 * tw),
@@ -679,7 +827,35 @@ def build_siw_filter_model(params: Siw3DParams) -> Filter3DModel:
         )
 
     # Top-metal capacitive cross-coupling slot visual air markers (zero overlap with cut copper, strictly material="air")
+    used_slot_ids: set[str] = set()
     for idx_s, (sx, sy, sl, sw, sang) in enumerate(params.cross_slots, start=1):
+        pair_ab: tuple[int, int] | None = None
+        if idx_s - 1 < len(params.cross_slot_pairs):
+            pa, pb = params.cross_slot_pairs[idx_s - 1]
+            if 1 <= int(pa) < int(pb) <= n:
+                pair_ab = (int(pa), int(pb))
+        if pair_ab is None and n >= 2:
+            scored_cavs: list[tuple[float, float, int]] = []
+            for c_idx, (ccx, ccy, cw_s, cl_s) in enumerate(params.cavities, start=1):
+                if params.cavity_shape == "rectangular":
+                    dx_b = max(0.0, abs(sx - ccx) - 0.5 * cl_s)
+                    dy_b = max(0.0, abs(sy - ccy) - 0.5 * cw_s)
+                    d_edge = math.hypot(dx_b, dy_b)
+                else:
+                    d_edge = abs(math.hypot(sx - ccx, sy - ccy) - 0.5 * cw_s)
+                scored_cavs.append((d_edge, math.hypot(sx - ccx, sy - ccy), c_idx))
+            scored_cavs.sort()
+            a_inf, b_inf = sorted((scored_cavs[0][2], scored_cavs[1][2]))
+            pair_ab = (a_inf, b_inf)
+        if pair_ab is not None:
+            cand_id = f"siw_cross_slot_{pair_ab[0]}_{pair_ab[1]}"
+            slot_pid = cand_id if cand_id not in used_slot_ids else f"{cand_id}_{idx_s}"
+            slot_label = f"SIW Capacitive Cross-Coupling Slot {pair_ab[0]}-{pair_ab[1]} ({sl:.2f}x{sw:.2f} mm)"
+        else:
+            slot_pid = f"siw_cross_slot_{idx_s}"
+            slot_label = f"SIW Capacitive Cross-Coupling Slot {idx_s} ({sl:.2f}x{sw:.2f} mm)"
+        used_slot_ids.add(slot_pid)
+
         rad = math.radians(sang)
         ca, sa = math.cos(rad), math.sin(rad)
         hl, hw = 0.5 * sl, 0.5 * sw
@@ -689,8 +865,8 @@ def build_siw_filter_model(params: Siw3DParams) -> Filter3DModel:
         )
         parts.append(
             _make_part(
-                part_id=f"siw_cross_slot_{idx_s}",
-                name=f"SIW Capacitive Cross-Coupling Slot {idx_s} ({sl:.2f}x{sw:.2f} mm)",
+                part_id=slot_pid,
+                name=slot_label,
                 category="iris_wall",
                 material="air",
                 color="#38bdf8",
@@ -807,6 +983,98 @@ def build_siw_filter_model(params: Siw3DParams) -> Filter3DModel:
                     primitives=via_prims,
                 )
             )
+
+    # Emit 3D CPWG edge-launch ground pads, mmWave signal-pin tapers, and plated stitching vias
+    if params.feed_type in ("microstrip_taper", "gcpw_taper"):
+        base_rf_boxes_siw: list[tuple[float, float, float, float]] = []
+        edge_launch_ports_siw: list[dict[str, Any]] = []
+        for part in parts:
+            if part.category not in ("copper_trace", "port"):
+                continue
+            for prim in part.primitives:
+                bb = _prim_xy_bounds(prim)
+                if bb is None:
+                    continue
+                base_rf_boxes_siw.append(bb)
+                if part.category == "port":
+                    px0, py0, px1, py1 = bb
+                    touches_left = abs(px0 - x_board_min) <= 0.25
+                    touches_right = abs(px1 - x_board_max) <= 0.25
+                    if touches_left or touches_right:
+                        edge_launch_ports_siw.append(
+                            {
+                                "part_id": part.id,
+                                "side": "left" if touches_left else "right",
+                                "x0": px0,
+                                "x1": px1,
+                                "yc": 0.5 * (py0 + py1),
+                                "w": max(0.05, py1 - py0),
+                                "len": max(0.1, px1 - px0),
+                            }
+                        )
+        cpwg_vias_seed = (
+            all_via_hits
+            if all_via_hits
+            else [(round(vx, 5), round(vy, 5), round(d_via, 5)) for vx, vy in (via_coords + gcpw_stitch_vias)]
+        )
+        cpwg_feat_siw = _collect_cpwg_launch_features(
+            bx0=x_board_min,
+            by0=y_board_min,
+            bx1=x_board_max,
+            by1=y_board_max,
+            rf_boxes=base_rf_boxes_siw,
+            edge_launch_ports=edge_launch_ports_siw,
+            existing_vias=cpwg_vias_seed,
+        )
+        for idx_tp, (_port_ref, wing_neg, wing_pos) in enumerate(cpwg_feat_siw["taper_wing_pairs"], start=1):
+            parts.append(
+                _make_part(
+                    part_id=f"cpwg_pin_taper_{idx_tp}",
+                    name=f"CPWG Signal Pin Taper {idx_tp}",
+                    category="copper_trace",
+                    material="copper",
+                    color="#f59e0b",
+                    primitives=[
+                        PolygonPrismPrimitive3D(points_xy=wing_neg, z_min=z_top0, z_max=z_top1, dxf_layer="COPPER_TOP"),
+                        PolygonPrismPrimitive3D(points_xy=wing_pos, z_min=z_top0, z_max=z_top1, dxf_layer="COPPER_TOP"),
+                    ],
+                )
+            )
+        for idx_gp, gpoly in enumerate(cpwg_feat_siw["ground_polys"], start=1):
+            parts.append(
+                _make_part(
+                    part_id=f"cpwg_gnd_pad_{idx_gp}",
+                    name=f"CPWG Launch Ground Pad {idx_gp}",
+                    category="copper_trace",
+                    material="copper",
+                    color="#b45309",
+                    primitives=[
+                        PolygonPrismPrimitive3D(points_xy=gpoly, z_min=z_top0, z_max=z_top1, dxf_layer="COPPER_TOP"),
+                    ],
+                )
+            )
+        if not params.equivalent_wall_mode:
+            for idx_sv, (svx, svy, svd) in enumerate(cpwg_feat_siw["cpwg_vias"], start=1):
+                parts.append(
+                    _make_part(
+                        part_id=f"cpwg_stitch_via_{idx_sv}",
+                        name=f"CPWG Stitching Via {idx_sv} (D={svd:.2f} mm)",
+                        category="via",
+                        material="copper",
+                        color="#e5e7eb",
+                        primitives=[
+                            CylinderPrimitive3D(
+                                center_start=(svx, svy, -cu_t),
+                                axis="z",
+                                length=sub_h + 2.0 * cu_t,
+                                radius=0.5 * svd,
+                                segments=16,
+                                dxf_layer="TUNING_SCREWS",
+                                dxf_emit=True,
+                            )
+                        ],
+                    )
+                )
 
     bbox = _compute_model_bbox(parts)
     return Filter3DModel(

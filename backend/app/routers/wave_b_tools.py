@@ -29,6 +29,7 @@ router = APIRouter(tags=["wave-b-tools"])
 
 class StopbandSpecItem(StrictBaseModel):
     freq_mhz: FiniteFloat = Field(gt=0.0, le=5e5)
+    freq_end_mhz: FiniteFloat | None = Field(default=None, gt=0.0, le=5e5)
     min_atten_db: FiniteFloat = Field(gt=0.0, le=140.0)
 
 
@@ -79,7 +80,11 @@ def api_recommend_spec(req: SpecWizardRequest) -> ApiEnvelope[dict]:
     t0 = time.perf_counter()
     try:
         constraints = [
-            StopbandConstraint(freq_mhz=item.freq_mhz, min_atten_db=item.min_atten_db)
+            StopbandConstraint(
+                freq_mhz=item.freq_mhz,
+                min_atten_db=item.min_atten_db,
+                freq_end_mhz=item.freq_end_mhz,
+            )
             for item in req.stopband_specs
         ]
         res = recommend_filter_spec(
@@ -212,7 +217,38 @@ def api_opensource_em_launch(req: OpensourceEmLaunchRequest) -> ApiEnvelope[dict
                     if resolved_geom.get("port_stub_length_mm") is not None
                     else wg_res["port_stub_length_mm"]
                 ),
+                "layout": str(resolved_geom.get("layout") or wg_res.get("layout") or "inline"),
+                "cross_iris": (
+                    resolved_geom.get("cross_iris")
+                    if resolved_geom.get("cross_iris") is not None
+                    else wg_res.get("cross_iris")
+                ),
+                "negative_cross_pairs": (
+                    resolved_geom.get("negative_cross_pairs")
+                    if resolved_geom.get("negative_cross_pairs") is not None
+                    else wg_res.get("negative_cross_pairs")
+                ),
             }
+        elif (
+            resolved_geom is not None
+            and req.filter_kind in ("coaxial_cavity", "dielectric_resonator", "bandstop_notch")
+            and (
+                (req.filter_kind == "coaxial_cavity" and not resolved_geom.get("rod_lengths_mm") and resolved_geom.get("matrix") is not None)
+                or (req.filter_kind == "dielectric_resonator" and not resolved_geom.get("puck_diameter_mm") and resolved_geom.get("matrix") is not None)
+                or (req.filter_kind == "bandstop_notch" and not resolved_geom.get("prototype_g_values"))
+            )
+        ):
+            from app.schemas import Geometry3DRequest
+            from app.services.geometry_resolver import resolve_geometry_payload
+
+            params = {k: v for k, v in resolved_geom.items() if k in Geometry3DRequest.model_fields}
+            params.update(
+                filter_kind=req.filter_kind,
+                center_freq_mhz=req.center_freq_mhz,
+                bandwidth_mhz=req.bandwidth_mhz,
+            )
+            params.setdefault("housing_material", resolved_geom.get("material", "silver"))
+            resolved_geom.update(resolve_geometry_payload(Geometry3DRequest.model_validate(params)))
         elif (
             resolved_geom is not None
             and req.filter_kind in ("microstrip_stepped_lpf", "microstrip_radial_stub", "microstrip_spiral_lc")
