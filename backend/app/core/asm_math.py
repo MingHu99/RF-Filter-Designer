@@ -657,6 +657,24 @@ def extract_asm_coupling_matrix_adaptive(
         disp_r = float(disp.get("dispersive_rmse", std_r))
         if std_r > 1e-9 and disp_r < 0.82 * std_r:
             m0 = np.asarray(disp["m0_matrix"], dtype=np.float64)
+            ms_raw = np.asarray(disp.get("m_slope_matrix", np.zeros_like(m0)), dtype=np.float64)
+            if (
+                m0.shape != eff_matrix.shape
+                or ms_raw.shape != m0.shape
+                or not np.isfinite(m0).all()
+                or not np.isfinite(ms_raw).all()
+                or not np.allclose(ms_raw, ms_raw.T)
+                or np.linalg.eigvalsh(ms_raw[1:-1, 1:-1])[0] <= -1.0
+            ):
+                # The resonator frequency coefficient I + M' must be
+                # positive definite for a passive, stable pole expansion.
+                return cme, eff_matrix, meta
+            res_ph = disp.get("residual_port_phase")
+            if res_ph is not None and not np.isfinite(res_ph).all():
+                return cme, eff_matrix, meta
+            fitted_q = disp.get("estimated_unloaded_q")
+            if fitted_q is not None and (not math.isfinite(float(fitted_q)) or float(fitted_q) <= 0.0):
+                return cme, eff_matrix, meta
             m_ref = np.asarray(target_matrix.matrix, dtype=np.float64)
             m0_aligned, load_sign = align_signs_to_reference(m0, m_ref, allow_load_flip=True)
 
@@ -675,7 +693,6 @@ def extract_asm_coupling_matrix_adaptive(
             if (not sign_flipped) and float(np.linalg.norm(m0_aligned - eff_matrix)) < norm_limit:
                 # Reconstruct exact diagonal sign gauge D (m0_aligned = D @ m0 @ D) via BFS
                 # so even near-zero m0 edges receive the exact consistent sign in m_slope_matrix.
-                ms_raw = np.asarray(disp.get("m_slope_matrix", np.zeros_like(m0)), dtype=np.float64)
                 d_sign = np.ones(n2, dtype=np.float64)
                 d_sign[n2 - 1] = float(load_sign)
                 visited = [False] * n2
@@ -697,21 +714,22 @@ def extract_asm_coupling_matrix_adaptive(
                 meta["eff_rmse"] = disp_r
                 meta["disp_improvement_pct"] = float(disp.get("rmse_improvement_pct", 0.0))
                 meta["m_slope_matrix"] = ms_aligned
-                res_ph = disp.get("residual_port_phase")
                 dp1 = dt1 = dp2 = dt2 = 0.0
                 if isinstance(res_ph, (list, tuple)) and len(res_ph) >= 2:
                     dp1, dt1 = float(res_ph[0]), float(res_ph[1])
                     if len(res_ph) >= 4:
                         dp2, dt2 = float(res_ph[2]), float(res_ph[3])
-                    w_cme = bandpass_to_lowpass_omega(cme.freq_mhz, center_freq_mhz, bandwidth_mhz)
+                    # The dispersive TRF residual delay is referenced to
+                    # linear physical frequency, independently of base CME.
+                    u_cme = 2.0 * (cme.freq_mhz - center_freq_mhz) / bandwidth_mhz
                     meta["deembedded_s11"] = np.asarray(cme.deembedded_s11, dtype=np.complex128) * np.exp(
-                        -2j * (dp1 + dt1 * w_cme)
+                        -2j * (dp1 + dt1 * u_cme)
                     )
                 if load_sign < 0:
                     dp2 += math.pi
                 meta["residual_port_phase"] = (dp1, dt1, dp2, dt2)
-                if disp.get("estimated_unloaded_q") is not None:
-                    meta["unloaded_q"] = float(disp["estimated_unloaded_q"])
+                if fitted_q is not None:
+                    meta["unloaded_q"] = float(fitted_q)
     except Exception:
         pass
 

@@ -280,6 +280,29 @@ export const SpecPanel = memo(function SpecPanel({
     )
   }, [spec.filter_type, spec.center_freq_mhz, spec.bandwidth_mhz])
 
+  // Auto-synthesize whenever spec or pre-distortion becomes stale (order/topology/TZ/spec edits)
+  // so the user immediately sees the new curve without clicking a confirmation banner.
+  const synthAutoSpecKey = useMemo(
+    () => JSON.stringify({ spec, predistortQu }),
+    [spec, predistortQu],
+  )
+  useEffect(() => {
+    if (!staleStages.synth) return
+    if (spec.topology === 'custom') return
+    if (validateSynthSpecPreflight(spec) !== null) return
+    const timer = window.setTimeout(() => {
+      const latest = useFilterStore.getState()
+      if (
+        latest.staleStages.synth &&
+        latest.spec.topology !== 'custom' &&
+        validateSynthSpecPreflight(latest.spec) === null
+      ) {
+        void latest.synthesize()
+      }
+    }, 160)
+    return () => window.clearTimeout(timer)
+  }, [staleStages.synth, synthAutoSpecKey, spec])
+
   const startEditMask = (
     m: (typeof masks)[number],
     focusField: 'param' | 'start' | 'limit' = 'start',

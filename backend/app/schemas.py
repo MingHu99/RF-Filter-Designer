@@ -1650,6 +1650,28 @@ class SensitivityTornadoRequest(StrictBaseModel):
         return _validate_unloaded_q_field(v)
 
 
+class LocalSensitivityRequest(StrictBaseModel):
+    """Request payload for POST /api/v1/analyze/local-sensitivity."""
+
+    matrix: list[list[float]]
+    freq_mhz: FiniteFloat = Field(..., ge=0.0, le=1e9)
+    filter_type: Literal["bandpass", "lowpass"] = "bandpass"
+    center_freq_mhz: FiniteFloat = Field(default=2400.0, ge=1e-6, le=1e9)
+    bandwidth_mhz: FiniteFloat = Field(default=100.0, ge=1e-6, le=1e9)
+    unloaded_q: float | list[float] | None = None
+    target_param: Literal["s11", "s21"] = "s11"
+
+    @field_validator("matrix")
+    @classmethod
+    def _check_matrix(cls, v: list[list[float]]) -> list[list[float]]:
+        return _validate_matrix_field(v)
+
+    @field_validator("unloaded_q")
+    @classmethod
+    def _check_unloaded_q(cls, v: float | list[float] | None) -> float | list[float] | None:
+        return _validate_unloaded_q_field(v)
+
+
 class ParametricSweepRequest(StrictBaseModel):
     """Request payload for POST /api/v1/analyze/sweep."""
 

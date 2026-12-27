@@ -807,8 +807,8 @@ export function Stage2CouplingIrisSubTab(props: Stage2CouplingIrisSubTabProps) {
             {isOpenChannel ? '贯通槽道杆间距（点击预览双腔 3D）' : '耦合窗参数（点击预览双腔 3D）'}
           </span>
         </div>
-        <div className="max-h-[250px] overflow-y-auto rounded border border-[var(--ln)] bg-[var(--s2)]">
-          <table className="w-full text-left font-mono text-[10.5px] tabular-nums">
+        <div className="max-h-[250px] overflow-auto rounded border border-[var(--ln)] bg-[var(--s2)]">
+          <table className="w-full min-w-[300px] text-left font-mono text-[10px] tabular-nums">
             <thead className="border-b border-[var(--ln)] bg-[var(--s2)] text-[var(--t2)]">
               <tr>
                 <th className="px-1.5 py-1">耦合对</th>

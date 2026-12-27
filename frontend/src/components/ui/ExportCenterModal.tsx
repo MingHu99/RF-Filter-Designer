@@ -872,7 +872,7 @@ export function ExportCenterModal() {
                   {hasSpecialtyFamilyDesign && (
                     <div>
                       检测到已生成的扩展结构族（{specialtyFamilyNames.join(' / ')}）：
-                      其独立 3D STEP 模型与开源全波 EM 求解包请在「② 物理与3D结构 → 非同轴尺寸工作台」底部扩展卡片中单独导出。
+                      其独立 3D STEP 模型与开源全波 EM 求解包请在「② 物理与3D结构 → 波导/介质/带阻」底部扩展特种工艺族卡片中单独导出。
                     </div>
                   )}
                 </div>
@@ -892,7 +892,11 @@ export function ExportCenterModal() {
                     type="button"
                     onClick={() => {
                       setOpen(false)
-                      setActiveTab('dimension')
+                      const st = useFilterStore.getState()
+                      st.setDimensionFormat('waveguide')
+                      st.setActiveTab('dimension')
+                      st.setActiveStage('em')
+                      setTimeout(() => window.dispatchEvent(new CustomEvent('rf-open-p2-families')), 60)
                     }}
                     className="rf-btn sm acc"
                   >

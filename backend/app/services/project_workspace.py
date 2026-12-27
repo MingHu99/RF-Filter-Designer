@@ -842,7 +842,7 @@ def _compute_passband_rl_il(
 
 
 def _extract_revision_metrics(rev_dir: Path) -> dict[str, Any]:
-    """Extract normalized S11/S21 curves, RL/IL KPIs, and key geometry scalars from a revision folder."""
+    """Extract normalized S11/S21 curves, engineering KPIs, and geometry scalars from a revision folder."""
     struct_dir = rev_dir / "structure"
     data_dir = rev_dir / "data"
     spec_doc = _read_json_dict_safe(struct_dir / "spec.json", allow_corrupt=True)
@@ -851,6 +851,7 @@ def _extract_revision_metrics(rev_dir: Path) -> dict[str, Any]:
     synth_doc = _read_json_dict_safe(data_dir / "synthesis.json", allow_corrupt=True)
     em_doc = _read_json_dict_safe(data_dir / "em_sim.json", allow_corrupt=True)
     bench_doc = _read_json_dict_safe(data_dir / "bench_cat_cme.json", allow_corrupt=True)
+    rel_doc = _read_json_dict_safe(data_dir / "reliability.json", allow_corrupt=True)
 
     em_sm = em_doc.get("em_space_mapping") if isinstance(em_doc.get("em_space_mapping"), dict) else {}
     pl_asm = em_doc.get("planar_asm_converged") if isinstance(em_doc.get("planar_asm_converged"), dict) else {}
@@ -970,12 +971,133 @@ def _extract_revision_metrics(rev_dir: Path) -> dict[str, Any]:
         if raw_il is None:
             raw_il = calc_il
 
+    # --- Extended multi-revision comparison KPIs ---
+    gd_ripple_ns: float | None = None
+    stopband_rej_db: float | None = None
+    f0_v = spec_obj.get("center_freq_mhz")
+    bw_v = spec_obj.get("bandwidth_mhz")
+    is_lpf = str(spec_obj.get("filter_type") or "").lower() == "lowpass"
+    if isinstance(bw_v, (int, float)) and float(bw_v) > 0:
+        from app.core.band_metrics import bandpass_edges_mhz
+
+        if is_lpf:
+            pb_lo, pb_hi = 0.0, float(bw_v)
+            sb_lo, sb_hi = -1.0, float(bw_v) * 1.8
+        elif isinstance(f0_v, (int, float)) and float(f0_v) > 0:
+            pb_lo, pb_hi = bandpass_edges_mhz(float(f0_v), float(bw_v), edge_omega=1.0)
+            sb_lo, sb_hi = bandpass_edges_mhz(float(f0_v), float(bw_v), edge_omega=1.8)
+        else:
+            pb_lo = pb_hi = sb_lo = sb_hi = -1.0
+
+        if pb_hi > pb_lo >= 0.0:
+            # Group delay ripple inside passband (from synthesis response if aligned)
+            r_freq = resp.get("freq_mhz")
+            r_gd = resp.get("group_delay_ns")
+            if (
+                isinstance(r_freq, list)
+                and isinstance(r_gd, list)
+                and len(r_freq) >= 2
+                and len(r_freq) == len(r_gd)
+            ):
+                tol_gd = max(1e-6, 1e-9 * max(abs(pb_hi), 1.0))
+                pb_gds = [
+                    float(g)
+                    for f_i, g in zip(r_freq, r_gd, strict=True)
+                    if isinstance(f_i, (int, float))
+                    and isinstance(g, (int, float))
+                    and (pb_lo - tol_gd) <= float(f_i) <= (pb_hi + tol_gd)
+                ]
+                if len(pb_gds) >= 2:
+                    gd_ripple_ns = round(float(max(pb_gds) - min(pb_gds)), 3)
+
+            # Worst-case stopband rejection outside |Omega| >= 1.8
+            if len(freq_mhz) >= 2 and len(freq_mhz) == len(s21_db):
+                sb_s21 = [
+                    float(v)
+                    for f_i, v in zip(freq_mhz, s21_db, strict=True)
+                    if (f_i >= sb_hi) or (not is_lpf and sb_lo > 0.0 and f_i <= sb_lo)
+                ]
+                if sb_s21:
+                    stopband_rej_db = round(float(-max(sb_s21)), 2)
+
+    # 3D envelope volume (cm^3) from saved scene bounding box
+    envelope_size_mm: list[float] | None = None
+    volume_cm3: float | None = None
+    scene_obj = em_doc.get("em_scene_data")
+    if isinstance(scene_obj, dict):
+        bbox = scene_obj.get("bounding_box_mm")
+        if isinstance(bbox, dict) and isinstance(bbox.get("size"), list) and len(bbox["size"]) == 3:
+            try:
+                sz = [round(float(x), 2) for x in bbox["size"]]
+                if all(v > 0.0 for v in sz):
+                    envelope_size_mm = sz
+                    volume_cm3 = round((sz[0] * sz[1] * sz[2]) / 1000.0, 2)
+            except (TypeError, ValueError):
+                pass
+
+    # Minimum positive coupling gap / iris width (key manufacturability feature)
+    feature_candidates: list[float] = []
+    for k_feat, v_feat in geom_flat.items():
+        if v_feat <= 1e-4:
+            continue
+        k_low = k_feat.lower()
+        if (
+            k_low.startswith(("iris_w", "gap", "ovr_w", "cpl_dim"))
+            or "gap" in k_low
+            or "iris_w" in k_low
+            or "cross_w" in k_low
+        ):
+            feature_candidates.append(float(v_feat))
+    min_feature_mm = round(min(feature_candidates), 3) if feature_candidates else None
+
+    # Yield (%) from CNC tolerance, Monte Carlo, or PCB reliability
+    yield_pct: float | None = None
+    cnc_obj = em_doc.get("em_cnc_tol")
+    mc_obj = rel_doc.get("monte_carlo")
+    pcb_rel = rel_doc.get("pcb_reliability")
+    for src_obj, keys in (
+        (cnc_obj, ("pass_rate_pct", "yield_pct")),
+        (mc_obj, ("yield_pct", "pass_rate_pct")),
+        (pcb_rel, ("yield_pct", "pass_rate_pct")),
+    ):
+        if yield_pct is not None:
+            break
+        if isinstance(src_obj, dict):
+            for yk in keys:
+                yv = src_obj.get(yk)
+                if isinstance(yv, (int, float)) and not isinstance(yv, bool):
+                    yield_pct = round(float(yv), 2)
+                    break
+
+    # EM / ASM iteration count
+    em_iterations: int | None = None
+    coax_asm = em_doc.get("coax_auto_asm_summary")
+    if isinstance(em_sm.get("iterations_used"), int):
+        em_iterations = int(em_sm["iterations_used"])
+    elif isinstance(em_sm.get("history"), list) and len(em_sm["history"]) > 0:
+        em_iterations = len(em_sm["history"])
+    elif isinstance(coax_asm, dict) and isinstance(coax_asm.get("iterations"), int):
+        em_iterations = int(coax_asm["iterations"])
+    elif isinstance(pl_asm.get("iterations"), int):
+        em_iterations = int(pl_asm["iterations"])
+
     return {
         "spec": spec_obj,
         "filter_kind": filter_kind,
+        "topology": str(spec_obj.get("topology") or ""),
+        "order": int(spec_obj["order"]) if isinstance(spec_obj.get("order"), int) else None,
+        "center_freq_mhz": round(float(f0_v), 3) if isinstance(f0_v, (int, float)) else None,
+        "bandwidth_mhz": round(float(bw_v), 3) if isinstance(bw_v, (int, float)) else None,
         "converged": bool(em_sm.get("converged", False)) or _pl_asm_converged(pl_asm),
         "final_rl_db": round(float(raw_rl), 3) if isinstance(raw_rl, (int, float)) else None,
         "final_il_db": round(float(raw_il), 3) if isinstance(raw_il, (int, float)) else None,
+        "gd_ripple_ns": gd_ripple_ns,
+        "stopband_rej_db": stopband_rej_db,
+        "envelope_size_mm": envelope_size_mm,
+        "volume_cm3": volume_cm3,
+        "min_feature_mm": min_feature_mm,
+        "yield_pct": yield_pct,
+        "em_iterations": em_iterations,
         "freq_mhz": freq_mhz,
         "s11_db": s11_db,
         "s21_db": s21_db,
@@ -1029,6 +1151,92 @@ def diff_project_revisions(project_id: str, rev_a: str, rev_b: str) -> dict[str,
         "delta_il_db": round(float(il_b) - float(il_a), 3) if (il_a is not None and il_b is not None) else None,
         "changed_count": sum(1 for r in param_diffs if r["changed"]),
         "param_diffs": param_diffs,
+    }
+
+
+def compare_project_revisions(project_id: str, rev_tags: list[str]) -> dict[str, Any]:
+    """Compare 2 to 4 immutable revisions side-by-side across RF, CAD, DFM, yield, and EM KPIs."""
+    pid = sanitize_project_id(project_id, strict=True)
+    unique_tags: list[str] = []
+    seen: set[str] = set()
+    for raw in rev_tags:
+        tag = (raw or "").strip()
+        if tag and tag not in seen:
+            seen.add(tag)
+            unique_tags.append(tag)
+    if len(unique_tags) < 2 or len(unique_tags) > 4:
+        raise ValueError(f"Multi-revision comparison requires 2 to 4 distinct revision tags, got {len(unique_tags)}.")
+
+    with _get_project_lock(pid):
+        revs = [_load_project_revision_locked(pid, tag) for tag in unique_tags]
+
+    # Identify winning revision tag per KPI (higher or lower is better)
+    metric_directions: tuple[tuple[str, bool], ...] = (
+        ("final_rl_db", True),
+        ("final_il_db", False),
+        ("gd_ripple_ns", False),
+        ("stopband_rej_db", True),
+        ("volume_cm3", False),
+        ("min_feature_mm", True),
+        ("yield_pct", True),
+        ("em_iterations", False),
+    )
+    best_by_metric: dict[str, str | None] = {}
+    for metric_key, higher_is_better in metric_directions:
+        scored: list[tuple[float, str]] = []
+        for r in revs:
+            val = r.get(metric_key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                scored.append((float(val), str(r["revision_tag"])))
+        if len(scored) >= 2:
+            vals = [v for v, _ in scored]
+            if max(vals) - min(vals) > 1e-6:
+                best_pair = max(scored, key=lambda t: t[0]) if higher_is_better else min(scored, key=lambda t: t[0])
+                best_by_metric[metric_key] = best_pair[1]
+            else:
+                best_by_metric[metric_key] = None
+        else:
+            best_by_metric[metric_key] = None
+
+    # Build union parameter matrix across all selected revisions
+    all_keys = sorted({k for r in revs for k in (r.get("geometry_vars_mm") or {}).keys()})
+    param_matrix: list[dict[str, Any]] = []
+    for k in all_keys:
+        values: dict[str, float | None] = {}
+        present_vals: list[float] = []
+        for r in revs:
+            tag = str(r["revision_tag"])
+            v = (r.get("geometry_vars_mm") or {}).get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                fv = float(v)
+                values[tag] = fv
+                present_vals.append(fv)
+            else:
+                values[tag] = None
+        spread = round(max(present_vals) - min(present_vals), 4) if len(present_vals) >= 2 else None
+        changed = (len(present_vals) != len(revs)) or (spread is not None and spread > 1e-4)
+        param_matrix.append(
+            {
+                "param": k,
+                "values": values,
+                "spread": spread,
+                "changed": changed,
+            }
+        )
+    param_matrix.sort(
+        key=lambda row: (
+            not row["changed"],
+            -(row["spread"] if row["spread"] is not None else float("inf")),
+            row["param"],
+        )
+    )
+
+    return {
+        "project_id": pid,
+        "revisions": revs,
+        "best_by_metric": best_by_metric,
+        "changed_count": sum(1 for row in param_matrix if row["changed"]),
+        "param_matrix": param_matrix,
     }
 
 

@@ -64,870 +64,86 @@ from bridge_em.hfss_storage import (
     write_json_atomic,
 )
 
-
-@dataclass
-class AsmVarSpec:
-    """Single optimization variable mapped cleanly to HFSS variable name(s) and coarse matrix entry."""
-
-    name: str
-    hfss_vars: tuple[str, ...]
-    kind: str  # rod | screw | iris_screw | tap | iris_w | cross_pen | cross_w
-    index: tuple[int, ...]
-    lo: float
-    hi: float
-    max_step: float
-    init_val: float
-    init_diag_sens: float
-
-
-def _format_metric_screw_tag(diam_mm: float) -> str:
-    for d_std, label in (
-        (4.0, "M4"),
-        (3.0, "M3"),
-        (2.5, "M2.5"),
-        (2.0, "M2"),
-        (1.6, "M1.6"),
-        (1.2, "M1.2"),
-        (1.0, "M1.0"),
-        (0.8, "M0.8"),
-    ):
-        if abs(float(diam_mm) - d_std) <= 0.03:
-            return label
-    return f"Ø{float(diam_mm):.2g}mm"
+from app.services.hfss_auto_asm_eval import (
+    _estimate_oof_resonance_mhz,
+    _evaluate_s2p_metrics,
+    _load_and_group_adjoint_derivatives,
+    _reconstruct_design_dict,
+)
+from app.services.hfss_auto_asm_plan import (
+    AsmVarSpec,
+    _format_metric_screw_tag,
+    _format_screw_summary,
+    build_asm_variable_plan,
+    extract_coarse_vector,
+    solve_scaled_lm_step,
+    update_scaled_broyden,
+)
+from app.services.hfss_auto_asm_state import AutoAsmJobState
 
 
-def _format_screw_summary(diams: list[float]) -> str:
-    seen: list[str] = []
-    for d in diams:
-        tag = _format_metric_screw_tag(d)
-        if tag not in seen:
-            seen.append(tag)
-    return "/".join(seen) if seen else "M3"
-
-
-def build_asm_variable_plan(
-    *,
-    order: int,
-    cavity_w: float,
-    cavity_h: float,
-    rod_d: float,
-    hat_d: float | None,
-    post_style: str,
-    rod_lengths: list[float],
-    screw_depths: list[float],
-    iris_widths: list[float],
-    iris_screw_depths: list[float] | None = None,
-    iris_heights: list[float] | None = None,
-    tap_heights: tuple[float, float],
-    cross_pairs: list[tuple[int, int]],
-    cross_style: str,
-    cross_widths: dict[tuple[int, int], float],
-    cross_pens: dict[tuple[int, int], float],
-    mode: str,
-    half_symmetry: bool,
-    include_iris_heights: bool = False,
-    active_cross_probe_pairs: set[tuple[int, int]] | None = None,
-    active_cross_iris_pairs: set[tuple[int, int]] | None = None,
-    active_main_iris_slots: set[int] | None = None,
-    negative_pairs: set[tuple[int, int]] | None = None,
-    escalated_iris_indices: set[int] | None = None,
-    tuning_screw_diameters: list[float] | None = None,
-    iris_screw_diameters: list[float] | None = None,
-    channel_mode: str = "iris_septum",
-    post_spacings: list[float] | None = None,
-    hfss_has_both_sides: bool = False,
-    center_freq_mhz: float | None = None,
-    bandwidth_mhz: float | None = None,
-    top_diel_enabled: bool = False,
-    top_diel_thickness_mm: float = 0.0,
-    top_diel_id_mm: float | None = None,
-) -> list[AsmVarSpec]:
-    """Construct a fixed-dimension variable plan for Scaled-LM Broyden Auto-ASM."""
-    n = order
-    vars_plan: list[AsmVarSpec] = []
-    n_res = (n + 1) // 2 if half_symmetry else n
-    n_iris = n // 2 if half_symmetry else (n - 1)
-    pair_both = bool(half_symmetry and hfss_has_both_sides)
-
-    def _pair_res_vars(prefix: str, idx: int) -> tuple[str, ...]:
-        v_l = f"{prefix}{idx + 1}"
-        if pair_both:
-            m_i = n - 1 - idx
-            if m_i != idx:
-                return (v_l, f"{prefix}{m_i + 1}")
-        return (v_l,)
-
-    def _pair_iris_vars(prefix: str, idx: int) -> tuple[str, ...]:
-        v_l = f"{prefix}{idx + 1}_{idx + 2}"
-        if pair_both:
-            m_i = n - 2 - idx
-            if m_i != idx:
-                return (v_l, f"{prefix}{m_i + 1}_{m_i + 2}")
-        return (v_l,)
-    iris_sc_list = (
-        list(iris_screw_depths)
-        if iris_screw_depths is not None and len(iris_screw_depths) == n - 1
-        else [0.0] * (n - 1)
-    )
-    t_diam_list = (
-        [float(v) for v in tuning_screw_diameters]
-        if tuning_screw_diameters is not None and len(tuning_screw_diameters) == n
-        else [3.0] * n
-    )
-    ir_diam_list = (
-        [float(v) for v in iris_screw_diameters]
-        if iris_screw_diameters is not None and len(iris_screw_diameters) == n - 1
-        else [3.0] * (n - 1)
-    )
-
-    is_mmw = cavity_w < 5.0 or cavity_h < 5.0
-    td_active = bool(top_diel_enabled) and float(top_diel_thickness_mm) > 0.0 and post_style == "straight_rod"
-    td_t = float(top_diel_thickness_mm) if td_active else 0.0
-    td_id = float(top_diel_id_mm) if (td_active and top_diel_id_mm is not None) else 0.0
-    td_rad_clr = 0.08 if is_mmw else 0.15
-    td_min_air = 0.08 if is_mmw else 0.12
-
-    if mode == "screw_tune":
-        # Jointly tune resonator frequency screws (M_ii) AND per-iris top-lid coupling screws (M_{i,i+1})
-        sd_clr = 0.12 if is_mmw else 0.35
-        sd_lo = 0.02 if is_mmw else 0.05
-        for i in range(n_res):
-            rl = rod_lengths[i]
-            narrow_td_bore = td_active and (td_id < t_diam_list[i] + 2.0 * td_rad_clr)
-            if narrow_td_bore:
-                # Solid disk or narrow-bore ceramic ring: screw must stop above ceramic top face!
-                max_sd = max(sd_lo, cavity_h - rl - td_t - max(0.08, sd_clr))
-            else:
-                max_sd = max(sd_lo + 0.08, cavity_h - rl - sd_clr)
-            t_scale = float(np.clip((t_diam_list[i] / 3.0) ** 1.6, 0.12, 2.2))
-            sd_step = (
-                round(min(0.18, max(0.04, 0.25 * max_sd)), 4)
-                if is_mmw
-                else round(float(np.clip(0.6 / math.sqrt(t_scale), 0.4, 1.2)), 4)
-            )
-            eff_gap_base = cavity_h - float(rod_lengths[i]) - (td_t if narrow_td_bore else 0.0)
-            gap_i = max(0.25, eff_gap_base - float(screw_depths[i]))
-            fbw_sc = (
-                float(np.clip(float(bandwidth_mhz) / max(float(center_freq_mhz), 1.0), 0.004, 0.4))
-                if (center_freq_mhz and bandwidth_mhz and center_freq_mhz > 0 and bandwidth_mhz > 0)
-                else 0.04
-            )
-            # Physics scaling: df/d_screw scales with (d/3)^1.6 / gap^0.6, dM/d_screw = (2/BW)*df/d_screw
-            screw_sens = round(
-                float(np.clip(1.8 * t_scale * (0.04 / fbw_sc) * ((3.0 / gap_i) ** 0.5), 0.4, 60.0)),
-                4,
-            )
-            vars_plan.append(
-                AsmVarSpec(
-                    name=f"screw_depth_{i + 1}",
-                    hfss_vars=_pair_res_vars("screw_depth_", i),
-                    kind="screw",
-                    index=(i,),
-                    lo=sd_lo,
-                    hi=max_sd,
-                    max_step=sd_step,
-                    init_val=max(sd_lo, min(max_sd, float(screw_depths[i]))),
-                    init_diag_sens=screw_sens,
-                )
-            )
-        max_iris_sc = max(0.25, cavity_h - (0.25 if is_mmw else 1.5))
-        neg_set_plan = negative_pairs or set()
-        if channel_mode != "open_channel":
-            for i in range(n_iris):
-                if float(iris_widths[i]) <= 1e-6:
-                    continue
-                if active_main_iris_slots is not None and i not in active_main_iris_slots:
-                    continue
-                ir_scale = float(np.clip((ir_diam_list[i] / 3.0) ** 1.5, 0.12, 2.2))
-                ir_step = (
-                    round(min(0.25, max(0.06, 0.25 * max_iris_sc)), 4)
-                    if is_mmw
-                    else round(float(np.clip(1.2 / math.sqrt(ir_scale), 0.8, 2.4)), 4)
-                )
-                sgn_ir = -1.0 if (i, i + 1) in neg_set_plan else 1.0
-                vars_plan.append(
-                    AsmVarSpec(
-                        name=f"iris_screw_{i + 1}_{i + 2}",
-                        hfss_vars=_pair_iris_vars("iris_screw_", i),
-                        kind="iris_screw",
-                        index=(i,),
-                        lo=sd_lo,
-                        hi=max_iris_sc,
-                        max_step=ir_step,
-                        init_val=max(0.08 if is_mmw else 0.25, min(max_iris_sc, float(iris_sc_list[i]))),
-                        init_diag_sens=round(sgn_ir * 0.09 * ir_scale, 4),  # scaled by (d/3.0)^1.5 for M0.8..M4
-                    )
-                )
-        return vars_plan
-
-    # design_screwless mode (3-axis CNC full-height slots): rods + taps + iris_w + cross_pen/w
-    fbw_est = (
-        float(np.clip(float(bandwidth_mhz) / max(float(center_freq_mhz), 1.0), 0.005, 0.5))
-        if (center_freq_mhz and bandwidth_mhz and center_freq_mhz > 0 and bandwidth_mhz > 0)
-        else None
-    )
-    for i in range(n_res):
-        sd = screw_depths[i]
-        rl_i = max(0.25, float(rod_lengths[i]))
-        rod_lo = max(0.30, 0.25 * cavity_h) if cavity_h < 5.0 else max(2.0, 0.25 * cavity_h)
-        rod_clr = 0.12 if cavity_h < 5.0 else 0.5
-        if td_active:
-            narrow_td_bore = td_id < t_diam_list[i] + 2.0 * td_rad_clr
-            td_lid_lim = cavity_h - td_t - max(td_min_air, (sd + rod_clr) if (narrow_td_bore and sd > 0.005) else td_min_air)
-            screw_lim = cavity_h - sd - rod_clr
-            raw_rod_hi = min(screw_lim, td_lid_lim)
-            rod_lo = min(rod_lo, max(0.25, raw_rod_hi - 0.15))
-            rod_hi = max(rod_lo + 0.05, raw_rod_hi)
-        else:
-            rod_hi = max(rod_lo + 0.15, cavity_h - sd - rod_clr)
-        # Exact TEM scaling: dM_ii/dL = -(2/BW)*(df/dL) ≈ 2 / (FBW * L)
-        if fbw_est is not None:
-            rod_sens = round(float(np.clip(2.0 / (fbw_est * rl_i), 1.0, 80.0)), 4)
-        else:
-            rod_sens = round(float(np.clip(5.0 * (25.0 / rl_i), 1.0, 80.0)), 4) if is_mmw else 5.0
-        rod_max_step = (
-            round(min(0.35, max(0.03, 1.5 / rod_sens)), 4)
-            if is_mmw
-            else min(0.35, max(0.06, 0.12 * cavity_h))
-        )
-        vars_plan.append(
-            AsmVarSpec(
-                name=f"rod_L{i + 1}",
-                hfss_vars=_pair_res_vars("rod_L", i),
-                kind="rod",
-                index=(i,),
-                lo=rod_lo,
-                hi=rod_hi,
-                max_step=rod_max_step,
-                init_val=max(rod_lo, min(rod_hi, float(rod_lengths[i]))),
-                init_diag_sens=rod_sens,
-            )
-        )
-
-    # Port tap height(s)
-    tap_lo = 0.12 if cavity_h < 5.0 else 1.2
-    tap_margin = 0.15 if cavity_h < 5.0 else 1.5
-    tap_step = min(0.6, max(0.08, 0.15 * cavity_h))
-    tap_sens = round(max(0.22, 1.8 / max(float(rod_lengths[0]), 0.4)), 4) if is_mmw else 0.22
-    vars_plan.append(
-        AsmVarSpec(
-            name="tap_h_in",
-            hfss_vars=("tap_h_in", "tap_h_out") if pair_both else ("tap_h_in",),
-            kind="tap",
-            index=(0,),
-            lo=tap_lo,
-            hi=max(tap_lo + 0.1, rod_lengths[0] - tap_margin),
-            max_step=tap_step,
-            init_val=float(tap_heights[0]),
-            init_diag_sens=tap_sens,
-        )
-    )
-    if not half_symmetry:
-        out_inverted = (cross_style == "interdigital_inline") and ((n - 1) % 2 == 1)
-        if out_inverted:
-            # Inverted output post hangs from z=cavity_h down to cavity_h - rod_L[-1];
-            # solvers.py defines HFSS variable tap_h_out in world Z = cavity_h - raw_tap_out.
-            out_lo = max(tap_lo, cavity_h - rod_lengths[-1] + tap_margin)
-            out_hi = max(out_lo + 0.1, cavity_h - tap_lo)
-            out_init = float(np.clip(cavity_h - float(tap_heights[1]), out_lo, out_hi))
-            out_sens = -tap_sens  # moving toward z=cavity_h (shorted top root) reduces Qe -> lowers M_NL
-        else:
-            out_lo = tap_lo
-            out_hi = max(tap_lo + 0.1, rod_lengths[-1] - tap_margin)
-            out_init = float(tap_heights[1])
-            out_sens = tap_sens
-        vars_plan.append(
-            AsmVarSpec(
-                name="tap_h_out",
-                hfss_vars=("tap_h_out",),
-                kind="tap",
-                index=(1,),
-                lo=out_lo,
-                hi=out_hi,
-                max_step=tap_step,
-                init_val=out_init,
-                init_diag_sens=out_sens,
-            )
-        )
-
-    # Main coupling variables:
-    # - open_channel interdigital: inter-post pitches pitch_i_{i+1} with NEGATIVE sensitivity (dM/ds < 0)
-    # - iris_septum: full-height 3-axis CNC iris widths (or escalated top-lid coupling screws)
-    if channel_mode == "open_channel":
-        max_span_p = max(
-            rod_d,
-            float(hat_d) if (hat_d and post_style in ("top_hat_disk", "stepped_sir", "t_shaped_sir")) else rod_d,
-        )
-        p_lo = max_span_p + 0.25
-        p_hi = max(p_lo + 0.5, 2.4 * cavity_w)
-        sp_list = list(post_spacings) if (post_spacings and len(post_spacings) == n - 1) else list(iris_widths)
-        for i in range(n_iris):
-            s0 = float(sp_list[i]) if i < len(sp_list) else max(p_lo + 0.3, 0.9 * cavity_w)
-            pitch_sens = round(-float(np.clip(1.6 / max(s0, 0.4), 0.25, 12.0)), 4)
-            vars_plan.append(
-                AsmVarSpec(
-                    name=f"pitch_{i + 1}_{i + 2}",
-                    hfss_vars=_pair_iris_vars("pitch_", i),
-                    kind="pitch",
-                    index=(i,),
-                    lo=p_lo,
-                    hi=p_hi,
-                    max_step=round(min(0.18, max(0.05, 0.12 * s0)), 4),
-                    init_val=float(np.clip(s0, p_lo, p_hi)),
-                    init_diag_sens=pitch_sens,
-                )
-            )
-    else:
-        esc_set = set(escalated_iris_indices or ())
-        neg_set_plan = negative_pairs or set()
-        max_iris_sc = max(0.35, cavity_h - (0.25 if cavity_h < 5.0 else 2.0))
-        iris_lo = max(0.35, 0.15 * cavity_w) if cavity_w < 6.0 else max(2.0, 0.15 * cavity_w)
-        iris_hi = max(iris_lo + 0.15, cavity_w - (0.20 if cavity_w < 6.0 else 1.2))
-        iris_step = min(1.6, max(0.15, 0.25 * cavity_w))
-        for i in range(n_iris):
-            if float(iris_widths[i]) <= 1e-6:
-                continue
-            if active_main_iris_slots is not None and i not in active_main_iris_slots:
-                continue
-            sgn_ir = -1.0 if (i, i + 1) in neg_set_plan else 1.0
-            if i in esc_set:
-                ir_scale = float(np.clip((ir_diam_list[i] / 3.0) ** 1.5, 0.15, 2.2))
-                vars_plan.append(
-                    AsmVarSpec(
-                        name=f"iris_screw_{i + 1}_{i + 2}",
-                        hfss_vars=_pair_iris_vars("iris_screw_", i),
-                        kind="iris_screw",
-                        index=(i,),
-                        lo=0.10 if cavity_h < 5.0 else 0.5,
-                        hi=max_iris_sc,
-                        max_step=round(float(np.clip(2.5 / math.sqrt(ir_scale), 0.3, 4.5)), 4),
-                        init_val=max(0.15 if cavity_h < 5.0 else 1.0, float(iris_sc_list[i])),
-                        init_diag_sens=round(sgn_ir * 0.075 * ir_scale, 4),
-                    )
-                )
-            else:
-                w0_i = max(0.35, float(iris_widths[i]))
-                # Bethe iris scaling: dM/dw ≈ 2.6 * |M_nom| / w (~1.8 / w_mm for typical M≈0.7)
-                iris_sens = round(sgn_ir * float(np.clip(1.8 / w0_i, 0.08, 12.0)), 4)
-                vars_plan.append(
-                    AsmVarSpec(
-                        name=f"iris_w_{i + 1}_{i + 2}",
-                        hfss_vars=_pair_iris_vars("iris_w_", i),
-                        kind="iris_w",
-                        index=(i,),
-                        lo=iris_lo,
-                        hi=iris_hi,
-                        max_step=iris_step,
-                        init_val=float(iris_widths[i]),
-                        init_diag_sens=iris_sens,
-                    )
-                )
-
-    # Cross-couplings (deduplicate mirrored pairs in half-symmetry and only emit
-    # variables that actually exist in the generated native HFSS design — supporting
-    # mixed positive open irises + negative capacitive probes on 2xM box_grid topologies!)
-    seen_pairs: set[tuple[int, int]] = set()
-    r_post = 0.5 * (hat_d if (hat_d and post_style in ("top_hat_disk", "stepped_sir", "t_shaped_sir")) else rod_d)
-    all_cross_candidates: list[tuple[int, int]] = list(cross_pairs)
-    if active_cross_probe_pairs:
-        for p_pr in sorted(active_cross_probe_pairs):
-            if p_pr not in all_cross_candidates and (p_pr[1], p_pr[0]) not in all_cross_candidates:
-                all_cross_candidates.append(p_pr)
-    for ci, cj in all_cross_candidates:
-        lo, hi = (ci, cj) if ci < cj else (cj, ci)
-        if (lo, hi) in seen_pairs:
-            continue
-        if half_symmetry:
-            m_lo, m_hi = n - 1 - hi, n - 1 - lo
-            if (m_lo, m_hi) in seen_pairs:
-                continue
-        seen_pairs.add((lo, hi))
-        if active_cross_probe_pairs is not None or active_cross_iris_pairs is not None:
-            is_probe_pair = active_cross_probe_pairs is not None and (lo, hi) in active_cross_probe_pairs
-            is_open_iris_pair = active_cross_iris_pairs is not None and (lo, hi) in active_cross_iris_pairs
-        else:
-            is_probe_pair = cross_style == "capacitive_probe"
-            is_open_iris_pair = not is_probe_pair
-
-        if is_probe_pair:
-            max_pen = max(0.25, 0.5 * cavity_w - r_post - (0.15 if cavity_w < 6.0 else 0.65))
-            init_pen = float(cross_pens.get((lo, hi), min(3.2, max_pen)))
-            pen_sens = round(-float(np.clip(0.45 / max(init_pen, 0.25), 0.08, 4.0)), 4)
-            vars_plan.append(
-                AsmVarSpec(
-                    name=f"cross_pen_{lo + 1}_{hi + 1}",
-                    hfss_vars=(f"cross_pen_{lo + 1}_{hi + 1}",),
-                    kind="cross_pen",
-                    index=(lo, hi),
-                    lo=0.15 if cavity_w < 6.0 else 0.6,
-                    hi=max_pen,
-                    max_step=min(0.8, max(0.10, 0.2 * cavity_w)),
-                    init_val=init_pen,
-                    init_diag_sens=pen_sens,  # deeper capacitive probe -> more negative M_ij
-                )
-            )
-        elif is_open_iris_pair:
-            cross_lo = 0.35 if cavity_w < 6.0 else 1.5
-            cross_hi = max(cross_lo + 0.15, cavity_w - (0.25 if cavity_w < 6.0 else 1.5))
-            init_cw = float(cross_widths.get((lo, hi), min(cross_hi, 0.35 * cavity_w)))
-            sgn_cw = -1.0 if (lo, hi) in (negative_pairs or set()) else 1.0
-            cw_sens = round(sgn_cw * float(np.clip(0.85 / max(init_cw, 0.35), 0.06, 8.0)), 4)
-            vars_plan.append(
-                AsmVarSpec(
-                    name=f"cross_w_{lo + 1}_{hi + 1}",
-                    hfss_vars=(f"cross_w_{lo + 1}_{hi + 1}",),
-                    kind="cross_w",
-                    index=(lo, hi),
-                    lo=cross_lo,
-                    hi=cross_hi,
-                    max_step=min(1.2, max(0.15, 0.25 * cavity_w)),
-                    init_val=init_cw,
-                    init_diag_sens=cw_sens,
-                )
-            )
-    return vars_plan
-
-
-def extract_coarse_vector(M: np.ndarray, vars_plan: list[AsmVarSpec]) -> np.ndarray:
-    """Map an (N+2)x(N+2) coupling matrix onto the matched coarse response vector."""
-    vals: list[float] = []
-    n = M.shape[0] - 2
-    for vs in vars_plan:
-        if vs.kind in ("rod", "screw"):
-            i = vs.index[0]
-            vals.append(float(M[i + 1, i + 1]))
-        elif vs.kind == "tap":
-            side = vs.index[0]
-            vals.append(float(abs(M[0, 1]) if side == 0 else abs(M[n, n + 1])))
-        elif vs.kind in ("iris_w", "iris_screw"):
-            i = vs.index[0]
-            vals.append(float(M[i + 1, i + 2]))
-        elif vs.kind == "pitch":
-            i = vs.index[0]
-            vals.append(float(abs(M[i + 1, i + 2])))
-        elif vs.kind in ("cross_pen", "cross_w"):
-            ci, cj = vs.index
-            vals.append(float(M[ci + 1, cj + 1]))
-    return np.array(vals, dtype=np.float64)
-
-
-def solve_scaled_lm_step(
-    B: np.ndarray,
-    f_res: np.ndarray,
-    max_steps: np.ndarray,
-    lam: float = 0.03,
-    trust_radius: float = 1.0,
-) -> np.ndarray:
-    """Column-normalized LM step with direction-preserving trust-region scaling."""
-    return solve_trust_region_lm_step(
-        B,
-        f_res,
-        max_steps,
-        lam=lam,
-        trust_radius=trust_radius,
-    )
-
-
-def update_scaled_broyden(
-    B: np.ndarray,
-    dx: np.ndarray,
-    df: np.ndarray,
-    scales: np.ndarray,
-    damping: float = 0.7,
-    sparsity_mask: np.ndarray | None = None,
-    diag_sign_anchor: np.ndarray | None = None,
-) -> np.ndarray:
-    """Rank-1 (or Schubert sparse) Broyden update in dimensionless scaled coordinates."""
-    return update_sparse_scaled_broyden(
-        B,
-        dx,
-        df,
-        scales,
-        sparsity_mask=sparsity_mask,
-        damping=damping,
-        diag_sign_anchor=diag_sign_anchor,
-    )
-
-
-def _estimate_oof_resonance_mhz(
-    freq_mhz: np.ndarray,
-    s11: np.ndarray,
-    s21: np.ndarray,
-    center_freq_mhz: float,
-    bandwidth_mhz: float,
-) -> float:
-    """Estimate actual filter resonance center frequency even when passband is outside or on edge of sweep."""
-    f = np.asarray(freq_mhz, dtype=np.float64)
-    s21_mag = np.abs(np.asarray(s21, dtype=np.complex128))
-    max_s21_db = float(20.0 * np.log10(max(1e-12, float(np.max(s21_mag)))))
-    if max_s21_db > -35.0:
-        return float(f[int(np.argmax(s21_mag))])
-    # Below -35 dB transmission, reflection group delay -d(angle(S11))/df still peaks sharply at f_res
-    if len(f) >= 5:
-        ph = np.unwrap(np.angle(np.asarray(s11, dtype=np.complex128)))
-        gd = -np.gradient(ph, f)
-        med = float(np.median(np.abs(gd)))
-        pk_idx = int(np.argmax(gd))
-        if float(gd[pk_idx]) > max(1e-4, 2.5 * med):
-            return float(f[pk_idx])
-    # Resonance lies completely beyond one edge of the sweep: check which band edge has clearly stronger |S21|
-    k = max(1, min(5, len(s21_mag) // 4))
-    left_lvl = float(np.mean(s21_mag[:k]))
-    right_lvl = float(np.mean(s21_mag[-k:]))
-    peak_edge = max(left_lvl, right_lvl, 1e-12)
-    # Only claim high-side OOF if right edge is unambiguously stronger (> +3 dB over left);
-    # otherwise default conservatively to low-side (common combline capacitive-loading shift).
-    if right_lvl > left_lvl * 1.42 and peak_edge > 1e-5:
-        return float(f[-1] + 0.5 * bandwidth_mhz)
-    return float(f[0] - 0.5 * bandwidth_mhz)
-
-
-def _evaluate_s2p_metrics(
-    s2p_text: str,
-    center_freq_mhz: float,
-    bandwidth_mhz: float,
-) -> dict[str, Any]:
-    from app.core.band_metrics import bandpass_edges_mhz, passband_mask
-
-    parsed = parse_touchstone_s2p_string(s2p_text)
-    f = parsed.freq_mhz
-    s11_db = 20.0 * np.log10(np.maximum(np.abs(parsed.s11), 1e-12))
-    s21_db = 20.0 * np.log10(np.maximum(np.abs(parsed.s21), 1e-12))
-    f_lo, f_hi = bandpass_edges_mhz(center_freq_mhz, bandwidth_mhz, edge_omega=1.0)
-    pb = passband_mask(f, center_freq_mhz, bandwidth_mhz, edge_omega=1.0)
-    if not np.any(pb):
-        pb = np.ones_like(f, dtype=bool)
-    pb_rl_db = float(-np.max(s11_db[pb]))
-    mid_idx = int(np.argmin(np.abs(f - center_freq_mhz)))
-    pb_il_mid_db = float(-s21_db[mid_idx])
-    pb_il_worst_db = float(-np.min(s21_db[pb]))
-
-    # 3dB bandwidth & center freq
-    pk = float(np.max(s21_db))
-    above3 = np.where(s21_db >= pk - 3.0)[0]
-    if above3.size >= 2:
-        f_mid = float(0.5 * (f[above3[0]] + f[above3[-1]]))
-        bw3 = float(f[above3[-1]] - f[above3[0]])
-    else:
-        f_mid = float(f[int(np.argmax(s21_db))])
-        bw3 = 0.0
-
-    # Local finite transmission zero notches
-    tz_lo = None
-    tz_hi = None
-    lo_cands = [
-        (float(f[i]), float(s21_db[i]))
-        for i in range(1, len(f) - 1)
-        if f[i] < f_lo and s21_db[i] < s21_db[i - 1] and s21_db[i] < s21_db[i + 1]
-    ]
-    hi_cands = [
-        (float(f[i]), float(s21_db[i]))
-        for i in range(1, len(f) - 1)
-        if f[i] > f_hi and s21_db[i] < s21_db[i - 1] and s21_db[i] < s21_db[i + 1]
-    ]
-    if lo_cands:
-        tz_lo = list(min(lo_cands, key=lambda t: t[1]))
-    if hi_cands:
-        tz_hi = list(min(hi_cands, key=lambda t: t[1]))
-
-    return {
-        "freq_mhz": [round(float(v), 3) for v in f],
-        "s11_db": [round(float(v), 2) for v in s11_db],
-        "s21_db": [round(float(v), 2) for v in s21_db],
-        "pb_rl_db": round(pb_rl_db, 2),
-        "pb_il_mid_db": round(pb_il_mid_db, 2),
-        "pb_il_worst_db": round(pb_il_worst_db, 2),
-        "f_mid_mhz": round(f_mid, 2),
-        "bw3_mhz": round(bw3, 2),
-        "tz_lo": tz_lo,
-        "tz_hi": tz_hi,
-    }
-
-
-def _reconstruct_design_dict(
-    x: np.ndarray,
-    vars_plan: list[AsmVarSpec],
-    order: int,
-    half_symmetry: bool,
-    base_rods: list[float],
-    base_screws: list[float],
-    base_iris_w: list[float],
-    base_iris_screws: list[float],
-    base_taps: tuple[float, float],
-    base_cross_pens: dict[tuple[int, int], float],
-    base_cross_w: dict[tuple[int, int], float],
-    tuning_screw_diameters: list[float] | None = None,
-    iris_screw_diameters: list[float] | None = None,
-    channel_mode: str = "iris_septum",
-    base_post_spacings: list[float] | None = None,
-    out_tap_inverted: bool = False,
-    cavity_height_mm: float = 0.0,
-) -> dict[str, Any]:
-    rods = list(base_rods)
-    screws = list(base_screws)
-    iw = list(base_iris_w)
-    pitches = list(base_post_spacings) if base_post_spacings is not None else list(base_iris_w)
-    isc = list(base_iris_screws)
-    taps = [float(base_taps[0]), float(base_taps[1])]
-    cpens = dict(base_cross_pens)
-    cws = dict(base_cross_w)
-    has_pitch_var = False
-
-    for val, vs in zip(x, vars_plan, strict=True):
-        v = round(float(val), 4)
-        if vs.kind == "rod":
-            i = vs.index[0]
-            rods[i] = v
-            if half_symmetry:
-                rods[order - 1 - i] = v
-        elif vs.kind == "screw":
-            i = vs.index[0]
-            screws[i] = v
-            if half_symmetry:
-                screws[order - 1 - i] = v
-        elif vs.kind == "iris_screw":
-            i = vs.index[0]
-            isc[i] = v
-            if half_symmetry:
-                isc[order - 2 - i] = v
-        elif vs.kind == "tap":
-            side = vs.index[0]
-            if side == 1 and out_tap_inverted and cavity_height_mm > 0.0:
-                # Convert HFSS world-Z tap_h_out back to root-relative distance from ceiling post root
-                taps[1] = round(max(0.05, float(cavity_height_mm) - v), 4)
-            else:
-                taps[side] = v
-            if half_symmetry:
-                taps[1] = taps[0]
-        elif vs.kind == "pitch":
-            has_pitch_var = True
-            i = vs.index[0]
-            pitches[i] = v
-            if half_symmetry:
-                pitches[order - 2 - i] = v
-        elif vs.kind == "iris_w":
-            i = vs.index[0]
-            iw[i] = v
-            if half_symmetry:
-                iw[order - 2 - i] = v
-        elif vs.kind == "cross_pen":
-            lo, hi = vs.index
-            cpens[(lo, hi)] = v
-            if half_symmetry:
-                cpens[(order - 1 - hi, order - 1 - lo)] = v
-        elif vs.kind == "cross_w":
-            lo, hi = vs.index
-            cws[(lo, hi)] = v
-            if half_symmetry:
-                cws[(order - 1 - hi, order - 1 - lo)] = v
-
-    out: dict[str, Any] = {
-        "rod_lengths_mm": [round(v, 4) for v in rods],
-        "screw_depths_mm": [round(v, 4) for v in screws],
-        "iris_widths_mm": [round(v, 4) for v in iw],
-        "iris_screw_depths_mm": [round(v, 4) for v in isc],
-        "tap_heights_mm": [round(taps[0], 4), round(taps[1], 4)],
-        "cross_probe_pens_mm": {f"{lo + 1}-{hi + 1}": round(v, 4) for (lo, hi), v in sorted(cpens.items())},
-        "cross_widths_mm": {f"{lo + 1}-{hi + 1}": round(v, 4) for (lo, hi), v in sorted(cws.items())},
-    }
-    if channel_mode == "open_channel" or has_pitch_var:
-        out["channel_mode"] = "open_channel"
-        out["post_spacings_mm"] = [round(v, 4) for v in pitches]
-    if tuning_screw_diameters is not None:
-        out["tuning_screw_diameters_mm"] = [round(float(v), 4) for v in tuning_screw_diameters]
-    if iris_screw_diameters is not None:
-        out["iris_screw_diameters_mm"] = [round(float(v), 4) for v in iris_screw_diameters]
-    return out
-
-
-def _load_and_group_adjoint_derivatives(
-    solve_res: dict[str, Any],
-    cur_vars_plan: Sequence[Any],
-    target_freq_mhz: np.ndarray,
-    *,
-    job_dir: Path | None = None,
-) -> list[dict[str, np.ndarray] | None] | None:
-    """Load HFSS adjoint S-derivatives (JSON file or inline mock dict) and group paired symmetry vars."""
-    payload: dict[str, Any] | None = None
-    inline = solve_res.get("s_derivatives")
-    if isinstance(inline, dict) and inline:
-        payload = inline
-    else:
-        dpath_str = str(solve_res.get("derivatives_out") or "").strip()
-        if dpath_str:
-            dpath = Path(dpath_str)
-            confined = True
-            if job_dir is not None:
-                try:
-                    confined = dpath.resolve().parent == job_dir.resolve()
-                except Exception:
-                    confined = False
-            if confined and dpath.is_file():
-                try:
-                    loaded = json.loads(dpath.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        payload = loaded
-                except Exception:
-                    payload = None
-    if not payload:
-        return None
-
-    raw_vars = payload.get("vars") if isinstance(payload.get("vars"), dict) else payload
-    if not isinstance(raw_vars, dict) or not raw_vars:
-        return None
-
-    f_tgt = np.asarray(target_freq_mhz, dtype=np.float64)
-    if f_tgt.size < 5:
-        return None
-    raw_f = payload.get("freq_mhz")
-    f_src = np.asarray(raw_f, dtype=np.float64) if raw_f is not None else None
-    need_interp = False
-    if f_src is not None:
-        if f_src.size < 5:
-            return None
-        # Ensure ascending order for np.interp
-        if f_src[-1] < f_src[0]:
-            order_idx = np.argsort(f_src)
-            f_src = f_src[order_idx]
-        else:
-            order_idx = None
-        if f_src.size != f_tgt.size or float(np.max(np.abs(f_src - f_tgt))) > 1e-3:
-            if float(f_src[0]) > float(f_tgt[0]) + 1.0 or float(f_src[-1]) < float(f_tgt[-1]) - 1.0:
-                return None
-            need_interp = True
-    else:
-        order_idx = None
-
-    def _parse_complex_trace(entry: dict[str, Any], key: str) -> np.ndarray | None:
-        arr: np.ndarray | None = None
-        if key in entry and entry[key] is not None:
-            arr = np.asarray(entry[key], dtype=np.complex128)
-        elif f"{key}_re" in entry and f"{key}_im" in entry:
-            re_a = np.asarray(entry[f"{key}_re"], dtype=np.float64)
-            im_a = np.asarray(entry[f"{key}_im"], dtype=np.float64)
-            if re_a.size == im_a.size:
-                arr = re_a + 1j * im_a
-        if arr is None:
-            return None
-        if f_src is not None:
-            if arr.size != f_src.size:
-                return None
-            if order_idx is not None:
-                arr = arr[order_idx]
-            if need_interp:
-                arr = np.interp(f_tgt, f_src, arr.real) + 1j * np.interp(f_tgt, f_src, arr.imag)
-        elif arr.size != f_tgt.size:
-            return None
-        return arr
-
-    grouped: list[dict[str, np.ndarray] | None] = []
-    any_valid = False
-    for vs in cur_vars_plan:
-        raw_hvars = getattr(vs, "hfss_vars", None)
-        hvars = tuple(raw_hvars) if raw_hvars else (str(vs.name),)
-        if not hvars or not all(isinstance(raw_vars.get(hv), dict) for hv in hvars):
-            grouped.append(None)
-            continue
-        sum_11 = np.zeros(f_tgt.size, dtype=np.complex128)
-        sum_21 = np.zeros(f_tgt.size, dtype=np.complex128)
-        sum_22 = np.zeros(f_tgt.size, dtype=np.complex128)
-        has_22 = True
-        ok_col = True
-        for hv in hvars:
-            ent = raw_vars[hv]
-            a11 = _parse_complex_trace(ent, "ds11")
-            a21 = _parse_complex_trace(ent, "ds21")
-            a22 = _parse_complex_trace(ent, "ds22")
-            if a11 is None or a21 is None:
-                ok_col = False
-                break
-            sum_11 += a11
-            sum_21 += a21
-            if a22 is not None:
-                sum_22 += a22
-            else:
-                has_22 = False
-        if not ok_col:
-            grouped.append(None)
-            continue
-        col_dict: dict[str, np.ndarray] = {"ds11": sum_11, "ds21": sum_21}
-        if has_22:
-            col_dict["ds22"] = sum_22
-        grouped.append(col_dict)
-        any_valid = True
-    return grouped if any_valid else None
-
-
-@dataclass
-class AutoAsmJobState:
-    job_id: str
-    job_dir: Path
-    status: str = "starting"
-    stage: str = "initializing"
-    message: str = "正在初始化独立 HFSS COM 引擎..."
-    mode: str = "design_screwless"
-    half_symmetry: bool = False
-    symmetry_mode: str = "none"
-    target_rl_db: float = 20.0
-    max_iterations: int = 6
-    iteration: int = 0
-    converged: bool = False
-    active_vars: list[str] = field(default_factory=list)
-    best_iter: int | None = None
-    best_rl_db: float | None = None
-    best_err_norm: float | None = None
-    best_design: dict[str, Any] | None = None
-    best_payload: dict[str, Any] | None = None
-    best_s2p_path: str | None = None
-    writeback_result: dict[str, Any] | None = None
-    project_path: str | None = None
-    freq_mhz: list[float] = field(default_factory=list)
-    history: list[dict[str, Any]] = field(default_factory=list)
-    full_verify_result: dict[str, Any] | None = None
-    tolerance_margin_report: dict[str, Any] | None = None
-    used_adjoint_derivatives: bool = False
-    used_design_centering: bool = False
-    diagnostics_warnings: list[str] = field(default_factory=list)
-    escalated_iris_indices: list[int] = field(default_factory=list)
-    resumed_from: str | None = None
-    error: str | None = None
-    started_at: float = field(default_factory=time.time)
-    stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "job_id": self.job_id,
-            "job_dir": str(self.job_dir),
-            "status": self.status,
-            "stage": self.stage,
-            "message": self.message,
-            "mode": self.mode,
-            "half_symmetry": self.half_symmetry,
-            "symmetry_mode": self.symmetry_mode,
-            "target_rl_db": self.target_rl_db,
-            "max_iterations": self.max_iterations,
-            "iteration": self.iteration,
-            "converged": self.converged,
-            "active_vars": list(self.active_vars),
-            "best_iter": self.best_iter,
-            "best_rl_db": self.best_rl_db,
-            "best_err_norm": self.best_err_norm,
-            "best_design": copy.deepcopy(self.best_design),
-            "best_payload": copy.deepcopy(self.best_payload),
-            "best_s2p_path": self.best_s2p_path,
-            "writeback_result": copy.deepcopy(self.writeback_result),
-            "project_path": self.project_path,
-            "freq_mhz": list(self.freq_mhz),
-            "history": copy.deepcopy(self.history),
-            "full_verify_result": copy.deepcopy(self.full_verify_result),
-            "tolerance_margin_report": copy.deepcopy(self.tolerance_margin_report),
-            "used_adjoint_derivatives": self.used_adjoint_derivatives,
-            "used_design_centering": self.used_design_centering,
-            "diagnostics_warnings": list(self.diagnostics_warnings),
-            "escalated_iris_indices": list(self.escalated_iris_indices),
-            "resumed_from": self.resumed_from,
-            "error": self.error,
-        }
+__all__ = [
+    "copy",
+    "html",
+    "json",
+    "math",
+    "re",
+    "threading",
+    "time",
+    "uuid",
+    "Sequence",
+    "dataclass",
+    "field",
+    "Path",
+    "Any",
+    "Callable",
+    "np",
+    "ensure_bundle_root_on_sys_path",
+    "get_aedt_worker_script",
+    "_PROJECT_ROOT",
+    "TrustRegionState",
+    "build_coax_interaction_mask",
+    "build_coax_physics_jacobian",
+    "compute_adjoint_coarse_jacobian",
+    "compute_default_safety_margins",
+    "compute_osm_target_shift",
+    "compute_yield_centering_shift",
+    "evaluate_tolerance_margin_report",
+    "extract_asm_coupling_matrix_adaptive",
+    "solve_margin_barrier_lm_step",
+    "solve_trust_region_lm_step",
+    "update_sparse_scaled_broyden",
+    "update_trust_region_state",
+    "select_metric_screw_diameter_mm",
+    "CouplingMatrix",
+    "AedtWorkerProtocol",
+    "PersistentAedtWorker",
+    "release_com_slot",
+    "resolve_aedt_python",
+    "try_acquire_com_slot",
+    "prune_terminal_dict",
+    "parse_touchstone_s2p_string",
+    "acquire_job_lease",
+    "get_hfss_jobs_root",
+    "prune_hfss_jobs",
+    "release_job_lease",
+    "touch_job_lease",
+    "write_json_atomic",
+    "AsmVarSpec",
+    "_format_metric_screw_tag",
+    "_format_screw_summary",
+    "build_asm_variable_plan",
+    "extract_coarse_vector",
+    "solve_scaled_lm_step",
+    "update_scaled_broyden",
+    "_estimate_oof_resonance_mhz",
+    "_evaluate_s2p_metrics",
+    "_reconstruct_design_dict",
+    "_load_and_group_adjoint_derivatives",
+    "AutoAsmJobState",
+    "HfssAutoAsmManager",
+    "auto_asm_manager",
+]
 
 
 class HfssAutoAsmManager:
@@ -1549,6 +765,10 @@ class HfssAutoAsmManager:
                             (max_s21_db < -22.0)
                             or (x_c.size > 0 and float(np.max(np.abs(x_c))) > 6.0)
                             or (eff_cme_rmse > 0.055 and f_mid_off)
+                            or (
+                                abs(float(metrics["f_mid_mhz"]) - center_freq_mhz) > 1.25 * bandwidth_mhz
+                                and float(metrics["pb_rl_db"]) < 1.0
+                            )
                         )
                         if oof_unreliable:
                             if max_s21_db > -22.0 and float(metrics.get("bw3_mhz") or 0.0) > 0.0:

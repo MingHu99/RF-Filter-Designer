@@ -204,7 +204,7 @@ export function ToastStack() {
   return (
     <div
       aria-live="polite"
-      className="fixed bottom-14 right-3 z-50 flex flex-col gap-2 w-[340px] max-w-[calc(100vw-24px)] pointer-events-none"
+      className="fixed bottom-14 right-3 z-[80] flex flex-col gap-2 w-[340px] max-w-[calc(100vw-24px)] pointer-events-none"
     >
       {visibleToasts.slice(-4).map((t) => {
         const st = levelStyle(t.level)

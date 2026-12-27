@@ -122,6 +122,9 @@ class PersistentAedtWorker:
         worker_cmd = [str(self.aedt_python), str(self.worker_script)]
         if self.show_gui:
             worker_cmd.append("--show-gui")
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         self._proc = subprocess.Popen(
             worker_cmd,
             cwd=str(self.cwd),
@@ -130,6 +133,8 @@ class PersistentAedtWorker:
             stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
+            errors="replace",
+            env=env,
             creationflags=creation_flags,
         )
         try:
@@ -330,3 +335,6 @@ class PersistentAedtWorker:
                         stream.close()
                     except Exception:
                         pass
+
+
+PersistentAedtWorkerClient = PersistentAedtWorker

@@ -129,6 +129,13 @@ export function CoaxStage2Workbench() {
   } = useEmWorkbench()
   // Isolated high-frequency hover subscription so pointer hover never re-renders the root EM controller
   const hoveredResonatorIdx = useFilterStore((s) => s.hoveredResonatorIdx)
+  const hoveredCouplingPair = useFilterStore((s) => s.hoveredCouplingPair)
+  const hoveredPortIdx = useFilterStore((s) => s.hoveredPortIdx)
+  const setHoveredCouplingPair = useFilterStore((s) => s.setHoveredCouplingPair)
+  const setHoveredPortIdx = useFilterStore((s) => s.setHoveredPortIdx)
+  const linked3DFocusTarget = useFilterStore((s) => s.linked3DFocusTarget)
+  const linked3DFocusSeq = useFilterStore((s) => s.linked3DFocusSeq)
+  const clearLinked3DFocus = useFilterStore((s) => s.clearLinked3DFocus)
   const isKcalStacked = kcalRowWidth < 600
   const prevStackedRef = useRef<boolean>(isKcalStacked)
   useEffect(() => {
@@ -162,7 +169,7 @@ export function CoaxStage2Workbench() {
         <div ref={s2HostRef} className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
           {/* Left Permanent Resizable 3-Tab Inspector ([P2, P3, P4, P6]) */}
           <aside
-            className="rf-insp rf-insp-lg shrink-0 flex flex-col overflow-hidden border-r-0"
+            className="rf-insp rf-insp-lg shrink-0 flex flex-col overflow-hidden border-r-0 max-lg:max-h-[45vh]"
             style={{ '--pane-w': `${emInspW}px` } as React.CSSProperties}
           >
             {/* Sticky 3-Tab Header (Zero Page-Flipping — Synchronizes Right 3D/Section Viewport & Bottom Curve!) */}
@@ -170,26 +177,26 @@ export function CoaxStage2Workbench() {
               <button
                 type="button"
                 onClick={() => navigateWizardStep(1)}
-                title="① 腔体、谐振杆与内腔圆角（同步切换标定曲线至单腔 f₀/Qu）"
+                title="步骤 1：腔体、谐振杆与内腔圆角（同步切换标定曲线至单腔 f₀/Qu）"
                 className={`rf-tab h-[27px] flex-1 min-w-0 px-1 justify-center ${wizardStep === 1 ? 'on' : ''}`}
               >
-                <span className="truncate">① 腔杆圆角</span>
+                <span className="truncate">1. 腔杆圆角</span>
               </button>
               <button
                 type="button"
                 onClick={() => navigateWizardStep(2)}
-                title="② 玻珠穿墙与抽头外部 Qe（同步切换标定曲线至外部 Qe）"
+                title="步骤 2：玻珠穿墙与抽头外部 Qe（同步切换标定曲线至外部 Qe）"
                 className={`rf-tab h-[27px] flex-1 min-w-0 px-1 justify-center ${wizardStep === 2 ? 'on' : ''}`}
               >
-                <span className="truncate">② 玻珠抽头</span>
+                <span className="truncate">2. 玻珠抽头</span>
               </button>
               <button
                 type="button"
                 onClick={() => navigateWizardStep(5)}
-                title="③ 耦合窗、异质螺钉与杆长矩阵（同步切换标定曲线至双腔 k_ij）"
+                title="步骤 3：耦合窗、异质螺钉与杆长矩阵（同步切换标定曲线至双腔 k_ij）"
                 className={`rf-tab h-[27px] flex-1 min-w-0 px-1 justify-center ${wizardStep >= 3 ? 'on' : ''}`}
               >
-                <span className="truncate">③ 窗与螺钉</span>
+                <span className="truncate">3. 窗与螺钉</span>
               </button>
             </div>
 
@@ -465,9 +472,16 @@ export function CoaxStage2Workbench() {
                     sceneData={sceneData}
                     className="h-full w-full"
                     hoveredResonatorIdx={hoveredResonatorIdx}
+                    hoveredCouplingPair={hoveredCouplingPair}
+                    hoveredPortIdx={hoveredPortIdx}
+                    focusTarget={linked3DFocusTarget}
+                    focusRequestSeq={linked3DFocusSeq}
                     liveScrewDepthsMm={liveTuneState?.screwDepths ?? null}
                     liveIrisScrewDepthsMm={liveIrisScrewDepthsMap}
                     onHoverResonator={setHoveredResonatorIdx}
+                    onHoverCouplingPair={setHoveredCouplingPair}
+                    onHoverPort={setHoveredPortIdx}
+                    onClearFocusTarget={clearLinked3DFocus}
                     onPickTarget={(target) => {
                       if (!target) return
                       if (target.kind === 'resonator') {
@@ -512,14 +526,18 @@ export function CoaxStage2Workbench() {
                           title="展开或收起单腔/端口剖视/双腔 3D 对照视口"
                         >
                           {kcal3dOpen
-                            ? stage2CalTab === 'qe' && step2VpMode === '2d'
+                            ? stage2CalTab === 'qe' &&
+                              step2VpMode === '2d' &&
+                              cavityConfig.portFace !== 'bottom_floor'
                               ? isKcalStacked
                                 ? '收起下方剖视图 ▾'
                                 : '收起右剖视图 »'
                               : isKcalStacked
                                 ? '收起下方 3D 单元 ▾'
                                 : '收起右 3D 单元 »'
-                            : stage2CalTab === 'qe' && step2VpMode === '2d'
+                            : stage2CalTab === 'qe' &&
+                                step2VpMode === '2d' &&
+                                cavityConfig.portFace !== 'bottom_floor'
                               ? isKcalStacked
                                 ? '▸ 展开下方剖视图'
                                 : '« 展开右剖视图'
@@ -684,13 +702,13 @@ export function CoaxStage2Workbench() {
                       : '整机目标 S11 / S21'
                     : smData && bottomChartMode === 'asm'
                       ? `整机解析 S 参数预览 (RL ${smData.final_rl_db.toFixed(1)} dB)`
-                      : wizardStep === 2 && tapSweep
-                        ? `② 外部 Qe 标定 (${tapSweep.param_name})`
+                      : wizardStep === 2
+                        ? `步骤 2 · 外部 Qe 标定${tapSweep ? ` (${tapSweep.param_name})` : ''}`
                         : wizardStep >= 3
                           ? isOpenChannel
-                            ? '③ 杆间距 k_ij 标定'
-                            : '③ 耦合窗 k_ij 标定'
-                          : '① 单腔响应预览'}
+                            ? '步骤 3 · 杆间距 k_ij 标定'
+                            : '步骤 3 · 耦合窗 k_ij 标定'
+                          : '步骤 1 · 单腔响应预览'}
                 </b>
                 {unitSim && (
                   <span className="rf-mono text-[10px] hidden xl:inline shrink-0" style={{ color: 'var(--t2)' }}>
@@ -759,12 +777,25 @@ export function CoaxStage2Workbench() {
                   )
                 ) : smData && bottomChartMode === 'asm' ? (
                   <EChartBox key={`bot-asm-${bottomChartMode}`} option={smChartOption} className="h-full w-full" />
-                ) : wizardStep === 2 && tapSweep ? (
-                  <EChartBox
-                    key={`bot-step2-qe-${cavityConfig.tapStyle}`}
-                    option={step2QeChart}
-                    className="h-full w-full"
-                  />
+                ) : wizardStep === 2 ? (
+                  tapSweepErr ? (
+                    <div className="h-full flex flex-col items-center justify-center gap-1.5 text-xs px-4 text-center" style={{ color: 'var(--er-tx)' }}>
+                      <span>{tapSweepErr}</span>
+                      <button type="button" onClick={retryTapSweep} className="rf-btn sm ghost">
+                        重试外部 Qe 扫参
+                      </button>
+                    </div>
+                  ) : tapSweep ? (
+                    <EChartBox
+                      key={`bot-step2-qe-${cavityConfig.tapStyle}`}
+                      option={step2QeChart}
+                      className="h-full w-full"
+                    />
+                  ) : (
+                    <div className="h-full flex items-center justify-center text-xs" style={{ color: 'var(--t3)' }}>
+                      正在生成外部 Qe 扫描曲线...
+                    </div>
+                  )
                 ) : wizardStep >= 3 ? (
                   <EChartBox
                     key={`bot-step3-coupling-${isOpenChannel ? 'open' : cavityConfig.crossCouplingStyle}`}

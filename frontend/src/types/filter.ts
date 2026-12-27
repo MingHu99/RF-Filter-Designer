@@ -456,3 +456,44 @@ export interface CmeResponseData {
   method_used: string
   converged: boolean
 }
+
+export interface LocalSensitivityTarget3D {
+  kind: 'resonator' | 'coupling' | 'port'
+  index?: number
+  pair?: [number, number]
+}
+
+export interface LocalSensitivityItem {
+  param_key: string
+  label: string
+  kind: 'resonator' | 'io_coupling' | 'main_coupling' | 'cross_coupling'
+  row: number
+  col: number
+  nominal_value: number
+  ds11_db_per_m: number
+  ds21_db_per_m: number
+  ds11_mag_per_m: number
+  ds21_mag_per_m: number
+  step_desc: string
+  step_ds11_db: number
+  step_ds21_db: number
+  step_ds11_mag: number
+  step_ds21_mag: number
+  score: number
+  share_pct: number
+  tuning_hint: string
+  target_3d: LocalSensitivityTarget3D
+}
+
+export interface LocalSensitivityData {
+  freq_mhz: number
+  omega_norm: number
+  target_param: 's11' | 's21'
+  s11_db: number
+  s21_db: number
+  s11_mag: number
+  s21_mag: number
+  top_label: string
+  summary: string
+  items: LocalSensitivityItem[]
+}

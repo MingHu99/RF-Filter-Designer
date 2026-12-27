@@ -83,8 +83,8 @@ export function buildStep1UnitChart(
               xAxis: Number(unitSim.f_res_mhz.toFixed(2)),
               lineStyle: { color: 'rgba(52,211,153,0.75)', type: 'dashed' },
               label: {
-                position: 'insideEndTop',
-                distance: 4,
+                position: 'insideStartBottom',
+                distance: 6,
                 color: '#6ee7b7',
                 fontSize: 10,
                 formatter: () => `f_res ${unitSim.f_res_mhz.toFixed(1)}`,
@@ -572,13 +572,12 @@ export function buildAutoAsmConvOption(
       legend: {
         type: 'scroll',
         top: 0,
-        left: 38,
-        right: 42,
+        left: 'center',
         textStyle: { color: '#94a3b8', fontSize: 9 },
         pageIconColor: '#94a3b8',
         pageTextStyle: { color: '#94a3b8', fontSize: 9 },
       },
-      grid: { left: 38, right: 42, top: 24, bottom: 22 },
+      grid: { left: 42, right: 44, top: 38, bottom: 24 },
       xAxis: {
         type: 'category',
         data: labels,
@@ -653,13 +652,12 @@ export function buildAutoAsmConvOption(
       legend: {
         type: 'scroll',
         top: 0,
-        left: 38,
-        right: 42,
+        left: 'center',
         textStyle: { color: '#94a3b8', fontSize: 9 },
         pageIconColor: '#94a3b8',
         pageTextStyle: { color: '#94a3b8', fontSize: 9 },
       },
-      grid: { left: 38, right: 42, top: 24, bottom: 22 },
+      grid: { left: 42, right: 44, top: 38, bottom: 24 },
       xAxis: { type: 'category', data: labels, axisLabel: { color: '#94a3b8', fontSize: 9 } },
       yAxis: [
         {

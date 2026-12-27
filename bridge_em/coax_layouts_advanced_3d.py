@@ -30,6 +30,7 @@ from bridge_em.coax_subassemblies_3d import (
     _clamp_wall_port_z,
     _floor_port_offset,
     _append_panel_with_circular_holes,
+    _append_cutaway_wall_with_port_pads,
     _append_circular_cavity_corner_wedges,
     _append_square_cavity_corner_fillets,
     _resolve_cross_coupling_screw_depth,
@@ -250,22 +251,19 @@ def _build_box_grid_coaxial_parts(
         dxf_layer="CAVITY_WALLS",
         dxf_emit=True,
     )
-    _append_panel_with_circular_holes(
+    _append_cutaway_wall_with_port_pads(
         parts=parts,
         part_id_prefix="housing_wall_front",
         name_prefix="Box-Grid Cavity Front Inspection Wall",
-        category="housing",
         material=palette.housing_material,
         color=palette.housing_color,
-        axis="y",
-        u_min=0.0,
-        u_max=h,
-        v_min=x_min_in - t_x_in,
-        v_max=x_max_in + t_x_out,
-        w_min=y_min_in - t_y_neg,
-        w_max=y_min_in,
-        holes_uvr=front_holes_zx,
-        cutaway_hide=True,
+        x_min=x_min_in - t_x_in,
+        x_max=x_max_in + t_x_out,
+        y_min=y_min_in - t_y_neg,
+        y_max=y_min_in,
+        z_min=0.0,
+        z_max=h,
+        holes_zx=front_holes_zx,
         dxf_layer="CAVITY_WALLS",
         dxf_emit=True,
     )
@@ -1030,41 +1028,39 @@ def _build_cul_de_sac_coaxial_parts(
         )
     )
     # Left & Right -Y flanking solid metal blocks (y = y_outer_lo .. -0.5w), bored for side_wall ports when active
-    _append_panel_with_circular_holes(
+    _append_cutaway_wall_with_port_pads(
         parts=parts,
         part_id_prefix="housing_wing_front_left",
         name_prefix="Housing -Y Left Flanking Block",
-        category="housing",
+        pad_id_prefix="housing_wing_front_left_pad",
         material=palette.housing_material,
         color=palette.housing_color,
-        axis="y",
-        u_min=0.0,
-        u_max=h,
-        v_min=x_min_in,
-        v_max=-0.5 * w,
-        w_min=y_outer_lo,
-        w_max=-0.5 * w,
-        holes_uvr=((port_in, cx_p1, r_bore_clr),) if params.port_face == "side_wall" else (),
-        cutaway_hide=True,
+        x_min=x_min_in,
+        x_max=-0.5 * w,
+        y_min=y_outer_lo,
+        y_max=-0.5 * w,
+        z_min=0.0,
+        z_max=h,
+        holes_zx=((port_in, cx_p1, r_bore_clr),) if params.port_face == "side_wall" else (),
         dxf_layer="CAVITY_WALLS",
+        dxf_emit=(params.port_face != "side_wall"),
     )
-    _append_panel_with_circular_holes(
+    _append_cutaway_wall_with_port_pads(
         parts=parts,
         part_id_prefix="housing_wing_front_right",
         name_prefix="Housing -Y Right Flanking Block",
-        category="housing",
+        pad_id_prefix="housing_wing_front_right_pad",
         material=palette.housing_material,
         color=palette.housing_color,
-        axis="y",
-        u_min=0.0,
-        u_max=h,
-        v_min=0.5 * w,
-        v_max=x_max_in,
-        w_min=y_outer_lo,
-        w_max=-0.5 * w,
-        holes_uvr=((port_out, cx_p2, r_bore_clr),) if params.port_face == "side_wall" else (),
-        cutaway_hide=True,
+        x_min=0.5 * w,
+        x_max=x_max_in,
+        y_min=y_outer_lo,
+        y_max=-0.5 * w,
+        z_min=0.0,
+        z_max=h,
+        holes_zx=((port_out, cx_p2, r_bore_clr),) if params.port_face == "side_wall" else (),
         dxf_layer="CAVITY_WALLS",
+        dxf_emit=(params.port_face != "side_wall"),
     )
     # Center pillar stubs at x in [-0.5*t_sep, +0.5*t_sep] separating the left & right staggered Y-walls
     parts.append(
@@ -1768,27 +1764,25 @@ def _build_cascaded_triplet_coaxial_parts(
     )
 
     # 3. Outer -Y Front Wall (directly adjacent to base row; bored for side_wall ports) & Outer +Y Back Wall
-    _append_panel_with_circular_holes(
+    _append_cutaway_wall_with_port_pads(
         parts=parts,
         part_id_prefix="housing_wall_front",
         name_prefix=f"Housing Front (-Y) Wall (t={t_y_neg:.2f} mm)",
-        category="housing",
         material=palette.housing_material,
         color=palette.housing_color,
-        axis="y",
-        u_min=0.0,
-        u_max=h,
-        v_min=x_min_in,
-        v_max=x_max_in,
-        w_min=y_outer_lo,
-        w_max=y_min_in,
-        holes_uvr=(
+        x_min=x_min_in,
+        x_max=x_max_in,
+        y_min=y_outer_lo,
+        y_max=y_min_in,
+        z_min=0.0,
+        z_max=h,
+        holes_zx=(
             ((port_in, cx_p1, r_bore_clr), (port_out, cx_p2, r_bore_clr))
             if params.port_face == "side_wall"
             else ()
         ),
-        cutaway_hide=True,
         dxf_layer="OUTLINE",
+        dxf_emit=True,
     )
     parts.append(
         _make_part(

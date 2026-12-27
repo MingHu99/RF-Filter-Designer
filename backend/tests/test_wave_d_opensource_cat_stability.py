@@ -122,9 +122,10 @@ def test_d1_opensource_stl_gmsh_inverted_fluid_and_palace_csv_to_s2p(
     assert palace_obj["Boundaries"]["LumpedPort"][1]["Direction"] == "+Z"
 
     openems_txt = (job_dir / "run_openems.py").read_text(encoding="utf-8")
-    assert "AddPolyhedronReader" in openems_txt
-    assert "metal_parts.stl" in openems_txt
-    assert "dielectric_substrate.stl" in openems_txt
+    assert "metal_prop.AddBox(" in openems_txt
+    assert "diel_prop.AddBox(" in openems_txt
+    assert "metal_parts.stl" not in openems_txt
+    assert "dielectric_substrate.stl" not in openems_txt
     assert "priority=90" in openems_txt
 
     # Verify AWS Palace postpro/port-S.csv -> Touchstone .s2p conversion

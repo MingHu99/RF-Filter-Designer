@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { EChartsOption } from 'echarts'
-import { Box, Cpu, Download, Eye, Radio, Waves } from 'lucide-react'
+import { Cpu, Download, Eye, Radio, Waves } from 'lucide-react'
 import { postJsonEnvelope } from '../../lib/apiClient'
 import { computeMatrixSignature } from '../../lib/requestEpoch'
 import { useFilterStore } from '../../store/useFilterStore'
@@ -118,7 +118,7 @@ function downloadText(filename: string, text: string) {
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, Number.isFinite(v) ? v : lo))
 
-export function P2FamiliesExtensionCard() {
+export function P2FamiliesExtensionCard({ embedded = false }: { embedded?: boolean } = {}) {
   const spec = useFilterStore((s) => s.spec)
   const activeMatrix = useFilterStore((s) => s.activeMatrix)
   const cavityConfig = useFilterStore((s) => s.cavityConfig)
@@ -138,8 +138,6 @@ export function P2FamiliesExtensionCard() {
   const wgRes = (wave3FamilyData.waveguide as WaveguideResult | null) ?? null
   const drRes = (wave3FamilyData.dr as DrResult | null) ?? null
   const bsRes = (wave3FamilyData.bandstop as BandstopResult | null) ?? null
-  const setWgRes = (next: WaveguideResult | null) =>
-    setWave3FamilyData({ waveguide: next as unknown as Record<string, unknown> | null })
   const setDrRes = (next: DrResult | null) =>
     setWave3FamilyData({ dr: next as unknown as Record<string, unknown> | null })
   const setBsRes = (next: BandstopResult | null) =>
@@ -222,41 +220,6 @@ export function P2FamiliesExtensionCard() {
     }
   }, [bsRes])
 
-  const runWaveguide = async () => {
-    setBusy('wg')
-    setErr(null)
-    setClampNote(null)
-    try {
-      const f0 = clamp(spec.center_freq_mhz, 1200, 250000)
-      const bw = clamp(spec.bandwidth_mhz, Math.max(20, 0.01 * f0), 0.15 * f0)
-      const rl = clamp(spec.return_loss_db, 10, 40)
-      const notes: string[] = []
-      if (Math.abs(f0 - spec.center_freq_mhz) > 1e-3) notes.push(`f₀ 已钳位至 ${f0} MHz`)
-      if (Math.abs(bw - spec.bandwidth_mhz) > 1e-3) notes.push(`BW 已按波导相对带宽范围 [1%, 15%] 调整为 ${bw.toFixed(1)} MHz`)
-      if (notes.length > 0) setClampNote(`矩形波导提示：${notes.join('；')}`)
-      const useMatrix = activeMatrix && activeMatrix.length === spec.order + 2 ? activeMatrix : undefined
-      const { data } = await postJsonEnvelope<WaveguideResult>(
-        '/api/v1/dimension/waveguide-iris',
-        {
-          ...(useMatrix ? { matrix: useMatrix } : {}),
-          order: clamp(Math.round(spec.order), 2, 16),
-          return_loss_db: rl,
-          center_freq_mhz: f0,
-          bandwidth_mhz: bw,
-          include_3d_mesh: true,
-          include_hfss_script: true,
-          export_fmt: 'step',
-        },
-        { fallbackError: '矩形波导综合失败', timeoutMs: 45_000 },
-      )
-      setWgRes({ ...data, _specSig: currentSpecSig })
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusy(null)
-    }
-  }
-
   const runDr = async () => {
     setBusy('dr')
     setErr(null)
@@ -303,10 +266,19 @@ export function P2FamiliesExtensionCard() {
   const runBandstop = async () => {
     setBusy('bs')
     setErr(null)
+    setClampNote(null)
     try {
-      const f0 = clamp(spec.center_freq_mhz, 10, 180000)
-      const bw = clamp(spec.bandwidth_mhz, 0.5, Math.min(45000, 0.45 * f0))
+      const isLpfSpec = spec.filter_type === 'lowpass'
+      const rawF0 = isLpfSpec ? Math.max(100, spec.bandwidth_mhz || spec.center_freq_mhz) : spec.center_freq_mhz
+      const f0 = clamp(rawF0, 10, 180000)
+      const rawBw = isLpfSpec ? Math.max(5, Math.min(45000, f0 * 0.08)) : spec.bandwidth_mhz
+      const bw = clamp(rawBw, 0.5, Math.min(45000, 0.45 * f0))
       const rl = clamp(spec.return_loss_db, 10, 38)
+      if (isLpfSpec) {
+        setClampNote(
+          `带阻提示：当前阶段 ① 处于低通模式，已自动按 f₀=${f0.toFixed(0)} MHz、8% 相对阻带带宽 (${bw.toFixed(1)} MHz) 综合陷波原型`,
+        )
+      }
       const { data } = await postJsonEnvelope<BandstopResult>(
         '/api/v1/synthesize/bandstop',
         {
@@ -333,13 +305,13 @@ export function P2FamiliesExtensionCard() {
 
   return (
     <div
-      className="rounded-lg p-2.5 space-y-2 text-[11px] shrink-0"
-      style={{ background: 'var(--s1)', border: '1px solid var(--ln)' }}
+      className={embedded ? 'pt-2 space-y-2 text-[11px] shrink-0' : 'rounded-lg p-2.5 space-y-2 text-[11px] shrink-0'}
+      style={embedded ? undefined : { background: 'var(--s1)', border: '1px solid var(--ln)' }}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--t0)' }}>
           <Waves className="w-3.5 h-3.5" style={{ color: 'var(--ac)' }} />
-          <span>特种工艺族：矩形波导膜片 · TE01δ 介质谐振器 · 带阻/陷波综合</span>
+          <span>特种工艺族：TE₀₁δ 介质谐振器 · 带阻/陷波综合</span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <select
@@ -356,9 +328,6 @@ export function P2FamiliesExtensionCard() {
             <option value="bmt_24">BMT (εr=24)</option>
             <option value="alumina_98">Alumina (εr=9.8)</option>
           </select>
-          <button type="button" onClick={runWaveguide} disabled={busy !== null} className="rf-btn sm ghost">
-            <Box className="w-3 h-3" /> {busy === 'wg' ? '计算中...' : '矩形波导综合'}
-          </button>
           <button type="button" onClick={runDr} disabled={busy !== null} className="rf-btn sm ghost">
             <Cpu className="w-3 h-3" /> {busy === 'dr' ? '计算中...' : '介质谐振器 TE01δ'}
           </button>

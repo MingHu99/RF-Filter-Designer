@@ -18,7 +18,11 @@ from typing import Literal
 import numpy as np
 
 from app.core.matrix import CouplingMatrix
-from app.core.response import lowpass_to_bandpass_freq_mhz, simulate_coupling_matrix
+from app.core.response import (
+    bandpass_to_lowpass_omega,
+    lowpass_to_bandpass_freq_mhz,
+    simulate_coupling_matrix,
+)
 
 
 @dataclass(frozen=True)
@@ -483,4 +487,315 @@ def compute_parametric_sweep(
         unit="%",
         freq_mhz=freq_mhz,
         traces=traces,
+    )
+
+
+@dataclass(frozen=True)
+class LocalSensitivityItem:
+    """Analytical local sensitivity ∂S/∂M_ij at a single queried frequency point."""
+
+    param_key: str
+    label: str
+    kind: Literal["resonator", "io_coupling", "main_coupling", "cross_coupling"]
+    row: int
+    col: int
+    nominal_value: float
+    ds11_db_per_m: float
+    ds21_db_per_m: float
+    ds11_mag_per_m: float
+    ds21_mag_per_m: float
+    step_desc: str
+    step_ds11_db: float
+    step_ds21_db: float
+    step_ds11_mag: float
+    step_ds21_mag: float
+    score: float
+    share_pct: float
+    tuning_hint: str
+    target_3d: dict[str, object]
+
+
+@dataclass(frozen=True)
+class LocalSensitivityResult:
+    """Exact single-frequency adjoint sensitivity ranking for Response -> Topology -> 3D linkage."""
+
+    freq_mhz: float
+    omega_norm: float
+    target_param: Literal["s11", "s21"]
+    s11_db: float
+    s21_db: float
+    s11_mag: float
+    s21_mag: float
+    items: list[LocalSensitivityItem]
+    top_label: str
+    summary: str
+
+
+def compute_local_frequency_sensitivity(
+    cm: CouplingMatrix,
+    *,
+    freq_mhz: float,
+    center_freq_mhz: float,
+    bandwidth_mhz: float,
+    unloaded_q: float | list[float] | None = None,
+    filter_type: str = "bandpass",
+    target_param: Literal["s11", "s21"] = "s11",
+) -> LocalSensitivityResult:
+    """Compute exact closed-form adjoint derivatives ∂S11/∂M_pq and ∂S21/∂M_pq at one frequency.
+
+    Solves A(Omega*) G = [e_0, e_{N+1}] once and evaluates:
+      dS11 / dM_pq = -2j * (2 - delta_pq) * G[p, 0] * G[q, 0]
+      dS21 / dM_pq = +2j * (G[p, L] * G[q, 0] + (1 - delta_pq) * G[q, L] * G[p, 0])
+    where G = A^{-1} is symmetric (reciprocal network).
+    """
+    n = cm.order
+    n2 = n + 2
+    m_arr = np.asarray(cm.matrix, dtype=np.float64)
+    bw = max(1e-6, float(bandwidth_mhz))
+    f0 = max(1e-6, float(center_freq_mhz))
+    f_q = float(freq_mhz)
+    is_lpf = str(filter_type or "").lower() == "lowpass"
+
+    if is_lpf:
+        if f_q < 0.0:
+            raise ValueError(f"Lowpass query frequency must be >= 0 MHz, got {f_q}.")
+        omega = f_q / bw
+    else:
+        if f_q <= 0.0:
+            raise ValueError(f"Bandpass query frequency must be > 0 MHz, got {f_q}.")
+        omega = float(bandpass_to_lowpass_omega(np.asarray([f_q], dtype=np.float64), f0, bw)[0])
+
+    # Build normalized dissipation vector sigma_i = 1 / (FBW * Q_u,i)
+    sigma = np.zeros(n, dtype=np.float64)
+    if unloaded_q is not None:
+        fbw_eff = 1.0 if is_lpf else (bw / f0)
+        if isinstance(unloaded_q, (list, tuple, np.ndarray)):
+            q_arr = np.asarray(unloaded_q, dtype=np.float64).ravel()
+            if q_arr.size != n:
+                raise ValueError(f"unloaded_q list length ({q_arr.size}) must match filter order ({n}).")
+            for idx_q in range(n):
+                if q_arr[idx_q] > 0.0 and math.isfinite(float(q_arr[idx_q])):
+                    sigma[idx_q] = 1.0 / (fbw_eff * float(q_arr[idx_q]))
+        elif float(unloaded_q) > 0.0 and math.isfinite(float(unloaded_q)):
+            sigma[:] = 1.0 / (fbw_eff * float(unloaded_q))
+
+    # Solve A(omega) @ G_cols = [e_0, e_{N+1}]
+    u_diag = np.zeros(n2, dtype=np.float64)
+    u_diag[1 : n + 1] = 1.0
+    r_diag = np.zeros(n2, dtype=np.float64)
+    r_diag[0] = 1.0
+    r_diag[n + 1] = 1.0
+    r_diag[1 : n + 1] = sigma
+
+    a_mat = m_arr.astype(np.complex128) + omega * np.diag(u_diag) - 1j * np.diag(r_diag)
+    rhs = np.zeros((n2, 2), dtype=np.complex128)
+    rhs[0, 0] = 1.0
+    rhs[n + 1, 1] = 1.0
+    try:
+        g_cols = np.linalg.solve(a_mat, rhs)
+    except np.linalg.LinAlgError:
+        g_cols, *_ = np.linalg.lstsq(a_mat, rhs, rcond=None)
+
+    g0 = g_cols[:, 0]
+    gl = g_cols[:, 1]
+    s11 = complex(1.0 + 2j * g0[0])
+    s21 = complex(-2j * gl[0])
+    s11_mag = abs(s11)
+    s21_mag = abs(s21)
+    s11_db = float(20.0 * math.log10(max(s11_mag, 1e-12)))
+    s21_db = float(20.0 * math.log10(max(s21_mag, 1e-12)))
+
+    db_scale = 20.0 / math.log(10.0)
+    s11_sq = max(s11_mag * s11_mag, 1e-12)
+    s21_sq = max(s21_mag * s21_mag, 1e-12)
+    u_s11 = s11.conjugate() / max(s11_mag, 1e-12)
+    u_s21 = s21.conjugate() / max(s21_mag, 1e-12)
+
+    raw_rows: list[dict[str, object]] = []
+    df_step_mhz = max(0.05, round(bw * 0.005, 3))  # 0.5% BW physical step for resonators
+    dm_diag_for_plus_df = -(2.0 * df_step_mhz) / bw
+
+    # 1. Resonator self-couplings M[i, i]
+    for i in range(1, n + 1):
+        ds11_dm = -2j * g0[i] * g0[i]
+        ds21_dm = 2j * gl[i] * g0[i]
+
+        ds11_mag_dm = float(np.real(u_s11 * ds11_dm))
+        ds21_mag_dm = float(np.real(u_s21 * ds21_dm))
+        ds11_db_dm = float(db_scale * np.real(s11.conjugate() * ds11_dm) / s11_sq)
+        ds21_db_dm = float(db_scale * np.real(s21.conjugate() * ds21_dm) / s21_sq)
+
+        # Physical perturbation: +df_step_mhz frequency shift => dm = -2*df/BW
+        step_ds11_mag = ds11_mag_dm * dm_diag_for_plus_df
+        step_ds21_mag = ds21_mag_dm * dm_diag_for_plus_df
+        step_ds11_db = ds11_db_dm * dm_diag_for_plus_df
+        step_ds21_db = ds21_db_dm * dm_diag_for_plus_df
+
+        if target_param == "s11":
+            # Improving RL means lowering |S11| (negative step_ds11_mag)
+            if abs(step_ds11_mag) < 1e-5:
+                hint = f"R{i} 在该频点对 S11 近似驻点"
+            elif step_ds11_mag < 0.0:
+                hint = f"↑ 调高 R{i} 谐振频率（旋出调谐螺钉 / 略减谐振杆长）可压低 |S11|"
+            else:
+                hint = f"↓ 调低 R{i} 谐振频率（旋入调谐螺钉 / 略增谐振杆长）可压低 |S11|"
+            score = abs(step_ds11_mag)
+        else:
+            if abs(step_ds21_mag) < 1e-5:
+                hint = f"R{i} 在该频点对 S21 近似驻点"
+            elif step_ds21_mag < 0.0:
+                hint = f"↑ 调高 R{i} 频率可加深阻带抑制（↓ 调低可提升通带 S21）"
+            else:
+                hint = f"↓ 调低 R{i} 频率可加深阻带抑制（↑ 调高可提升通带 S21）"
+            score = abs(step_ds21_mag)
+
+        raw_rows.append(
+            {
+                "param_key": f"M_{i}_{i}",
+                "label": f"R{i} 谐振腔 (M{i},{i})",
+                "kind": "resonator",
+                "row": i,
+                "col": i,
+                "nominal_value": round(float(m_arr[i, i]), 5),
+                "ds11_db_per_m": round(ds11_db_dm, 3),
+                "ds21_db_per_m": round(ds21_db_dm, 3),
+                "ds11_mag_per_m": round(ds11_mag_dm, 5),
+                "ds21_mag_per_m": round(ds21_mag_dm, 5),
+                "step_desc": f"+{df_step_mhz:g} MHz",
+                "step_ds11_db": round(step_ds11_db, 3),
+                "step_ds21_db": round(step_ds21_db, 3),
+                "step_ds11_mag": round(step_ds11_mag, 5),
+                "step_ds21_mag": round(step_ds21_mag, 5),
+                "score": score,
+                "tuning_hint": hint,
+                "target_3d": {"kind": "resonator", "index": i},
+            }
+        )
+
+    # 2. Active off-diagonal couplings M[i, j] (i < j)
+    for i in range(n2):
+        for j in range(i + 1, n2):
+            val = float(m_arr[i, j])
+            if abs(val) < 1e-6:
+                continue
+            ds11_dm = -4j * g0[i] * g0[j]
+            ds21_dm = 2j * (gl[i] * g0[j] + gl[j] * g0[i])
+
+            ds11_mag_dm = float(np.real(u_s11 * ds11_dm))
+            ds21_mag_dm = float(np.real(u_s21 * ds21_dm))
+            ds11_db_dm = float(db_scale * np.real(s11.conjugate() * ds11_dm) / s11_sq)
+            ds21_db_dm = float(db_scale * np.real(s21.conjugate() * ds21_dm) / s21_sq)
+
+            # Physical perturbation: +1% stronger coupling magnitude |M_ij|
+            dm_plus_1pct = 0.01 * val
+            step_ds11_mag = ds11_mag_dm * dm_plus_1pct
+            step_ds21_mag = ds21_mag_dm * dm_plus_1pct
+            step_ds11_db = ds11_db_dm * dm_plus_1pct
+            step_ds21_db = ds21_db_dm * dm_plus_1pct
+
+            is_io = i == 0 or j == n + 1
+            is_main = (not is_io) and (j == i + 1)
+            kind: Literal["io_coupling", "main_coupling", "cross_coupling"] = (
+                "io_coupling" if is_io else "main_coupling" if is_main else "cross_coupling"
+            )
+            n_i = _node_name(i, n)
+            n_j = _node_name(j, n)
+            kind_cn = "端口抽头" if is_io else "主耦合窗" if is_main else "交叉耦合"
+            if is_io:
+                target_3d: dict[str, object] = {"kind": "port", "index": 1 if i == 0 else 2}
+                phys_inc = "抬高抽头/加宽端口窗"
+                phys_dec = "降低抽头/收窄端口窗"
+            elif is_main:
+                target_3d = {"kind": "coupling", "pair": [i, j]}
+                phys_inc = "加宽耦合窗 / 旋出耦合螺钉"
+                phys_dec = "收窄耦合窗 / 旋入耦合螺钉"
+            else:
+                target_3d = {"kind": "coupling", "pair": [i, j]}
+                phys_inc = "增强交叉探针/窗口耦合"
+                phys_dec = "减弱交叉探针/窗口耦合"
+
+            if target_param == "s11":
+                if abs(step_ds11_mag) < 1e-5:
+                    hint = f"{n_i}–{n_j} 在该频点对 S11 近似驻点"
+                elif step_ds11_mag < 0.0:
+                    hint = f"↑ 增强 {n_i}–{n_j} 耦合（{phys_inc}）可压低 |S11|"
+                else:
+                    hint = f"↓ 减弱 {n_i}–{n_j} 耦合（{phys_dec}）可压低 |S11|"
+                score = abs(step_ds11_mag)
+            else:
+                if abs(step_ds21_mag) < 1e-5:
+                    hint = f"{n_i}–{n_j} 在该频点对 S21 近似驻点"
+                elif step_ds21_mag < 0.0:
+                    hint = f"↑ 增强 {n_i}–{n_j} 耦合（{phys_inc}）可压低 |S21|"
+                else:
+                    hint = f"↓ 减弱 {n_i}–{n_j} 耦合（{phys_dec}）可压低 |S21|"
+                score = abs(step_ds21_mag)
+
+            raw_rows.append(
+                {
+                    "param_key": f"M_{i}_{j}",
+                    "label": f"{n_i}–{n_j} {kind_cn}",
+                    "kind": kind,
+                    "row": i,
+                    "col": j,
+                    "nominal_value": round(val, 5),
+                    "ds11_db_per_m": round(ds11_db_dm, 3),
+                    "ds21_db_per_m": round(ds21_db_dm, 3),
+                    "ds11_mag_per_m": round(ds11_mag_dm, 5),
+                    "ds21_mag_per_m": round(ds21_mag_dm, 5),
+                    "step_desc": "+1% 耦合",
+                    "step_ds11_db": round(step_ds11_db, 3),
+                    "step_ds21_db": round(step_ds21_db, 3),
+                    "step_ds11_mag": round(step_ds11_mag, 5),
+                    "step_ds21_mag": round(step_ds21_mag, 5),
+                    "score": score,
+                    "tuning_hint": hint,
+                    "target_3d": target_3d,
+                }
+            )
+
+    raw_rows.sort(key=lambda r: (-float(r["score"]), str(r["param_key"])))
+    total_score = sum(float(r["score"]) for r in raw_rows)
+    items = [
+        LocalSensitivityItem(
+            param_key=str(r["param_key"]),
+            label=str(r["label"]),
+            kind=r["kind"],  # type: ignore[arg-type]
+            row=int(r["row"]),  # type: ignore[arg-type]
+            col=int(r["col"]),  # type: ignore[arg-type]
+            nominal_value=float(r["nominal_value"]),  # type: ignore[arg-type]
+            ds11_db_per_m=float(r["ds11_db_per_m"]),  # type: ignore[arg-type]
+            ds21_db_per_m=float(r["ds21_db_per_m"]),  # type: ignore[arg-type]
+            ds11_mag_per_m=float(r["ds11_mag_per_m"]),  # type: ignore[arg-type]
+            ds21_mag_per_m=float(r["ds21_mag_per_m"]),  # type: ignore[arg-type]
+            step_desc=str(r["step_desc"]),
+            step_ds11_db=float(r["step_ds11_db"]),  # type: ignore[arg-type]
+            step_ds21_db=float(r["step_ds21_db"]),  # type: ignore[arg-type]
+            step_ds11_mag=float(r["step_ds11_mag"]),  # type: ignore[arg-type]
+            step_ds21_mag=float(r["step_ds21_mag"]),  # type: ignore[arg-type]
+            score=round(float(r["score"]), 6),  # type: ignore[arg-type]
+            share_pct=round((float(r["score"]) / total_score) * 100.0, 1) if total_score > 1e-12 else 0.0,  # type: ignore[arg-type]
+            tuning_hint=str(r["tuning_hint"]),
+            target_3d=r["target_3d"],  # type: ignore[arg-type]
+        )
+        for r in raw_rows
+    ]
+    top_label = items[0].label if items else "—"
+    param_upper = target_param.upper()
+    summary = (
+        f"频点 {f_q:.2f} MHz (Ω={omega:+.3f})：S11={s11_db:.2f} dB, S21={s21_db:.2f} dB；"
+        f"对 {param_upper} 最敏感部件为「{top_label}」"
+        + (f"（贡献占比 {items[0].share_pct:.1f}%）。" if items else "。")
+    )
+    return LocalSensitivityResult(
+        freq_mhz=round(f_q, 4),
+        omega_norm=round(omega, 5),
+        target_param=target_param,
+        s11_db=round(s11_db, 3),
+        s21_db=round(s21_db, 3),
+        s11_mag=round(s11_mag, 5),
+        s21_mag=round(s21_mag, 5),
+        items=items,
+        top_label=top_label,
+        summary=summary,
     )

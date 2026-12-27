@@ -8,6 +8,7 @@ project file, never touches user-open projects, and shuts down cleanly on exit.
 from __future__ import annotations
 
 import csv
+import gc
 import json
 import math
 import os
@@ -18,8 +19,20 @@ import traceback
 
 
 def _emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(obj, ensure_ascii=True) + "\n")
     sys.stdout.flush()
+
+
+def _reconfigure_stdio_utf8() -> None:
+    """Force UTF-8 JSON-lines stdio before any stdin/stdout IO."""
+    for stream in (sys.stdout, sys.stdin):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 
 def _list_aedt_pids() -> set[int] | None:
@@ -662,6 +675,7 @@ def _verify_desktop_ownership(oDesktop, pre_pids: set[int] | None) -> tuple[bool
 
 
 def main() -> None:
+    _reconfigure_stdio_utf8()
     import pythoncom
     import win32com.client
 
@@ -814,6 +828,7 @@ def main() -> None:
                     if oProject is None:
                         raise RuntimeError("Cannot rebuild_stage before init.")
                     prev_names: list[str] = []
+                    d_obj = None
                     if delete_prev:
                         for d_obj in designs.values():
                             try:
@@ -822,6 +837,21 @@ def main() -> None:
                                     prev_names.append(dn)
                             except Exception:
                                 pass
+                    # Release every COM design reference held by the worker BEFORE running the
+                    # build script or deleting prev_names. In AEDT 2026.1, deleting/replacing the
+                    # active solved design while pywin32 wrappers still hold it can fail with
+                    # RPC_E_SERVERFAULT ("服务器出现意外情况").
+                    designs.clear()
+                    design_sweep_cfgs.clear()
+                    deriv_enabled_designs.clear()
+                    d_obj = None
+                    des = None
+                    oEven = None
+                    oOdd = None
+                    oFull = None
+                    oVerify = None
+                    ns = None
+                    gc.collect()
                     with open(build_script_path, encoding="utf-8") as _script_f:
                         script_src = _script_f.read()
                     ns = {
@@ -832,9 +862,6 @@ def main() -> None:
                         "__WORKER_SKIP_SOLVE__": True,
                     }
                     exec(compile(script_src, build_script_path, "exec"), ns)
-                    designs.clear()
-                    design_sweep_cfgs.clear()
-                    deriv_enabled_designs.clear()
                     base_sw = _extract_sweep_cfg(ns)
                     use_even_odd = bool(half_symmetry and odd_name)
                     new_active_names: set[str] = set()
@@ -1101,6 +1128,25 @@ def main() -> None:
                     oDesktop.RestoreWindow()
                 except Exception:
                     pass
+        except Exception:
+            pass
+        try:
+            # Deterministically drop ALL COM wrappers before CoUninitialize() so AEDT can be
+            # closed cleanly instead of remaining locked by lingering pywin32 references.
+            designs.clear()
+            design_sweep_cfgs.clear()
+            deriv_enabled_designs.clear()
+            oProject = None
+            oDesktop = None
+            oAnsoftApp = None
+            oEven = None
+            oOdd = None
+            oFull = None
+            oVerify = None
+            d_obj = None
+            des = None
+            ns = None
+            gc.collect()
         except Exception:
             pass
         try:

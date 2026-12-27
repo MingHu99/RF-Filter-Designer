@@ -141,6 +141,13 @@ export function CoaxStage3HfssHub() {
     writebackAutoAsmToWorkspace,
   } = useEmWorkbench()
   const hoveredResonatorIdx = useFilterStore((s) => s.hoveredResonatorIdx)
+  const hoveredCouplingPair = useFilterStore((s) => s.hoveredCouplingPair)
+  const hoveredPortIdx = useFilterStore((s) => s.hoveredPortIdx)
+  const setHoveredCouplingPair = useFilterStore((s) => s.setHoveredCouplingPair)
+  const setHoveredPortIdx = useFilterStore((s) => s.setHoveredPortIdx)
+  const linked3DFocusTarget = useFilterStore((s) => s.linked3DFocusTarget)
+  const linked3DFocusSeq = useFilterStore((s) => s.linked3DFocusSeq)
+  const clearLinked3DFocus = useFilterStore((s) => s.clearLinked3DFocus)
 
   const asmAdvice = evaluateAutoAsmAdvice({
     job: autoAsmJob,
@@ -187,7 +194,7 @@ export function CoaxStage3HfssHub() {
           <div ref={s3HostRef} className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
             {/* Left Primary HFSS / Auto-ASM Console ([E1] — V7 Resizable!) */}
             <aside
-              className="rf-split-lg shrink-0 overflow-y-auto p-2.5 space-y-2.5 border-b lg:border-b-0"
+              className="rf-split-lg shrink-0 overflow-y-auto p-2.5 space-y-2.5 border-b lg:border-b-0 max-lg:max-h-[45vh]"
               style={
                 {
                   '--pane-w': `${stage3HfssW}px`,
@@ -579,33 +586,34 @@ export function CoaxStage3HfssHub() {
             <div className="flex-1 min-w-0 min-h-0 flex flex-col p-2 gap-2 overflow-y-auto">
               {/* Top Horizontal Full-State Iteration Timeline Strip ([E2]) */}
               <div
-                className="shrink-0 rounded-md px-2.5 py-1.5 flex items-center gap-1.5 overflow-x-auto text-[10.5px]"
+                className="shrink-0 rounded-md px-2.5 py-1.5 flex items-center gap-2 text-[10.5px]"
                 style={{ background: 'var(--s2)', border: '1px solid var(--ln)' }}
               >
-                <span className="inline-flex items-center gap-1 shrink-0 font-semibold" style={{ color: 'var(--t1)' }}>
-                  <History className="w-3 h-3" style={{ color: 'var(--ac)' }} /> 全状态演进时间轴:
-                </span>
-                {tuningTimeline.length > 0 ? (
-                  tuningTimeline.slice(-10).map((r) => (
-                    <button
-                      key={r.id}
-                      type="button"
-                      onClick={() => {
-                        restoreTuningRound(r.id)
-                        pendingRollbackRefreshRef.current = true
-                      }}
-                      className={`rf-btn sm rf-mono shrink-0 ${activeTimelineId === r.id ? 'acc' : 'ghost'}`}
-                    >
-                      #{r.round} {r.label}
-                      {r.rlDb != null ? ` · ${r.rlDb.toFixed(1)}dB` : ''}
-                    </button>
-                  ))
-                ) : (
-                  <span className="text-[10.5px]" style={{ color: 'var(--t3)' }}>
-                    #0 基准已就绪 · 运行 Auto-ASM 或应用调谐后自动记录每轮快照与 🏆 Best RL
+                <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto">
+                  <span className="inline-flex items-center gap-1 shrink-0 font-semibold" style={{ color: 'var(--t1)' }}>
+                    <History className="w-3 h-3" style={{ color: 'var(--ac)' }} /> 全状态演进时间轴:
                   </span>
-                )}
-                <div className="flex-1" />
+                  {tuningTimeline.length > 0 ? (
+                    tuningTimeline.slice(-10).map((r) => (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => {
+                          restoreTuningRound(r.id)
+                          pendingRollbackRefreshRef.current = true
+                        }}
+                        className={`rf-btn sm rf-mono shrink-0 ${activeTimelineId === r.id ? 'acc' : 'ghost'}`}
+                      >
+                        #{r.round} {r.label}
+                        {r.rlDb != null ? ` · ${r.rlDb.toFixed(1)}dB` : ''}
+                      </button>
+                    ))
+                  ) : (
+                    <span className="text-[10.5px] whitespace-nowrap" style={{ color: 'var(--t3)' }}>
+                      #0 基准已就绪 · 运行 Auto-ASM 或应用调谐后自动记录每轮快照与 🏆 Best RL
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
@@ -934,9 +942,16 @@ export function CoaxStage3HfssHub() {
                       sceneData={sceneData}
                       className="h-full w-full"
                       hoveredResonatorIdx={hoveredResonatorIdx}
+                      hoveredCouplingPair={hoveredCouplingPair}
+                      hoveredPortIdx={hoveredPortIdx}
+                      focusTarget={linked3DFocusTarget}
+                      focusRequestSeq={linked3DFocusSeq}
                       liveScrewDepthsMm={liveTuneState?.screwDepths ?? null}
                       liveIrisScrewDepthsMm={liveIrisScrewDepthsMap}
                       onHoverResonator={setHoveredResonatorIdx}
+                      onHoverCouplingPair={setHoveredCouplingPair}
+                      onHoverPort={setHoveredPortIdx}
+                      onClearFocusTarget={clearLinked3DFocus}
                     />
                   </div>
                 </div>

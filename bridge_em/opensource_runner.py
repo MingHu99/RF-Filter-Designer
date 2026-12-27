@@ -32,7 +32,7 @@ import numpy as np
 from bridge_em.geometry_3d import Filter3DModel, export_step_string
 from bridge_em.hfss_scripts import build_openems_palace_bundle
 from bridge_em.model_factory import build_model_from_payload
-from bridge_em.primitives_3d import AnnularCylinderPrimitive3D, CylinderPrimitive3D, _make_part
+from bridge_em.primitives_3d import AnnularCylinderPrimitive3D, BoxPrimitive3D, CylinderPrimitive3D, PartMesh3D, _make_part
 from bridge_em.solvers import extract_coaxial_port_planes
 
 _JOB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$")
@@ -269,6 +269,13 @@ def _dft_openems_port_pair(
     return uf, if_vec
 
 
+def _te10_impedance(f_hz: np.ndarray, cutoff_hz: float) -> np.ndarray:
+    """Air-filled rectangular guide impedance for propagating TE10 power waves."""
+    if not np.isfinite(cutoff_hz) or cutoff_hz <= 0 or np.any(f_hz <= cutoff_hz):
+        raise ValueError("TE10 power-wave frequencies must exceed the positive waveguide cutoff.")
+    return 376.730313668 / np.sqrt(1.0 - (cutoff_hz / f_hz) ** 2)
+
+
 def convert_openems_probes_to_s2p(
     job_dir: Path,
     *,
@@ -276,6 +283,7 @@ def convert_openems_probes_to_s2p(
     f_stop_hz: float,
     num_points: int = 201,
     z0_ohm: float = 50.0,
+    te10_cutoff_hz: float | None = None,
     quality_out: dict[str, Any] | None = None,
 ) -> Path | None:
     """Compute full multi-port Touchstone .s2p/.s3p from native openEMS.exe port probes via DFT."""
@@ -283,6 +291,16 @@ def convert_openems_probes_to_s2p(
 
     z0_val = max(1.0, float(z0_ohm))
     f_sweep = np.linspace(float(f_start_hz), float(f_stop_hz), max(11, int(num_points)))
+    # Both TE10 probes are area-normalized by openEMS; the XML current weight
+    # accounts for the dual grid. Equal apertures share the same power normalization.
+    z_ref: float | np.ndarray = z0_val
+    reference_header = f"# MHz S RI R {z0_val:g}"
+    if te10_cutoff_hz is not None:
+        z_ref = _te10_impedance(f_sweep, te10_cutoff_hz)
+        # Touchstone 1.x has just one scalar R for the entire sweep.
+        reference_header = (
+            f"! TE10 modal S, cutoff {te10_cutoff_hz:.12g} Hz, R is nominal only.\n{reference_header}"
+        )
     missing_probes: list[str] = []
     inferred_entries: list[str] = []
     clipped_count = 0
@@ -307,7 +325,7 @@ def convert_openems_probes_to_s2p(
             if exc_pair is None or exc_pair[1] is None:
                 return None
             uf_c, if_c = exc_pair
-            u_inc_c = 0.5 * (uf_c + z0_val * if_c)
+            u_inc_c = 0.5 * (uf_c + z_ref * if_c)
             denom_c = np.where(np.abs(u_inc_c) > 1e-18, u_inc_c, 1e-18 + 0j)
             for r_idx in exc_ports:
                 resp_pair = _dft_openems_port_pair(
@@ -321,7 +339,7 @@ def convert_openems_probes_to_s2p(
                 else:
                     uf_r, if_r = resp_pair
                     if if_r is not None:
-                        s_rc = (0.5 * (uf_r - z0_val * if_r)) / denom_c
+                        s_rc = (0.5 * (uf_r - z_ref * if_r)) / denom_c
                     else:
                         s_rc = uf_r / denom_c
                 s_abs = np.abs(s_rc)
@@ -335,8 +353,8 @@ def convert_openems_probes_to_s2p(
 
         if n_ports == 3:
             lines = [
-                "! openEMS native full 3-port FDTD output (multi-excitation XML + STL solver)",
-                f"# MHz S RI R {z0_val:g}",
+                "! openEMS native full 3-port FDTD output (multi-excitation XML solver)",
+                reference_header,
             ]
             for k_f, f_hz in enumerate(f_sweep):
                 s11, s12, s13 = s_mat[k_f, 0, 0], s_mat[k_f, 0, 1], s_mat[k_f, 0, 2]
@@ -373,8 +391,8 @@ def convert_openems_probes_to_s2p(
             return s3p_out
 
         lines = [
-            "! openEMS native full 2-port FDTD output (multi-excitation XML + STL solver)",
-            f"# MHz S RI R {z0_val:g}",
+            "! openEMS native full 2-port FDTD output (multi-excitation XML solver)",
+            reference_header,
         ]
         for k_f, f_hz in enumerate(f_sweep):
             s11, s21 = s_mat[k_f, 0, 0], s_mat[k_f, 1, 0]
@@ -411,8 +429,8 @@ def convert_openems_probes_to_s2p(
         return None
     uf1, if1 = pair1
 
-    u1_inc = 0.5 * (uf1 + z0_val * if1)
-    u1_ref = 0.5 * (uf1 - z0_val * if1)
+    u1_inc = 0.5 * (uf1 + z_ref * if1)
+    u1_ref = 0.5 * (uf1 - z_ref * if1)
     denom = np.where(np.abs(u1_inc) > 1e-18, u1_inc, 1e-18 + 0j)
     s11 = u1_ref / denom
 
@@ -421,7 +439,7 @@ def convert_openems_probes_to_s2p(
         missing_probes.append("port_ut2")
         s21 = np.zeros_like(s11)
     elif pair2[1] is not None:
-        s21 = (0.5 * (pair2[0] - z0_val * pair2[1])) / denom
+        s21 = (0.5 * (pair2[0] - z_ref * pair2[1])) / denom
     else:
         s21 = pair2[0] / denom
 
@@ -441,7 +459,7 @@ def convert_openems_probes_to_s2p(
             missing_probes.append("port_ut3")
             s31 = np.zeros_like(s11)
         elif pair3[1] is not None:
-            s31 = (0.5 * (pair3[0] - z0_val * pair3[1])) / denom
+            s31 = (0.5 * (pair3[0] - z_ref * pair3[1])) / denom
         else:
             s31 = pair3[0] / denom
         s31_abs = np.abs(s31)
@@ -451,7 +469,7 @@ def convert_openems_probes_to_s2p(
         inferred_entries.append("仅单端口激励：S22/S23/S32/S33 未实际求解（已置零，需全三端口激励）")
         lines = [
             "! openEMS native 3-port FDTD output (legacy Port-1-only excitation fallback)",
-            f"# MHz S RI R {z0_val:g}",
+            reference_header,
         ]
         for f_hz, a, b, c in zip(f_sweep, s11, s21, s31, strict=True):
             lines.append(
@@ -480,7 +498,7 @@ def convert_openems_probes_to_s2p(
     inferred_entries.append("仅单端口激励：假设 S12=S21 且 S22=S11（非对称结构输出端口匹配可能失真）")
     lines = [
         "! openEMS native FDTD output (legacy Port-1-only excitation fallback; assumes symmetric S22=S11)",
-        f"# MHz S RI R {z0_val:g}",
+        reference_header,
     ]
     for f_hz, a, b in zip(f_sweep, s11, s21, strict=True):
         lines.append(
@@ -908,6 +926,23 @@ def _partition_model_materials(
     for idx, grp in enumerate(groups, start=1):
         grp["priority"] = 50 + idx
     return metal_parts, groups, housing_min, housing_max
+
+
+def _openems_geometry(parts: list[PartMesh3D], prefix: str, job_dir: Path | None = None) -> dict[str, Any]:
+    """Use the same deterministic primitive list for script generation and job staging."""
+    boxes = []
+    files: list[str] = []
+    for part in parts:
+        if part.primitives and all(isinstance(p, BoxPrimitive3D) for p in part.primitives):
+            boxes.extend(p.bounds_mm for p in part.primitives)
+            continue
+        name = f"{prefix}_part_{len(files) + 1:02d}"
+        files.append(f"{name}.stl")
+        if job_dir is not None:
+            if not part.is_watertight:
+                raise ValueError(f"openEMS requires a closed STL for part {part.id}")
+            _write_ascii_stl([part], job_dir / files[-1], name)
+    return {"boxes": boxes, "stl_files": files}
 
 
 def _write_ascii_stl(parts: list[Any], out_path: Path, solid_name: str) -> int:
@@ -1341,6 +1376,7 @@ def prepare_openems_palace_bundle(
             "er": g["er"],
             "tan_d": g["tan_d"],
             "stl_file": g["stl_file"],
+            "geometry": _openems_geometry(g["parts"], f"dielectric_{g['key']}"),
             "step_file": g["step_file"],
             "priority": g["priority"],
             "part_bboxes": g["part_bboxes"],
@@ -1371,6 +1407,7 @@ def prepare_openems_palace_bundle(
         bbox_max_mm=bbox_max_mm,
         port_specs=port_specs,
         has_metal_stl=len(metal_parts) > 0,
+        metal_geometry=_openems_geometry(metal_parts, "metal"),
         has_dielectric_stl=len(diel_groups) > 0,
         dielectric_groups=diel_group_meta,
         substrate_height_mm=sub_h_mm,
@@ -1432,6 +1469,7 @@ def launch_opensource_em_job(
             (job_dir / "filter_model.step").write_text(resolved_step, encoding="utf-8")
         if built_model is not None:
             if metal_parts:
+                _openems_geometry(metal_parts, "metal", job_dir)
                 _write_ascii_stl(metal_parts, job_dir / "metal_parts.stl", "FilterMetal")
                 metal_sub = Filter3DModel(
                     filter_kind=built_model.filter_kind,
@@ -1445,6 +1483,7 @@ def launch_opensource_em_job(
                     encoding="utf-8",
                 )
             for grp in diel_groups:
+                _openems_geometry(grp["parts"], f"dielectric_{grp['key']}", job_dir)
                 _write_ascii_stl(grp["parts"], job_dir / grp["stl_file"], f"Diel_{grp['key']}")
                 diel_sub = Filter3DModel(
                     filter_kind=built_model.filter_kind,
@@ -1611,6 +1650,7 @@ def launch_opensource_em_job(
                     f_stop_hz=float(meta_oems.get("f_stop_hz", (center_freq_mhz + 1.5 * bandwidth_mhz) * 1e6)),
                     num_points=int(meta_oems.get("num_points", 201)),
                     z0_ohm=float(meta_oems.get("z0_ohm", 50.0)),
+                    te10_cutoff_hz=meta_oems.get("te10_cutoff_hz"),
                     quality_out=em_quality,
                 )
 

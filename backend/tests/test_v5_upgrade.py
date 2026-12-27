@@ -1432,8 +1432,8 @@ def test_v51_cnc_inductive_loop_watertight_zero_overlap_and_hfss_all_orientation
             post_part = by_id[f"{pref}_loop_bracket_post"]
             pad_part = by_id[f"{pref}_loop_bracket_pad"]
             pin_part = by_id[f"{pref}_pin"]
-            assert post_part.category == "housing"
-            assert pad_part.category == "housing"
+            assert post_part.category == "bracket"
+            assert pad_part.category == "bracket"
 
             b_post = _aabb(post_part)
             b_pad = _aabb(pad_part)

@@ -475,7 +475,7 @@ def _build_coax_notch_model(params: Bandstop3DParams) -> Filter3DModel:
                     category="housing",
                     material=params.housing_material,
                     color=metal_color,
-                    cutaway_hide=(side < 0 and w_sub in ("wall_end", "wall_l", "wall_r")),
+                    cutaway_hide=(w_sub in ("wall_l", "wall_r") or (side < 0 and w_sub == "wall_end")),
                     primitives=[w_prim],
                 )
             )

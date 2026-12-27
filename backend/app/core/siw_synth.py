@@ -470,6 +470,9 @@ def synthesize_siw_filter(
         q_u = 1.0 / (eff_tand + 1.0 / max(q_c, 1.0))
 
         # K-inverters & Marcuvitz inductive iris aperture widths (main chain 0-1, 1-2, ..., N-L)
+        # Note: discrete via-fence aperture anchoring in siw_3d.py already aligns Stage-2 post
+        # edges to w_ap - d/2 + Deslandes-Wu wall_offset (matching Stage-1 EqWall), so no
+        # artificial shrinkage factor is applied here.
         w_scale = (lambda_g_mm / lambda_d_mm) ** 2 * fbw
         w_siw = w_eff + via_off_bilateral - 0.10 * (d_via * d_via) / max(w_eff, 1e-3)
         phis: list[float] = []

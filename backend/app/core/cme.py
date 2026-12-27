@@ -1021,6 +1021,7 @@ def _refine_lossy_lm(
     max_nfev: int = 120,
     u_phys: np.ndarray | None = None,
     use_s22: bool = True,
+    matrix_limit: float = 15.0,
 ) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float, float], float, bool]:
     """Refine active coupling entries, loss sigma, and port phase via TRF with exact Jacobian."""
     u_coord = omega if u_phys is None else np.asarray(u_phys, dtype=np.float64)
@@ -1038,8 +1039,8 @@ def _refine_lossy_lm(
 
     # Build parameter vector x = [m_vars, sigma_vars, phase_vars]
     x0_list = [float(init_matrix[i, j]) for i, j in vars_ij]
-    lb_list = [-15.0] * n_m
-    ub_list = [15.0] * n_m
+    lb_list = [-matrix_limit] * n_m
+    ub_list = [matrix_limit] * n_m
 
     if fit_loss == "uniform":
         n_sig = 1
@@ -1413,6 +1414,36 @@ def _flip_port2_phase(
     )
 
 
+def _bandwidth_seed(
+    reference: np.ndarray,
+    omega: np.ndarray,
+    measured: np.ndarray,
+    target: np.ndarray,
+) -> np.ndarray | None:
+    """Map prototype poles to the observed half-power band before fitting feed delay."""
+    def edges(s21: np.ndarray) -> tuple[float, float] | None:
+        power = np.abs(s21) ** 2
+        peak = float(np.max(power))
+        indices = np.flatnonzero(power >= 0.5 * peak)
+        if peak < 1e-4 or indices.size < 3:
+            return None
+        return float(omega[indices[0]]), float(omega[indices[-1]])
+
+    band = edges(measured)
+    nominal = edges(target)
+    if band is None or nominal is None or nominal[1] <= nominal[0]:
+        return None
+    scale = float(np.clip((band[1] - band[0]) / (nominal[1] - nominal[0]), 0.25, 4.0))
+    shift = 0.5 * (sum(band) - scale * sum(nominal))
+    # Congruence under Omega -> (Omega - shift) / scale. Port loading
+    # enters quadratically, while internal couplings scale linearly.
+    factors = np.full(len(reference), math.sqrt(scale))
+    factors[[0, -1]] = 1.0
+    seed = reference * factors[:, None] * factors[None, :]
+    seed[1:-1, 1:-1] -= shift * np.eye(len(reference) - 2)
+    return seed
+
+
 def _run_multistart_cme_candidates(
     vf_matrix_init: np.ndarray | None,
     ref_arr: np.ndarray | None,
@@ -1430,6 +1461,7 @@ def _run_multistart_cme_candidates(
     initial_golden_rmse: float | None = None,
     u_phys: np.ndarray | None = None,
     use_s22: bool = True,
+    target_s21: np.ndarray | None = None,
 ) -> list[_CmeCandidate]:
     """Run multi-start lossy LM refinement across VF, golden, detuned-golden, and pi-flipped seeds."""
     candidates: list[_CmeCandidate] = []
@@ -1440,6 +1472,7 @@ def _run_multistart_cme_candidates(
         phase: tuple[float, float, float, float],
         max_nfev: int,
         fit_phase: bool = remove_port_phase,
+        matrix_limit: float = 15.0,
     ) -> float:
         m_fit, sig_fit, ph_fit, rmse_fit, ok_fit = _refine_lossy_lm(
             init_matrix=seed,
@@ -1452,6 +1485,7 @@ def _run_multistart_cme_candidates(
             init_phase=phase,
             fit_loss=fit_loss,
             fit_port_phase=fit_phase,
+            matrix_limit=matrix_limit,
             max_nfev=max_nfev,
             u_phys=u_phys,
             use_s22=use_s22,
@@ -1487,6 +1521,38 @@ def _run_multistart_cme_candidates(
         best_golden_rmse = _launch("golden+lm", golden_seed, init_phase_tuple, max_nfev=120)
     else:
         best_golden_rmse = initial_golden_rmse
+
+    # A broad band can fill both "stopband" windows used by the delay
+    # estimator. Re-estimate phase against the scaled response on the unit
+    # circle, starting from zero delay (de-embedded EM reference planes).
+    if target_s21 is not None and use_s22 and best_golden_rmse > 0.015:
+        scaled = _bandwidth_seed(golden_seed, omega, s21_m, target_s21)
+        if scaled is not None:
+            phase = init_phase_tuple
+            if remove_port_phase:
+                g0, gl = solve_port_columns_schur_eigh(scaled, omega, sigma=0.05)
+                phi1 = 0.5 * float(np.angle(np.vdot(1.0 + 2j * g0[:, 0], s11_m)))
+                phi2 = 0.5 * float(np.angle(np.vdot(1.0 + 2j * gl[:, -1], s22_m)))
+                through = -2j * g0[:, -1] * np.exp(1j * (phi1 + phi2))
+                phase = (phi1, 0.0, phi2, 0.0)
+                if np.vdot(through, s21_m).real < 0:
+                    phase = _flip_port2_phase(phase)
+            scaled_rmse = _launch("bandwidth+lm", scaled, phase, max_nfev=160)
+            best_golden_rmse = min(best_golden_rmse, scaled_rmse)
+            if np.max(np.abs(candidates[-1][1])) >= 14.99 and remove_port_phase:
+                # Mesh and iris changes can alter the internal bandwidth
+                # independently of the taps. Keep the original external Q
+                # and test both transmission polarities for this branch.
+                scaled[[0, -1], :] = golden_seed[[0, -1], :]
+                scaled[:, [0, -1]] = golden_seed[:, [0, -1]]
+                # Only the rescue fit is confined to the observed spectral
+                # span. The ordinary fit can still recover far-detuned modes.
+                limit = max(float(np.max(np.abs(omega))), 1.25 * float(np.max(np.abs(scaled))))
+                for start in (phase, _flip_port2_phase(phase)):
+                    trial = _launch("fixed-Qe-seed+lm", scaled, start, max_nfev=160, matrix_limit=limit)
+                    best_golden_rmse = min(best_golden_rmse, trial)
+                    if best_golden_rmse <= 0.015:
+                        break
 
     # Guard against +/-pi half-wave phase ambiguity & severe center-frequency / under-coupled detuning.
     # Trigger whenever the golden-anchored branch itself failed to converge tightly (even if
@@ -1529,6 +1595,12 @@ def _select_best_cme_candidate(
     if ref_arr is None or len(candidates) <= 1:
         return min(candidates, key=lambda c: c[4])
 
+    # A pole outside the sweep can make LM trade a rail-bound diagonal
+    # against an equally large coupling. Prefer an identifiable fit when
+    # it reproduces the data within the normal convergence tolerance.
+    interior = [c for c in candidates if np.max(np.abs(c[1])) < 14.99]
+    if interior and min(c[4] for c in interior) <= min(c[4] for c in candidates) + 0.045:
+        candidates = interior
     best_rmse = min(c[4] for c in candidates)
     rmse_tol = max(5e-4, 0.25 * best_rmse)
     near_tied = [c for c in candidates if c[4] <= best_rmse + rmse_tol]
@@ -1836,6 +1908,7 @@ def extract_coupling_matrix(
                 remove_port_phase=remove_port_phase,
                 vf_load_flipped=vf_load_flipped,
                 initial_golden_rmse=reuse_golden_rmse,
+                target_s21=target_s21_ref,
                 u_phys=phase_coord,
                 use_s22=use_s22,
             )

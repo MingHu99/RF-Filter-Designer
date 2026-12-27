@@ -32,6 +32,26 @@ from bridge_em.geometry_3d import (
 C0_MM_GHZ = 299.792458  # c0 in mm * GHz
 
 
+def _normalize_sweep_type(sweep_type: str | None) -> str:
+    """Validate the DrivenModal frequency sweep type emitted by the planar/SIW builder."""
+    raw = str(sweep_type or "Interpolating").strip().lower()
+    if raw == "interpolating":
+        return "Interpolating"
+    if raw == "fast":
+        return "Fast"
+    raise ValueError(f"Unsupported HFSS sweep_type {sweep_type!r}; expected 'Interpolating' or 'Fast'.")
+
+
+def _adaptive_pass_floor(max_passes: int, max_delta_s: float) -> tuple[int, int]:
+    """Return (MinimumPasses, MinimumConvergedPasses) tuned for coarse vs medium/fine HFSS setups."""
+    mp = max(1, int(max_passes))
+    if mp <= 8:
+        return 1, 1
+    if float(max_delta_s) >= 0.035:
+        return 2, 1
+    return 2, 2
+
+
 def _extract_planar_spec(
     model: Filter3DModel,
     *,
@@ -39,6 +59,7 @@ def _extract_planar_spec(
     bandwidth_mhz: float,
     max_delta_s: float = 0.02,
     max_passes: int = 14,
+    sweep_type: str = "Interpolating",
     sweep_points: int = 201,
     f_start_ghz: float | None = None,
     f_stop_ghz: float | None = None,
@@ -153,6 +174,7 @@ def _extract_planar_spec(
         "sweep_points": int(sweep_points),
         "max_delta_s": float(max_delta_s),
         "max_passes": int(max_passes),
+        "sweep_type": _normalize_sweep_type(sweep_type),
         "waveport_deembed": bool(waveport_deembed),
         "run_simulation": bool(run_simulation),
         "attach_existing": bool(attach_existing),
@@ -200,6 +222,7 @@ def build_native_planar_or_siw_hfss_script(
     bandwidth_mhz: float,
     max_delta_s: float = 0.02,
     max_passes: int = 14,
+    sweep_type: str = "Interpolating",
     sweep_points: int = 201,
     f_start_ghz: float | None = None,
     f_stop_ghz: float | None = None,
@@ -219,6 +242,7 @@ def build_native_planar_or_siw_hfss_script(
         bandwidth_mhz=bandwidth_mhz,
         max_delta_s=max_delta_s,
         max_passes=max_passes,
+        sweep_type=sweep_type,
         sweep_points=sweep_points,
         f_start_ghz=f_start_ghz,
         f_stop_ghz=f_stop_ghz,
@@ -236,6 +260,37 @@ def build_native_planar_or_siw_hfss_script(
 
     step_ghz = max(0.001, (spec["f_stop_ghz"] - spec["f_start_ghz"]) / max(spec["sweep_points"] - 1, 10))
     spec["step_ghz"] = round(step_ghz, 5)
+    norm_sweep = str(spec["sweep_type"])
+    min_passes, min_conv_passes = _adaptive_pass_floor(spec["max_passes"], spec["max_delta_s"])
+    sweep_lines = [
+        '        "NAME:Sweep1",',
+        '        "IsEnabled:=", True,',
+        '        "RangeType:=", "LinearStep",',
+        '        "RangeStart:=", "%.4fGHz" % CFG["f_start_ghz"],',
+        '        "RangeEnd:=", "%.4fGHz" % CFG["f_stop_ghz"],',
+        '        "RangeStep:=", "%.5fGHz" % CFG["step_ghz"],',
+        f'        "Type:=", "{norm_sweep}",',
+        '        "SaveFields:=", False,',
+        '        "SaveRadFields:=", False,',
+        '        "ExtrapToDC:=", False,',
+    ]
+    if norm_sweep == "Fast":
+        sweep_lines.extend(
+            [
+                '        "GenerateSurfaceCurrent:=", False,',
+                '        "SaveRadFieldsOnly:=", False,',
+            ]
+        )
+    else:
+        sweep_lines.extend(
+            [
+                '        "InterpTolerance:=", 0.5,',
+                '        "InterpMaxSolns:=", 250,',
+                '        "InterpMinSolns:=", 0,',
+                '        "InterpMinSubranges:=", 1,',
+            ]
+        )
+    sweep_block = "\n".join(sweep_lines)
     cfg_json = json.dumps(spec, ensure_ascii=True, indent=2)
     cfg_literal = cfg_json.replace("\\", "\\\\")
 
@@ -1174,7 +1229,7 @@ def build_native_planar_siw(oDesktop, oProject):
                 "IsForPML:=", False,
             ])
 
-    # 7. DrivenModal Adaptive Setup + Interpolating Sweep
+    # 7. DrivenModal Adaptive Setup + Interpolating/Fast Sweep
     oAnalysis.InsertSetup("HfssDriven", [
         "NAME:Setup1",
         "AdaptMultipleFreqs:=", False,
@@ -1183,27 +1238,14 @@ def build_native_planar_siw(oDesktop, oProject):
         "PortsOnly:=", False,
         "UseMatrixConv:=", False,
         "MaximumPasses:=", int(CFG["max_passes"]),
-        "MinimumPasses:=", 2,
-        "MinimumConvergedPasses:=", 2,
+        "MinimumPasses:=", {min_passes},
+        "MinimumConvergedPasses:=", {min_conv_passes},
         "PercentRefinement:=", 30,
         "IsEnabled:=", True,
         "BasisOrder:=", 1,
     ])
     oAnalysis.InsertFrequencySweep("Setup1", [
-        "NAME:Sweep1",
-        "IsEnabled:=", True,
-        "RangeType:=", "LinearStep",
-        "RangeStart:=", "%.4fGHz" % CFG["f_start_ghz"],
-        "RangeEnd:=", "%.4fGHz" % CFG["f_stop_ghz"],
-        "RangeStep:=", "%.5fGHz" % CFG["step_ghz"],
-        "Type:=", "Interpolating",
-        "SaveFields:=", False,
-        "SaveRadFields:=", False,
-        "InterpTolerance:=", 0.5,
-        "InterpMaxSolns:=", 250,
-        "InterpMinSolns:=", 0,
-        "InterpMinSubranges:=", 1,
-        "ExtrapToDC:=", False,
+{sweep_block}
     ])
 
     try:

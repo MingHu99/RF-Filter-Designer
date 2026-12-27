@@ -95,7 +95,11 @@ export function Stage3DeliveryCards({
         <span className={`rf-tag ${dfmLintCount > 0 ? 'warn' : 'ok'}`}>
           {dfmLintCount > 0 ? `⚠ DFM ${dfmLintCount} 项` : '✓ 防破孔净壁 PASS'}
         </span>
-        <span className="rf-tag cy">✓ 立铣圆角 R{cavityCornerRadiusMm.toFixed(1)}mm</span>
+        <span className={`rf-tag ${cavityCornerRadiusMm > 0.01 ? 'cy' : 'warn'}`}>
+          {cavityCornerRadiusMm > 0.01
+            ? `✓ 立铣圆角 R${cavityCornerRadiusMm.toFixed(1)}mm`
+            : '⚠ 无内腔圆角 (R0.0mm)'}
+        </span>
         <span className="rf-tag cy">
           ✓ 螺钉 {summarizeScrewTags(effectiveTuningScrewDiameters)}/
           {summarizeScrewTags(effectiveIrisScrewDiameters)}
@@ -107,17 +111,28 @@ export function Stage3DeliveryCards({
           >
             ⚠ 历史快照（规格已变更）
           </span>
-        ) : (
-          <span
-            className={`rf-tag ${(autoAsmJob?.best_rl_db ?? smData?.final_rl_db ?? 0) >= autoAsmTargetRl ? 'ok' : ''}`}
-          >
-            {autoAsmJob?.best_rl_db != null
-              ? `✓ 全波 RL ${autoAsmJob.best_rl_db.toFixed(1)}dB`
-              : smData
-                ? `✓ ASM RL ${smData.final_rl_db.toFixed(1)}dB`
-                : '待全波终检'}
-          </span>
-        )}
+        ) : (() => {
+          const bestRl = autoAsmJob?.best_rl_db ?? smData?.final_rl_db ?? null
+          const rlPass = bestRl !== null && bestRl >= autoAsmTargetRl
+          return (
+            <span
+              className={`rf-tag ${bestRl === null ? '' : rlPass ? 'ok' : 'warn'}`}
+              title={
+                bestRl === null
+                  ? '尚未运行全波或 ASM 终检'
+                  : rlPass
+                    ? `已达到目标回波损耗 ≥ ${autoAsmTargetRl.toFixed(1)} dB`
+                    : `低于目标回波损耗 (${autoAsmTargetRl.toFixed(1)} dB)，建议继续优化`
+              }
+            >
+              {autoAsmJob?.best_rl_db != null
+                ? `${rlPass ? '✓' : '⚠'} 全波 RL ${autoAsmJob.best_rl_db.toFixed(1)}dB`
+                : smData
+                  ? `${rlPass ? '✓' : '⚠'} ASM RL ${smData.final_rl_db.toFixed(1)}dB`
+                  : '待全波终检'}
+            </span>
+          )
+        })()}
       </div>
 
       {/* Inline ±0.02mm CNC Tolerance Yield Sign-Off Bar ([D2]) */}

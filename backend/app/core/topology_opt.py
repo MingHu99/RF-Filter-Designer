@@ -335,8 +335,18 @@ def synthesize_arbitrary_topology(
 
     best_x = x0_folded
     best_cost = float("inf")
+    best_min_off = -1.0
     total_iters = 0
     restarts_used = 0
+    off_mask = ~is_diag
+    # Over-parameterized cyclic topologies (e.g. Box / Extended Box where free vars > 2*N+1)
+    # possess a continuous similarity manifold of exact solutions. Avoid stopping on a
+    # platform-dependent corner where one active coupling collapses near zero (|M| < 0.16).
+    prefer_balanced_gauge = (n_free > (2 * n + 1)) and (
+        topology_name in ("box", "extended_box", "cul_de_sac")
+    )
+    min_off_target = 0.16
+    gauge_search_cap = min(len(starts), 6)
 
     for idx, x_init in enumerate(starts):
         restarts_used = idx + 1
@@ -351,11 +361,30 @@ def synthesize_arbitrary_topology(
             max_nfev=350,
         )
         total_iters += int(opt.nfev)
-        if float(opt.cost) < best_cost:
-            best_cost = float(opt.cost)
+        cand_cost = float(opt.cost)
+        cand_min_off = (
+            float(np.min(np.abs(opt.x[off_mask]))) if np.any(off_mask) else 0.0
+        )
+        cand_converged = cand_cost < tol * tol
+        best_converged = best_cost < tol * tol
+
+        if prefer_balanced_gauge and cand_converged and best_converged:
+            if cand_min_off > best_min_off + 1e-3:
+                best_cost = cand_cost
+                best_x = opt.x.copy()
+                best_min_off = cand_min_off
+        elif (not best_converged) and (cand_converged or cand_cost < best_cost):
+            best_cost = cand_cost
             best_x = opt.x.copy()
+            best_min_off = cand_min_off
+
         if best_cost < tol * tol:
-            break
+            if (
+                not prefer_balanced_gauge
+                or best_min_off >= min_off_target
+                or (idx + 1) >= gauge_search_cap
+            ):
+                break
 
     best_mat = _unpack(best_x)
     # Measure unweighted max complex S-parameter error across probe grid

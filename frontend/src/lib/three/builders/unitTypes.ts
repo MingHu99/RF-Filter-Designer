@@ -118,12 +118,16 @@ export interface ResonatorUnit3DSpec {
   mode_label?: string
 }
 
+export type UnitShellMode = 'closed' | 'ghost' | 'cutaway'
+
 export interface ResonatorUnit3DViewerProps {
   unit: ResonatorUnit3DSpec
   className?: string
+  defaultCutaway?: boolean
+  defaultShellMode?: UnitShellMode
 }
 
-export type CameraPreset = 'iso' | 'top' | 'front'
+export type CameraPreset = 'iso' | 'top' | 'front' | 'side' | 'bottom'
 export type VisibilityMode = 'always' | 'cutaway_only' | 'closed_only'
 
 export interface BoundingBox3D {
@@ -191,6 +195,7 @@ export interface SceneBuilderCtx {
   fieldHandles: FieldAnimHandle[]
   wireframe: boolean
   cutaway: boolean
+  shellMode?: UnitShellMode
   bbox: THREE.Box3
 }
 

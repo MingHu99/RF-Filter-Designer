@@ -145,6 +145,13 @@ export function PlanarAndCoTuneDesk() {
   } = useEmWorkbench()
   // Isolated high-frequency hover subscription so pointer hover never re-renders the root EM controller
   const hoveredResonatorIdx = useFilterStore((s) => s.hoveredResonatorIdx)
+  const hoveredCouplingPair = useFilterStore((s) => s.hoveredCouplingPair)
+  const hoveredPortIdx = useFilterStore((s) => s.hoveredPortIdx)
+  const setHoveredCouplingPair = useFilterStore((s) => s.setHoveredCouplingPair)
+  const setHoveredPortIdx = useFilterStore((s) => s.setHoveredPortIdx)
+  const linked3DFocusTarget = useFilterStore((s) => s.linked3DFocusTarget)
+  const linked3DFocusSeq = useFilterStore((s) => s.linked3DFocusSeq)
+  const clearLinked3DFocus = useFilterStore((s) => s.clearLinked3DFocus)
   const spec = useFilterStore((s) => s.spec)
   const theme = useFilterStore((s) => s.theme)
   const planarAsmConverged = useFilterStore((s) => s.planarAsmConverged)
@@ -179,6 +186,8 @@ export function PlanarAndCoTuneDesk() {
 
   useEffect(() => {
     setPlanarSynthTel((prev) => (prev && prev.filter_kind === filterKind ? prev : null))
+    setUnitSim(null)
+    setUnitSimErr(null)
     if (!isLpfNow) {
       setPlanarLpfResp(null)
     }
@@ -347,11 +356,7 @@ export function PlanarAndCoTuneDesk() {
             symbol: 'none',
             lineStyle: { color: '#34d399', type: 'dashed', width: 1.4 },
             label: {
-              color: '#34d399',
-              fontSize: 10,
-              fontFamily: 'monospace',
-              position: 'insideEndTop',
-              formatter: () => `f_res ${unitSim.f_res_mhz.toFixed(1)}`,
+              show: false,
             },
             data: [{ xAxis: Number(unitSim.f_res_mhz.toFixed(2)) }],
           },
@@ -570,6 +575,33 @@ export function PlanarAndCoTuneDesk() {
                 previewBusy={previewBusy}
                 loading={loading}
               />
+            </div>
+          )}
+          {filterKind === 'waveguide_iris' && (
+            <div
+              className="flex flex-wrap items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] shrink-0"
+              style={{ background: 'var(--s2)', border: '1px solid var(--ln)' }}
+            >
+              <button
+                type="button"
+                onClick={() => void refresh3DPreview()}
+                disabled={loading}
+                className="rf-btn sm"
+              >
+                <Sparkles className="h-3 w-3" style={{ color: 'var(--ac)' }} />
+                {previewBusy ? '装配中...' : '刷新波导 3D'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const st = useFilterStore.getState()
+                  st.setDimensionFormat('waveguide')
+                  st.setActiveTab('dimension')
+                }}
+                className="rf-btn sm ghost"
+              >
+                返回波导尺寸表
+              </button>
             </div>
           )}
           {/* V6 Compact Tab 3 Action Toolbar (Coaxial only; Planar/SIW owns its controls inside PlanarSiwStudioCard) */}
@@ -898,9 +930,16 @@ export function PlanarAndCoTuneDesk() {
                         sceneData={sceneData}
                         className="h-full w-full"
                         hoveredResonatorIdx={hoveredResonatorIdx}
+                        hoveredCouplingPair={hoveredCouplingPair}
+                        hoveredPortIdx={hoveredPortIdx}
+                        focusTarget={linked3DFocusTarget}
+                        focusRequestSeq={linked3DFocusSeq}
                         liveScrewDepthsMm={isCoax ? (liveTuneState?.screwDepths ?? null) : null}
                         liveIrisScrewDepthsMm={isCoax ? liveIrisScrewDepthsMap : null}
                         onHoverResonator={setHoveredResonatorIdx}
+                        onHoverCouplingPair={setHoveredCouplingPair}
+                        onHoverPort={setHoveredPortIdx}
+                        onClearFocusTarget={clearLinked3DFocus}
                         onPickTarget={(target) => {
                           if (!target) return
                           if (isCoax) {
@@ -1136,10 +1175,14 @@ export function PlanarAndCoTuneDesk() {
                         ) : (
                           <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-[var(--t2)] px-6">
                             <div className="text-sm font-semibold text-[var(--t0)]">
-                              平面 / SIW 无螺钉参数化 3D 工作台
+                              {filterKind === 'waveguide_iris'
+                                ? '波导膜片参数化 3D 工作台'
+                                : '平面 / SIW 无螺钉参数化 3D 工作台'}
                             </div>
                             <div className="text-xs leading-relaxed max-w-sm">
-                              微带与 SIW 滤波器通过走线长度、耦合缝隙、抽头位置或膜片窗宽调谐，无需机械调谐螺钉。请在上方调整基材与 0.08 mm 极限线距，或点击右上角「目标抑制」精准调谐阻带零点。
+                              {filterKind === 'waveguide_iris'
+                                ? '矩形/圆波导通过膜片窗宽与腔长调节谐振与耦合；点击上方「返回波导尺寸表」调整波导口径或送入阶段 ③ 执行全波优化。'
+                                : '微带与 SIW 滤波器通过走线长度、耦合缝隙、抽头位置或膜片窗宽调谐，无需机械调谐螺钉。请在上方调整基材与 0.08 mm 极限线距，或点击右上角「目标抑制」精准调谐阻带零点。'}
                             </div>
                           </div>
                         )}

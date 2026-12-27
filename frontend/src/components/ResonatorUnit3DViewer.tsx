@@ -15,10 +15,13 @@ import { applyCameraPreset, disposeObjectTree } from '../lib/three/builders/scen
 import { buildUnitHudInfo } from '../lib/three/builders/unitHud'
 import type {
   BoundingBox3D,
+  CadPartHandle,
   CameraPreset,
+  PortMountFace,
   ResonatorUnit3DViewerProps,
   ResonatorUnitKind,
   SceneBuilderCtx,
+  UnitShellMode,
   ViewerRuntime,
 } from '../lib/three/builders/unitTypes'
 import {
@@ -39,13 +42,95 @@ export type {
   ResonatorUnit3DSpec,
   ResonatorUnit3DViewerProps,
   ResonatorUnitKind,
+  UnitShellMode,
 } from '../lib/three/builders/unitTypes'
+
+function syncUnitShellModeHandles(
+  handles: readonly CadPartHandle[],
+  shellMode: UnitShellMode,
+  wireframe: boolean,
+  theme: 'light' | 'dark',
+): void {
+  const cfg = getThreeStudioTheme(theme)
+  const isLight = theme === 'light'
+  const seenMeshMats = new Set<THREE.MeshStandardMaterial>()
+  const seenEdgeMats = new Set<THREE.LineBasicMaterial>()
+
+  for (const handle of handles) {
+    const mode = handle.visibilityMode
+    const visible =
+      mode === 'always' ||
+      (mode === 'cutaway_only' && shellMode === 'cutaway') ||
+      (mode === 'closed_only' && shellMode !== 'cutaway')
+
+    handle.mesh.visible = visible
+    const mat = handle.mesh.material
+    if (!seenMeshMats.has(mat)) {
+      seenMeshMats.add(mat)
+      mat.wireframe = wireframe
+      if (mode === 'closed_only') {
+        const baseMetalness =
+          typeof mat.userData.baseMetalness === 'number' ? mat.userData.baseMetalness : 0.85
+        const baseRoughness =
+          typeof mat.userData.baseRoughness === 'number' ? mat.userData.baseRoughness : 0.24
+        const baseDoubleSide = Boolean(mat.userData.baseDoubleSide)
+        if (shellMode === 'ghost') {
+          mat.transparent = true
+          mat.opacity = 0.14
+          mat.depthWrite = false
+          mat.metalness = Math.min(baseMetalness, 0.14)
+          mat.roughness = Math.max(baseRoughness, 0.52)
+          mat.side = THREE.DoubleSide
+        } else {
+          mat.transparent = false
+          mat.opacity = 1.0
+          mat.depthWrite = true
+          mat.metalness = baseMetalness
+          mat.roughness = baseRoughness
+          mat.side = baseDoubleSide ? THREE.DoubleSide : THREE.FrontSide
+        }
+      }
+      mat.needsUpdate = true
+    }
+    if (mode === 'closed_only') {
+      handle.mesh.renderOrder = shellMode === 'ghost' ? 4 : 1
+    }
+
+    const edgeMat = handle.edges.material
+    if (!seenEdgeMats.has(edgeMat)) {
+      seenEdgeMats.add(edgeMat)
+      const edgeData = edgeMat.userData as {
+        hasCustomEdgeColor?: boolean
+        baseEdgeColor?: string
+        baseEdgeOpacity?: number
+      }
+      const normalOp =
+        edgeData.hasCustomEdgeColor && typeof edgeData.baseEdgeOpacity === 'number'
+          ? isLight
+            ? Math.min(0.84, Math.max(edgeData.baseEdgeOpacity, cfg.edgeOpacity))
+            : edgeData.baseEdgeOpacity
+          : cfg.edgeOpacity
+      edgeMat.opacity =
+        mode === 'closed_only' && shellMode === 'ghost'
+          ? Math.min(normalOp, 0.22)
+          : normalOp
+      edgeMat.needsUpdate = true
+    }
+    const hasEdges = (handle.edges.geometry.attributes.position?.count ?? 0) > 0
+    handle.edges.visible = visible && !wireframe && hasEdges
+  }
+}
 
 // ============================================================================
 // Main Component
 // ============================================================================
 
-export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DViewerProps) {
+export function ResonatorUnit3DViewer({
+  unit,
+  className = '',
+  defaultCutaway,
+  defaultShellMode,
+}: ResonatorUnit3DViewerProps) {
   const mountRef = useRef<HTMLDivElement | null>(null)
   const runtimeRef = useRef<ViewerRuntime | null>(null)
   const theme = useFilterStore((s) => s.theme)
@@ -54,7 +139,9 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
   themeRef.current = theme
 
   const [activePreset, setActivePreset] = useState<CameraPreset>('iso')
-  const [cutaway, setCutaway] = useState<boolean>(true)
+  const [shellMode, setShellMode] = useState<UnitShellMode>(
+    () => defaultShellMode ?? (defaultCutaway === false ? 'closed' : 'cutaway'),
+  )
   const [showField, setShowField] = useState<boolean>(true)
   const [wireframe, setWireframe] = useState<boolean>(false)
   const [hudVisible, setHudVisible] = useState<boolean>(true)
@@ -64,11 +151,16 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
   })
   const [webglError, setWebglError] = useState<string | null>(null)
 
+  const focusPortFace: PortMountFace | undefined =
+    unit.kind === 'coaxial' && unit.tap_style ? (unit.port_face ?? 'side_wall') : undefined
+  const focusPortFaceRef = useRef<PortMountFace | undefined>(focusPortFace)
+  focusPortFaceRef.current = focusPortFace
+
   // Live refs read inside requestAnimationFrame & rebuild effects without re-creating WebGL context
-  const cutawayRef = useRef<boolean>(cutaway)
+  const shellModeRef = useRef<UnitShellMode>(shellMode)
   const showFieldRef = useRef<boolean>(showField)
   const wireframeRef = useRef<boolean>(wireframe)
-  cutawayRef.current = cutaway
+  shellModeRef.current = shellMode
   showFieldRef.current = showField
   wireframeRef.current = wireframe
 
@@ -97,10 +189,10 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
   useEffect(() => {
     const gainedCutaway = !prevSupportsCutawayRef.current && supportsCutaway
     prevSupportsCutawayRef.current = supportsCutaway
-    if (gainedCutaway) {
-      setCutaway(true)
+    if (gainedCutaway && defaultShellMode === undefined && defaultCutaway !== false) {
+      setShellMode('cutaway')
     }
-  }, [supportsCutaway])
+  }, [supportsCutaway, defaultShellMode, defaultCutaway])
 
   // Initialize Three.js WebGL viewport, PBR RoomEnvironment, studio lights, OrbitControls & render loop
   useEffect(() => {
@@ -244,7 +336,13 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
         Math.abs(nextAspect - lastFitAspectRef.current) / Math.max(lastFitAspectRef.current, 0.1) > 0.05
       if (!userOrbitedRef.current) {
         if (crossedPortrait || portraitChangedSignificantly) {
-          applyCameraPreset(camera, controls, bbox, activePresetRef.current)
+          applyCameraPreset(
+            camera,
+            controls,
+            bbox,
+            activePresetRef.current,
+            focusPortFaceRef.current,
+          )
           lastFitAspectRef.current = nextAspect
         }
       } else if (bothPortrait || crossedPortrait) {
@@ -390,7 +488,8 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
       partHandles: rt.partHandles,
       fieldHandles: rt.fieldHandles,
       wireframe: wireframeRef.current,
-      cutaway: cutawayRef.current,
+      cutaway: shellModeRef.current === 'cutaway',
+      shellMode: shellModeRef.current,
       bbox: new THREE.Box3(),
     }
 
@@ -471,13 +570,19 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
       activePresetRef.current = 'iso'
       userOrbitedRef.current = false
       lastFitAspectRef.current = rt.camera.aspect
-      applyCameraPreset(rt.camera, rt.controls, bbox, 'iso')
+      applyCameraPreset(rt.camera, rt.controls, bbox, 'iso', focusPortFaceRef.current)
     } else if (sigChanged || scaleShifted) {
       prevUnitSigRef.current = unitSig
       prevDiagRef.current = diag
       userOrbitedRef.current = false
       lastFitAspectRef.current = rt.camera.aspect
-      applyCameraPreset(rt.camera, rt.controls, bbox, activePresetRef.current)
+      applyCameraPreset(
+        rt.camera,
+        rt.controls,
+        bbox,
+        activePresetRef.current,
+        focusPortFaceRef.current,
+      )
     } else {
       prevDiagRef.current = diag
     }
@@ -515,6 +620,7 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
       fh.mesh.material.opacity = Math.min(0.88, fh.baseOpacity * (isLight ? 1.35 : 1.0))
       fh.mesh.material.needsUpdate = true
     }
+    syncUnitShellModeHandles(rt.partHandles, shellModeRef.current, wireframeRef.current, curTheme)
     rt.setContinuous(showFieldRef.current && rt.fieldHandles.length > 0)
     rt.requestRender()
   }, [unit])
@@ -580,34 +686,20 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
       fh.mesh.material.opacity = Math.min(0.88, fh.baseOpacity * (isLight ? 1.35 : 1.0))
       fh.mesh.material.needsUpdate = true
     }
+    syncUnitShellModeHandles(rt.partHandles, shellModeRef.current, wireframeRef.current, theme)
     rt.requestRender()
   }, [theme, uiSurface])
 
-  // Instant toggle sync for Cutaway, EM Field, and Wireframe without rebuilding geometries
+  // Instant toggle sync for 3-State Shell Mode (Closed / Ghost / Cutaway), EM Field, and Wireframe
   useEffect(() => {
     const rt = runtimeRef.current
     if (!rt) return
 
     rt.fieldGroup.visible = showField
-    const seenMeshMats = new Set<THREE.MeshStandardMaterial>()
-    for (const handle of rt.partHandles) {
-      const visible =
-        handle.visibilityMode === 'always' ||
-        (handle.visibilityMode === 'cutaway_only' && cutaway) ||
-        (handle.visibilityMode === 'closed_only' && !cutaway)
-
-      handle.mesh.visible = visible
-      if (!seenMeshMats.has(handle.mesh.material)) {
-        seenMeshMats.add(handle.mesh.material)
-        handle.mesh.material.wireframe = wireframe
-        handle.mesh.material.needsUpdate = true
-      }
-      const hasEdges = (handle.edges.geometry.attributes.position?.count ?? 0) > 0
-      handle.edges.visible = visible && !wireframe && hasEdges
-    }
+    syncUnitShellModeHandles(rt.partHandles, shellMode, wireframe, themeRef.current)
     rt.setContinuous(showField && rt.fieldHandles.length > 0)
     rt.requestRender()
-  }, [cutaway, showField, wireframe])
+  }, [shellMode, showField, wireframe])
 
   const handleSelectPreset = useCallback((preset: CameraPreset) => {
     setActivePreset(preset)
@@ -616,7 +708,13 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
     const rt = runtimeRef.current
     if (!rt) return
     lastFitAspectRef.current = rt.camera.aspect
-    applyCameraPreset(rt.camera, rt.controls, latestBboxRef.current, preset)
+    applyCameraPreset(
+      rt.camera,
+      rt.controls,
+      latestBboxRef.current,
+      preset,
+      focusPortFaceRef.current,
+    )
     rt.requestRender()
   }, [])
 
@@ -679,6 +777,8 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
                     { id: 'iso', label: 'Iso' },
                     { id: 'top', label: 'Top' },
                     { id: 'front', label: 'Front' },
+                    { id: 'side', label: 'Side' },
+                    { id: 'bottom', label: isCompact ? 'Bot' : 'Bottom' },
                   ] as const
                 ).map((preset) => (
                   <button
@@ -693,22 +793,49 @@ export function ResonatorUnit3DViewer({ unit, className = '' }: ResonatorUnit3DV
               </div>
 
               <div className="rf-3d-hud inline-flex items-center gap-1 rounded-md p-1 pointer-events-auto">
-                <button
-                  type="button"
-                  disabled={!supportsCutaway}
-                  onClick={() => setCutaway((prev) => !prev)}
-                  title={
-                    supportsCutaway
-                      ? '切换腔体 1/4 剖切视窗或封闭半透明壳体'
-                      : '当前平面微带结构无需腔体剖切'
-                  }
-                  className={`rf-3d-hud-btn inline-flex items-center gap-1 ${
-                    !supportsCutaway ? 'opacity-40 cursor-not-allowed' : cutaway ? 'warn-on' : ''
-                  }`}
+                <div
+                  className="inline-flex items-center gap-0.5"
+                  role="group"
+                  aria-label="壳体显示模式"
                 >
-                  {cutaway ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                  {!isCompact && '剖切'}
-                </button>
+                  {(
+                    [
+                      { id: 'closed', label: '封闭', icon: Eye },
+                      { id: 'ghost', label: '半透', icon: Eye },
+                      { id: 'cutaway', label: '剖切', icon: EyeOff },
+                    ] as const
+                  ).map((m) => {
+                    const Icon = m.icon
+                    const active = shellMode === m.id
+                    const modeTitle = !supportsCutaway
+                      ? '当前平面微带结构无需腔体剖切'
+                      : unit.kind === 'waveguide_siw'
+                        ? `SIW 顶层铜箔: ${m.label}显示`
+                        : `腔体壳体: ${m.label}模式`
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={!supportsCutaway}
+                        onClick={() => setShellMode(m.id)}
+                        title={modeTitle}
+                        aria-pressed={active}
+                        className={`rf-3d-hud-btn inline-flex items-center gap-0.5 ${
+                          !supportsCutaway
+                            ? 'opacity-40 cursor-not-allowed'
+                            : active
+                              ? m.id === 'cutaway'
+                                ? 'warn-on'
+                                : 'on'
+                              : ''
+                        }`}
+                      >
+                        {m.id === 'cutaway' && <Icon className="w-3 h-3" />}
+                        <span>{m.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
 
                 <button
                   type="button"

@@ -294,20 +294,20 @@ export function DiplexerPanel() {
               setActiveTab('sparam')
               const ok = await synthesize()
               if (ok) {
-                notify('success', `已将 Ch1 (${lowF0}±${(lowBw / 2).toFixed(1)} MHz, N=${order}) 载入单通道全流程工作台`)
+                notify('success', `已将低频通道 P2 (${lowF0}±${(lowBw / 2).toFixed(1)} MHz, N=${order}) 载入单通道全流程工作台`)
               }
             }}
             className="rf-btn ghost font-sans"
-            title="将低频通道 Ch1 指标载入单通道全流程工作台（用于独立 3D / HFSS / CAT / 可靠性设计）"
+            title={`将低频通道 P2 (${lowF0} MHz) 指标载入单通道全流程工作台（用于独立 3D / HFSS / CAT / 可靠性设计）`}
           >
-            载入 Ch1 →
+            载入低频 P2 →
           </button>
           <button
             type="button"
             disabled={loading || actionBusy !== null}
             onClick={async () => {
               setSpec({
-                name: `Diplexer_Ch2_${Math.round(highF0)}MHz`,
+                name: `Diplexer_HighP3_${Math.round(highF0)}MHz`,
                 filter_type: 'bandpass',
                 topology: 'folded',
                 transmission_zeros: [],
@@ -319,13 +319,13 @@ export function DiplexerPanel() {
               setActiveTab('sparam')
               const ok = await synthesize()
               if (ok) {
-                notify('success', `已将 Ch2 (${highF0}±${(highBw / 2).toFixed(1)} MHz, N=${order}) 载入单通道全流程工作台`)
+                notify('success', `已将高频通道 P3 (${highF0}±${(highBw / 2).toFixed(1)} MHz, N=${order}) 载入单通道全流程工作台`)
               }
             }}
             className="rf-btn ghost font-sans"
-            title="将高频通道 Ch2 指标载入单通道全流程工作台（用于独立 3D / HFSS / CAT / 可靠性设计）"
+            title={`将高频通道 P3 (${highF0} MHz) 指标载入单通道全流程工作台（用于独立 3D / HFSS / CAT / 可靠性设计）`}
           >
-            载入 Ch2 →
+            载入高频 P3 →
           </button>
           <button
             type="button"

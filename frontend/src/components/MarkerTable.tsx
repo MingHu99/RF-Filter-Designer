@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ChevronDown, Download, Plus, Star, Table2, Trash2, X } from 'lucide-react'
+import { ChevronDown, Crosshair, Download, Plus, Star, Table2, Trash2, X } from 'lucide-react'
 import { adaptTraceSwatchColor } from '../lib/chartTheme'
 import { downloadTextBlob } from '../lib/download'
 import type { FilterSpec, FrequencyResponse } from '../types/filter'
@@ -28,6 +28,7 @@ export interface MarkerTableProps {
   onAddFreq: (freqMhz: number) => void
   onUpdateFreq: (id: number, freqMhz: number) => void
   onRemove: (id: number) => void
+  onInspectSensitivity?: (freqMhz: number) => void
   onClearAll: () => void
   onCollapse: () => void
 }
@@ -81,6 +82,7 @@ export function MarkerTable({
   onAddFreq,
   onUpdateFreq,
   onRemove,
+  onInspectSensitivity,
   onClearAll,
   onCollapse,
 }: MarkerTableProps) {
@@ -285,6 +287,7 @@ export function MarkerTable({
                 <th className="n hidden @3xl:table-cell">∠S21 (°)</th>
                 <th className="n">Δf (MHz)</th>
                 <th className="n">ΔS21 (dB)</th>
+                {onInspectSensitivity && <th className="w-12 text-center">归因</th>}
                 <th className="w-7 text-center" />
               </tr>
             </thead>
@@ -356,6 +359,18 @@ export function MarkerTable({
                     <td className="n rf-mono" style={{ color: isRef ? 'var(--wa)' : 'var(--t1)' }}>
                       {isRef ? '0.00' : ds21 !== null ? `${ds21 >= 0 ? '+' : ''}${ds21.toFixed(2)}` : '—'}
                     </td>
+                    {onInspectSensitivity && (
+                      <td className="text-center">
+                        <button
+                          type="button"
+                          onClick={() => onInspectSensitivity(mk.freqMhz)}
+                          className="rf-btn sm ghost px-1"
+                          title={`分析 ${mk.label} (${mk.freqMhz.toFixed(2)} MHz) 处各腔体/耦合对 S11 的局部灵敏度`}
+                        >
+                          <Crosshair className="w-3 h-3" style={{ color: 'var(--wa)' }} />
+                        </button>
+                      </td>
+                    )}
                     <td className="text-center">
                       <button
                         type="button"

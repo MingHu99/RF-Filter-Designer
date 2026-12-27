@@ -488,6 +488,7 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
                     )
                 )
         else:
+            z_dr_sill = round(max(0.08 * ch, min(0.85 * h_sup, 0.25 * ch)), 5)
             parts.append(
                 _make_part(
                     part_id=f"dr_center_wall_{c + 1}",
@@ -495,7 +496,30 @@ def _build_folded_dr_cavity_model(params: DielectricResonator3DParams) -> Filter
                     category="iris_wall",
                     material="silver",
                     color="#cbd5e1",
-                    primitives=[BoxPrimitive3D(cx0, -0.5 * ti, 0.0, cx1, 0.5 * ti, ch, dxf_layer="CAVITY_WALLS")],
+                    cutaway_hide=False,
+                    primitives=[BoxPrimitive3D(cx0, -0.5 * ti, 0.0, cx1, 0.5 * ti, z_dr_sill, dxf_layer="CAVITY_WALLS")],
+                )
+            )
+            parts.append(
+                _make_part(
+                    part_id=f"dr_center_wall_{c + 1}_upper",
+                    name=f"DR Central Isolation Wall {c + 1} Upper Cutaway",
+                    category="iris_wall",
+                    material="silver",
+                    color="#cbd5e1",
+                    cutaway_hide=True,
+                    primitives=[
+                        BoxPrimitive3D(
+                            cx0,
+                            -0.5 * ti,
+                            z_dr_sill,
+                            cx1,
+                            0.5 * ti,
+                            ch,
+                            dxf_layer="CAVITY_WALLS",
+                            dxf_emit=False,
+                        )
+                    ],
                 )
             )
 

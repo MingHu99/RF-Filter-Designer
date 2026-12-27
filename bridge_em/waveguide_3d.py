@@ -26,6 +26,26 @@ from bridge_em.geometry_3d import (
 )
 
 
+def _normalize_sweep_type(sweep_type: str | None) -> str:
+    """Validate the DrivenModal frequency sweep type emitted by the waveguide HFSS builder."""
+    raw = str(sweep_type or "Interpolating").strip().lower()
+    if raw == "interpolating":
+        return "Interpolating"
+    if raw == "fast":
+        return "Fast"
+    raise ValueError(f"Unsupported HFSS sweep_type {sweep_type!r}; expected 'Interpolating' or 'Fast'.")
+
+
+def _adaptive_pass_floor(max_passes: int, max_delta_s: float) -> tuple[int, int]:
+    """Return (MinimumPasses, MinimumConvergedPasses) tuned for coarse vs medium/fine HFSS setups."""
+    mp = max(1, int(max_passes))
+    if mp <= 8:
+        return 1, 1
+    if float(max_delta_s) >= 0.035:
+        return 2, 1
+    return 2, 2
+
+
 @dataclass(frozen=True)
 class WaveguideIris3DParams:
     """Parametric geometry for an N-cavity rectangular waveguide inductive-iris filter (inline or H-plane folded)."""
@@ -597,6 +617,7 @@ def build_native_waveguide_hfss_script(
     design_name: str | None = None,
     max_delta_s: float = 0.01,
     max_passes: int = 18,
+    sweep_type: str = "Interpolating",
     sweep_points: int = 201,
     run_simulation: bool = True,
     waveport_deembed: bool = True,
@@ -620,6 +641,36 @@ def build_native_waveguide_hfss_script(
     n_pts = max(51, int(sweep_points))
     step_ghz = round((f_stop - f_start) / max(1, n_pts - 1), 6)
     dname = design_name or f"WG_Iris_N{params.order}"
+    norm_sweep = _normalize_sweep_type(sweep_type)
+    min_passes, min_conv_passes = _adaptive_pass_floor(max_passes, max_delta_s)
+    if norm_sweep == "Fast":
+        sweep_block = "\n".join(
+            [
+                '        "NAME:Sweep1",',
+                '        "IsEnabled:=", True,',
+                '        "RangeType:=", "LinearStep",',
+                '        "RangeStart:=", str(CFG["f_start_ghz"]) + "GHz",',
+                '        "RangeEnd:=", str(CFG["f_stop_ghz"]) + "GHz",',
+                '        "RangeStep:=", str(CFG["step_ghz"]) + "GHz",',
+                '        "Type:=", "Fast",',
+                '        "SaveFields:=", False,',
+                '        "SaveRadFields:=", False,',
+                '        "ExtrapToDC:=", False,',
+                '        "GenerateSurfaceCurrent:=", False,',
+                '        "SaveRadFieldsOnly:=", False,',
+            ]
+        )
+    else:
+        sweep_block = "\n".join(
+            [
+                '        "NAME:Sweep1",',
+                '        "Type:=", "Interpolating",',
+                '        "RangeType:=", "LinearCount",',
+                '        "RangeStart:=", str(CFG["f_start_ghz"]) + "GHz",',
+                '        "RangeEnd:=", str(CFG["f_stop_ghz"]) + "GHz",',
+                '        "RangeCount:=", int(CFG.get("sweep_points", 201)),',
+            ]
+        )
 
     has_folded_cross = (
         params.order >= 4
@@ -646,6 +697,7 @@ def build_native_waveguide_hfss_script(
         "sweep_points": n_pts,
         "max_delta_s": float(max_delta_s),
         "max_passes": int(max_passes),
+        "sweep_type": norm_sweep,
         "run_simulation": bool(run_simulation),
         "waveport_deembed": bool(waveport_deembed),
         "do_renorm": False,
@@ -888,21 +940,18 @@ def run_waveguide_hfss(oDesktop):
     except Exception:
         pass
 
-    # DrivenModal Setup + Interpolating Sweep
+    # DrivenModal Setup + Interpolating/Fast Sweep
     oAnalysis = oDesign.GetModule("AnalysisSetup")
     oAnalysis.InsertSetup("HfssDriven", [
         "NAME:Setup1",
         "Frequency:=", str(CFG["f0_ghz"]) + "GHz",
         "MaxDeltaS:=", float(CFG.get("max_delta_s", 0.01)),
         "MaximumPasses:=", int(CFG.get("max_passes", 18)),
+        "MinimumPasses:=", {min_passes},
+        "MinimumConvergedPasses:=", {min_conv_passes},
     ])
     oAnalysis.InsertFrequencySweep("Setup1", [
-        "NAME:Sweep1",
-        "Type:=", "Interpolating",
-        "RangeType:=", "LinearCount",
-        "RangeStart:=", str(CFG["f_start_ghz"]) + "GHz",
-        "RangeEnd:=", str(CFG["f_stop_ghz"]) + "GHz",
-        "RangeCount:=", int(CFG.get("sweep_points", 201)),
+{sweep_block}
     ])
     if worker_proj is None and not CFG.get("attach_existing"):
         oProject.SaveAs(CFG["project_path"], True)
@@ -1134,6 +1183,32 @@ def _circular_cradle_saddle_yz(
     return ((-hw, z_bot), (hw, z_bot), *top_arc_right_to_left)
 
 
+def _circular_annular_arc_yz(
+    r_inner: float,
+    r_outer: float,
+    m_start: int,
+    m_end: int,
+    segments: int = 36,
+) -> tuple[tuple[float, float], ...]:
+    """Build a closed CCW 2D (Y, Z) annular sector polygon on exact N-gon barrel vertices."""
+    k = max(12, int(segments))
+    outer_pts = [
+        (
+            r_outer * math.cos(2.0 * math.pi * (m % k) / k),
+            r_outer * math.sin(2.0 * math.pi * (m % k) / k),
+        )
+        for m in range(m_start, m_end + 1)
+    ]
+    inner_pts = [
+        (
+            r_inner * math.cos(2.0 * math.pi * (m % k) / k),
+            r_inner * math.sin(2.0 * math.pi * (m % k) / k),
+        )
+        for m in range(m_end, m_start - 1, -1)
+    ]
+    return (*outer_pts, *inner_pts)
+
+
 def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3DModel:
     """Build a watertight, zero-overlap 3D TE111 circular waveguide inductive-iris assembly."""
     n = int(params.order)
@@ -1204,25 +1279,48 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
                 )
             )
 
-    # 2. Port Stub Cylindrical Barrels (cutaway_hide=True so cutaway reveals full internal iris chain!)
+    # 2. Port Stub Cylindrical Barrels: split into kept 280° lower/back/top-ridge shell + removable 80° (-Y, +Z) cutaway shell
+    kept_barrel_yz = _circular_annular_arc_yz(r_in, r_out, 18, 46, segments=36)
+    cut_barrel_yz = _circular_annular_arc_yz(r_in, r_out, 10, 18, segments=36)
     for s_idx, (sx0, slen) in enumerate(((x0, l_stub), (x1 - l_stub, l_stub)), start=1):
         parts.append(
             _make_part(
                 part_id=f"wg_circ_stub_{s_idx}",
                 name=f"Circular Waveguide Port {s_idx} Stub Barrel",
+                category="housing",
+                material=params.housing_material,
+                color=barrel_color,
+                cutaway_hide=False,
+                primitives=[
+                    OrientedPrismPrimitive3D(
+                        origin=(0.0, 0.0, 0.0),
+                        axis="x",
+                        points_uv=kept_barrel_yz,
+                        w_min=sx0,
+                        w_max=sx0 + slen,
+                        dxf_layer="OUTLINE",
+                        dxf_emit=True,
+                    )
+                ],
+            )
+        )
+        parts.append(
+            _make_part(
+                part_id=f"wg_circ_stub_{s_idx}_cut",
+                name=f"Circular Waveguide Port {s_idx} Stub Cutaway Window",
                 category="lid",
                 material=params.housing_material,
                 color=barrel_color,
                 cutaway_hide=True,
                 primitives=[
-                    AnnularCylinderPrimitive3D(
-                        center_start=(sx0, 0.0, 0.0),
+                    OrientedPrismPrimitive3D(
+                        origin=(0.0, 0.0, 0.0),
                         axis="x",
-                        length=slen,
-                        r_inner=r_in,
-                        r_outer=r_out,
-                        segments=36,
+                        points_uv=cut_barrel_yz,
+                        w_min=sx0,
+                        w_max=sx0 + slen,
                         dxf_layer="OUTLINE",
+                        dxf_emit=False,
                     )
                 ],
             )
@@ -1289,19 +1387,40 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
                 _make_part(
                     part_id=f"wg_circ_cav_{idx + 1}_barrel",
                     name=f"Circular TE111 Cavity {idx + 1} Barrel (L={l_cav:.2f} mm)",
+                    category="housing",
+                    material=params.housing_material,
+                    color=barrel_color,
+                    cutaway_hide=False,
+                    primitives=[
+                        OrientedPrismPrimitive3D(
+                            origin=(0.0, 0.0, 0.0),
+                            axis="x",
+                            points_uv=kept_barrel_yz,
+                            w_min=cursor,
+                            w_max=cursor + l_cav,
+                            dxf_layer="CAVITY_WALLS",
+                            dxf_emit=True,
+                        )
+                    ],
+                )
+            )
+            parts.append(
+                _make_part(
+                    part_id=f"wg_circ_cav_{idx + 1}_barrel_cut",
+                    name=f"Circular TE111 Cavity {idx + 1} Barrel Cutaway Shell (L={l_cav:.2f} mm)",
                     category="lid",
                     material=params.housing_material,
                     color=barrel_color,
                     cutaway_hide=True,
                     primitives=[
-                        AnnularCylinderPrimitive3D(
-                            center_start=(cursor, 0.0, 0.0),
+                        OrientedPrismPrimitive3D(
+                            origin=(0.0, 0.0, 0.0),
                             axis="x",
-                            length=l_cav,
-                            r_inner=r_in,
-                            r_outer=r_out,
-                            segments=36,
+                            points_uv=cut_barrel_yz,
+                            w_min=cursor,
+                            w_max=cursor + l_cav,
                             dxf_layer="CAVITY_WALLS",
+                            dxf_emit=False,
                         )
                     ],
                 )
@@ -1550,4 +1669,3 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
             "total_length_mm": round(inner_x_len + 2.0 * flange_t, 3),
         },
     )
-

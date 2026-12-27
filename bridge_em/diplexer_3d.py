@@ -201,11 +201,38 @@ def build_diplexer_manifold_model(params: Diplexer3DParams) -> Filter3DModel:
             holes_uvr=[(yc, z_tap, r_ptfe)],
             dxf_layer="CAVITY_WALLS",
         )
-    # Solid side walls & central channel divider (-Y front inspection wall marked cutaway_hide=True)
-    for w_tag, w_box in (
-        ("y_pos", BoxPrimitive3D(x_min=x_man_0, y_min=y_lo_in_pos, z_min=0.0, x_max=x_lo_out, y_max=oy_max, z_max=ch, dxf_layer="CAVITY_WALLS")),
-        ("y_neg", BoxPrimitive3D(x_min=x_man_0, y_min=oy_min, z_min=0.0, x_max=x_hi_out, y_max=y_hi_in_neg, z_max=ch, dxf_layer="CAVITY_WALLS")),
-        ("divider", BoxPrimitive3D(x_min=x_man_1, y_min=y_hi_in_pos, z_min=0.0, x_max=x_div_end + tw, y_max=y_lo_in_neg, z_max=ch, dxf_layer="CAVITY_WALLS")),
+    # Solid side walls & split central channel divider (-Y front wall & upper divider marked cutaway_hide=True so rear Low-Band channel & Port 2 tap are unobstructed!)
+    z_div_sill = round(max(0.16 * ch, min(0.28 * ch, max(0.08 * ch, z_tap - 1.2 * tbar_hh))), 5)
+    for w_tag, w_box, w_hide in (
+        (
+            "y_pos",
+            BoxPrimitive3D(x_min=x_man_0, y_min=y_lo_in_pos, z_min=0.0, x_max=x_lo_out, y_max=oy_max, z_max=ch, dxf_layer="CAVITY_WALLS"),
+            False,
+        ),
+        (
+            "y_neg",
+            BoxPrimitive3D(x_min=x_man_0, y_min=oy_min, z_min=0.0, x_max=x_hi_out, y_max=y_hi_in_neg, z_max=ch, dxf_layer="CAVITY_WALLS"),
+            True,
+        ),
+        (
+            "divider",
+            BoxPrimitive3D(x_min=x_man_1, y_min=y_hi_in_pos, z_min=0.0, x_max=x_div_end + tw, y_max=y_lo_in_neg, z_max=z_div_sill, dxf_layer="CAVITY_WALLS"),
+            False,
+        ),
+        (
+            "divider_upper",
+            BoxPrimitive3D(
+                x_min=x_man_1,
+                y_min=y_hi_in_pos,
+                z_min=z_div_sill,
+                x_max=x_div_end + tw,
+                y_max=y_lo_in_neg,
+                z_max=ch,
+                dxf_layer="CAVITY_WALLS",
+                dxf_emit=False,
+            ),
+            True,
+        ),
     ):
         parts.append(
             _make_part(
@@ -214,7 +241,7 @@ def build_diplexer_manifold_model(params: Diplexer3DParams) -> Filter3DModel:
                 category="housing",
                 material="silver",
                 color="#cbd5e1",
-                cutaway_hide=(w_tag == "y_neg"),
+                cutaway_hide=w_hide,
                 primitives=[w_box],
             )
         )

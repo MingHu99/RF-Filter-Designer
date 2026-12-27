@@ -66,7 +66,7 @@ export function formatTapHudSuffix(
     const minTap = isMmw ? 0.1 : 0.5
     const hTap = clamp(unit.tap_height_mm ?? rodLen * 0.28, minTap, Math.max(minTap, rodLen - (isMmw ? 0.08 : 0.3)))
     const tapKindTag =
-      (unit.tapConnectionStyle ?? 'integral_arm') === 'integral_arm' ? '落地抽头台' : '搭焊抽头'
+      (unit.tapConnectionStyle ?? 'integral_arm') === 'integral_arm' ? 'Z字一体支架' : '搭焊抽头'
     if (
       unit.port_face !== 'bottom_floor' &&
       unit.port_height_mm !== undefined &&
@@ -297,12 +297,16 @@ export function buildUnitHudInfo(unit: ResonatorUnit3DSpec): {
     case 'waveguide_siw': {
       const aSiw = clamp(unit.a_siw_mm ?? 12.4, 0.35, 150)
       const l = clamp(unit.cavity_length_mm ?? 13.5, 0.35, 200)
+      const h = clamp(unit.height_mm ?? 0.787, 0.04, 10)
+      const er = clamp(unit.er ?? 2.2, 1.0, 40)
       const dVia = clamp(unit.via_diameter_mm ?? 0.8, 0.05, Math.min(5, aSiw * 0.25))
       const pVia = clamp(unit.via_pitch_mm ?? 1.5, dVia * 1.18, Math.max(dVia * 2, 15))
+      const hDec = h < 1 ? 3 : 2
+      const erStr = Number(er.toFixed(2)).toString()
       return {
         kindTitle: 'SIW 基片集成波导腔',
         defaultMode: 'SIW TE₁₀₁',
-        dimSummary: `a=${aSiw.toFixed(2)} · L=${l.toFixed(2)} · Via Ø${dVia.toFixed(2)}@${pVia.toFixed(2)} mm`,
+        dimSummary: `a=${aSiw.toFixed(2)} · L=${l.toFixed(2)} · Via Ø${dVia.toFixed(2)}@${pVia.toFixed(2)} · h=${h.toFixed(hDec)} mm (εr=${erStr})`,
       }
     }
   }

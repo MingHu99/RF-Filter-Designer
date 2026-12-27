@@ -361,11 +361,18 @@ export function ScrubNumericField({
   const snfStyle = snfWidth
     ? ({ '--snf-inp-w': snfWidth } as React.CSSProperties)
     : undefined
+  // Prevent double-nested input borders/heights if callers pass input utility classes to ScrubNumericField
+  const FORBIDDEN_SNF_CLASS_RE =
+    /^(?:rf-inp|rf-input|border(?:-[a-z0-9[\]-]+)?|rounded(?:-[a-z0-9[\]-]+)?|bg-(?:[a-z0-9[\]/-]+)|h-\[?[0-9a-z.]+\]?)$/
+  const wrapperClass = className
+    .split(/\s+/)
+    .filter((tok) => tok && !FORBIDDEN_SNF_CLASS_RE.test(tok))
+    .join(' ')
 
   return (
     <div
       ref={fieldRef}
-      className={`rf-snf ${className}`.trim()}
+      className={`rf-snf ${wrapperClass}`.trim()}
       style={snfStyle}
       title={`${title ?? `左右拖拽「${label}」连续微调 (Shift×5 · Alt×0.1)`}${deltaHint}`}
     >
@@ -378,6 +385,7 @@ export function ScrubNumericField({
       </span>
       <div className={`rf-snf-box ${disabled ? 'is-disabled' : ''}`}>
         <NumericInput
+          {...rest}
           value={value}
           onChange={onChange}
           min={min}
@@ -389,7 +397,6 @@ export function ScrubNumericField({
           bare
           syncWhileFocused={dragging}
           className="text-right"
-          {...rest}
         />
         {unit && <span className="rf-snf-unit">{unit}</span>}
       </div>

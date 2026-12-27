@@ -183,6 +183,11 @@ export function PlanarSiwStudioCard({
   onSynthTelemetryRef.current = onSynthTelemetry
 
   useEffect(() => {
+    setSynthErr(null)
+    setStatusMsg(null)
+  }, [cfg.filterKind])
+
+  useEffect(() => {
     if (!exportMenuOpen) return
     const updateMenuPos = () => {
       const rect = exportBtnRef.current?.getBoundingClientRect()
@@ -564,11 +569,11 @@ export function PlanarSiwStudioCard({
               <option value="microstrip_spiral_lc">半集总 T 形支节 LC 低通 (Semi-Lumped T-Stub)</option>
             </optgroup>
             <optgroup label="基片集成波导 (SIW)">
-              <option value="siw_cavity">SIW 介质集成波导 (SIW Cavity)</option>
+              <option value="siw_cavity">基片集成波导 (SIW Cavity)</option>
             </optgroup>
           </select>
           <span className="hidden 2xl:inline text-[10px] font-normal" style={{ color: 'var(--t3)' }}>
-            ① 指标选型 → ② 板材与拓扑微调 → ③ 尺寸表与 3D/2D 校验 → ④ 全波仿真与制板出图
+            步骤 1 指标选型 → 2 板材与拓扑微调 → 3 尺寸表与 3D/2D 校验 → ③ 全波仿真与制板出图
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -802,7 +807,8 @@ export function PlanarSiwStudioCard({
 
         <div className="flex flex-col gap-1">
           <span style={{ color: 'var(--t2)' }}>板厚 h (mm) / εr / tanδ</span>
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="text-[9.5px] shrink-0" style={{ color: 'var(--t3)' }}>h</span>
             <NumericInput
               min={0.05}
               max={10}
@@ -811,9 +817,9 @@ export function PlanarSiwStudioCard({
               value={cfg.substrateHeightMm}
               onChange={(v) => setCavityConfig({ substrateHeightMm: v })}
               title="基片厚度 h (mm)"
-              className="rf-inp w-16"
+              className="rf-inp w-14"
             />
-            <span className="text-[9.5px] shrink-0" style={{ color: 'var(--t3)' }}>mm</span>
+            <span className="text-[9.5px] shrink-0" style={{ color: 'var(--t3)' }}>εr</span>
             <NumericInput
               min={1.0}
               max={50}
@@ -824,6 +830,7 @@ export function PlanarSiwStudioCard({
               title="相对介电常数 εr"
               className="rf-inp w-14"
             />
+            <span className="text-[9.5px] shrink-0" style={{ color: 'var(--t3)' }}>tanδ</span>
             <NumericInput
               min={0}
               max={0.2}
@@ -885,7 +892,7 @@ export function PlanarSiwStudioCard({
         </div>
 
         <label className="flex flex-col gap-1">
-          <span style={{ color: 'var(--t2)' }}>铜箔粗糙度 (Groisse Rq, µm)</span>
+          <span style={{ color: 'var(--t2)' }}>铜箔粗糙度 (Groiss Rq, µm)</span>
           <select
             className="rf-inp"
             value={cfg.roughnessId}
@@ -924,7 +931,7 @@ export function PlanarSiwStudioCard({
         >
           <div className="flex flex-col gap-1">
             <span style={{ color: 'var(--t2)' }}>SIW 谐振腔形状</span>
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               {(
                 [
                   ['rectangular', '矩形 TE101'],
@@ -959,7 +966,7 @@ export function PlanarSiwStudioCard({
 
           <div className="flex flex-col gap-1">
             <span style={{ color: 'var(--t2)' }}>金属化通孔 d / 节距 p (mm)</span>
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               <NumericInput
                 min={0.1}
                 max={2.0}
@@ -1280,7 +1287,7 @@ export function PlanarSiwStudioCard({
               </span>
             )}
             <span className="px-2 py-0.5 rounded" style={{ background: 'var(--s2)', color: 'var(--t1)' }}>
-              馈线W={Number(isSiw ? activeSynthData.feed?.feed_width_mm : activeSynthData.feed_width_mm ?? 0).toFixed(3)} mm
+              馈线W={Number((isSiw ? activeSynthData.feed?.feed_width_mm : activeSynthData.feed_width_mm) ?? 0).toFixed(3)} mm
             </span>
             {dfm && (
               <span

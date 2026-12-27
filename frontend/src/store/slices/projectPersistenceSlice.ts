@@ -578,7 +578,7 @@ export function createProjectPersistenceSlice(
         const restoredWizardStep: 1 | 2 | 3 | 4 | 5 =
           parsed.em_wizard_step === 4 ? 5 : (parsed.em_wizard_step ?? 1)
         const restoredDimensionFormat: NonCoaxialDimMode =
-          mergedCavity.filterKind === 'waveguide_iris' || mergedCavity.filterKind === 'siw_cavity'
+          mergedCavity.filterKind === 'waveguide_iris'
             ? 'waveguide'
             : mergedCavity.filterKind === 'microstrip_stepped_lpf' ||
                 mergedCavity.filterKind === 'microstrip_radial_stub' ||

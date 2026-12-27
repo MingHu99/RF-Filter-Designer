@@ -20,7 +20,11 @@ from app.core.analysis import (
 from app.core.coax_loading import TopDielectricRingSpec
 from app.core.matrix import CouplingMatrix
 from app.core.response import simulate_coupling_matrix
-from app.core.sensitivity import compute_parametric_sweep, compute_sensitivity_tornado
+from app.core.sensitivity import (
+    compute_local_frequency_sensitivity,
+    compute_parametric_sweep,
+    compute_sensitivity_tornado,
+)
 from app.core.spurious import analyze_wideband_spurious
 from app.routers.synth_response import _serialize_response
 from app.schemas import (
@@ -28,6 +32,7 @@ from app.schemas import (
     CavityThermalMaterialSchema,
     CncToleranceRequest,
     Diagnostics,
+    LocalSensitivityRequest,
     MonteCarloRequest,
     MonteCarloResponseData,
     ParametricSweepRequest,
@@ -469,6 +474,64 @@ def api_analyze_sensitivity(req: SensitivityTornadoRequest) -> ApiEnvelope[dict]
                     "il_delta_max_db": it.il_delta_max_db,
                     "tier": it.tier,
                     "tolerance_advice": it.tolerance_advice,
+                }
+                for it in res.items
+            ],
+        },
+        diagnostics=Diagnostics(elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3)),
+    )
+
+
+@router.post("/api/v1/analyze/local-sensitivity", response_model=ApiEnvelope[dict])
+def api_analyze_local_sensitivity(req: LocalSensitivityRequest) -> ApiEnvelope[dict]:
+    """Compute exact single-frequency analytical Jacobian ∂S/∂M_ij for Response -> Topology -> 3D linkage."""
+    t0 = time.perf_counter()
+    try:
+        cm = CouplingMatrix.from_array(np.asarray(req.matrix, dtype=np.float64), "custom")
+        res = compute_local_frequency_sensitivity(
+            cm,
+            freq_mhz=req.freq_mhz,
+            center_freq_mhz=req.center_freq_mhz,
+            bandwidth_mhz=req.bandwidth_mhz,
+            unloaded_q=req.unloaded_q,
+            filter_type=req.filter_type,
+            target_param=req.target_param,
+        )
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ApiEnvelope(
+        ok=True,
+        data={
+            "freq_mhz": res.freq_mhz,
+            "omega_norm": res.omega_norm,
+            "target_param": res.target_param,
+            "s11_db": res.s11_db,
+            "s21_db": res.s21_db,
+            "s11_mag": res.s11_mag,
+            "s21_mag": res.s21_mag,
+            "top_label": res.top_label,
+            "summary": res.summary,
+            "items": [
+                {
+                    "param_key": it.param_key,
+                    "label": it.label,
+                    "kind": it.kind,
+                    "row": it.row,
+                    "col": it.col,
+                    "nominal_value": it.nominal_value,
+                    "ds11_db_per_m": it.ds11_db_per_m,
+                    "ds21_db_per_m": it.ds21_db_per_m,
+                    "ds11_mag_per_m": it.ds11_mag_per_m,
+                    "ds21_mag_per_m": it.ds21_mag_per_m,
+                    "step_desc": it.step_desc,
+                    "step_ds11_db": it.step_ds11_db,
+                    "step_ds21_db": it.step_ds21_db,
+                    "step_ds11_mag": it.step_ds11_mag,
+                    "step_ds21_mag": it.step_ds21_mag,
+                    "score": it.score,
+                    "share_pct": it.share_pct,
+                    "tuning_hint": it.tuning_hint,
+                    "target_3d": it.target_3d,
                 }
                 for it in res.items
             ],

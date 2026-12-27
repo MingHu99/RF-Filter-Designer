@@ -1,6 +1,14 @@
 import type { EChartsOption } from 'echarts'
 import type { UiTheme } from '../store/useFilterStore'
 
+/** Canonical trace color tokens shared across all RF S-parameter & calibration charts. */
+export const TRACE_COLORS = {
+  s11: '#38bdf8',
+  s21: '#fb923c',
+  target: '#34d399',
+  highlight: '#f59e0b',
+} as const
+
 export interface ChartThemePalette {
   titleText: string
   axisLabel: string
@@ -369,10 +377,87 @@ function adaptMarkNode(node: unknown, preserveItemAlpha = false): unknown {
   return next
 }
 
+function normalizeAxisNameLayout(axis: unknown): { value: unknown; hasCenteredName: boolean; hasAnyName: boolean } {
+  if (!axis || typeof axis !== 'object') {
+    return { value: axis, hasCenteredName: false, hasAnyName: false }
+  }
+  if (Array.isArray(axis)) {
+    let anyCentered = false
+    let anyName = false
+    const mapped = axis.map((item) => {
+      const r = normalizeAxisNameLayout(item)
+      if (r.hasCenteredName) anyCentered = true
+      if (r.hasAnyName) anyName = true
+      return r.value
+    })
+    return { value: mapped, hasCenteredName: anyCentered, hasAnyName: anyName }
+  }
+  const obj = axis as Record<string, unknown>
+  const hasName = typeof obj.name === 'string' && obj.name.trim().length > 0
+  if (!hasName) {
+    return { value: axis, hasCenteredName: false, hasAnyName: false }
+  }
+  if (obj.nameLocation === undefined || obj.nameLocation === 'end') {
+    return {
+      value: {
+        ...obj,
+        nameLocation: 'middle',
+        nameGap: typeof obj.nameGap === 'number' ? Math.max(obj.nameGap, 20) : 20,
+      },
+      hasCenteredName: true,
+      hasAnyName: true,
+    }
+  }
+  return { value: axis, hasCenteredName: obj.nameLocation === 'middle', hasAnyName: true }
+}
+
+function hasNamedAxis(axis: unknown): boolean {
+  if (!axis || typeof axis !== 'object') return false
+  if (Array.isArray(axis)) return axis.some((a) => hasNamedAxis(a))
+  const obj = axis as Record<string, unknown>
+  return typeof obj.name === 'string' && obj.name.trim().length > 0
+}
+
+function hasTopLegend(legend: unknown): boolean {
+  if (!legend || typeof legend !== 'object') return false
+  const leg = Array.isArray(legend) ? legend[0] : legend
+  if (!leg || typeof leg !== 'object') return false
+  const obj = leg as Record<string, unknown>
+  if (obj.show === false) return false
+  if (obj.bottom !== undefined && obj.top === undefined) return false
+  return true
+}
+
+function normalizeGridSpacing(
+  rawGrid: unknown,
+  opts: { centeredXName: boolean; hasYName: boolean; hasTopLegend: boolean; hasDataZoomSlider: boolean },
+): unknown {
+  if (!rawGrid || typeof rawGrid !== 'object' || Array.isArray(rawGrid)) return rawGrid
+  const g = rawGrid as Record<string, unknown>
+  let changed = false
+  const next: Record<string, unknown> = { ...g }
+
+  if (opts.centeredXName && typeof g.bottom === 'number') {
+    const minBottom = opts.hasDataZoomSlider ? Math.max(g.bottom, 42) : Math.max(g.bottom, 34)
+    if (minBottom !== g.bottom) {
+      next.bottom = minBottom
+      changed = true
+    }
+  }
+  if (opts.hasYName && opts.hasTopLegend && typeof g.top === 'number' && g.top < 36) {
+    next.top = 36
+    changed = true
+  } else if (opts.hasYName && typeof g.top === 'number' && g.top < 26) {
+    next.top = 26
+    changed = true
+  }
+  return changed ? next : rawGrid
+}
+
 /**
  * Non-mutating theme normalizer for ECharts options so ALL charts across the
- * workbench achieve crisp Cleanroom Light readability without hardcoding theme
- * branches into every chart definition.
+ * workbench achieve crisp Cleanroom Light readability and non-overlapping axis/legend
+ * geometry without hardcoding theme branches into every chart definition.
  */
 export function adaptEChartsOptionForTheme(option: EChartsOption, theme: UiTheme): EChartsOption {
   if (!option || Object.keys(option).length === 0) {
@@ -381,23 +466,43 @@ export function adaptEChartsOptionForTheme(option: EChartsOption, theme: UiTheme
   const pal = getChartTheme(theme)
   const raw = option as Record<string, unknown>
   const isMultiSeries = Array.isArray(raw.series) && raw.series.length > 1
+  const xNorm = raw.xAxis ? normalizeAxisNameLayout(raw.xAxis) : { value: raw.xAxis, hasCenteredName: false, hasAnyName: false }
+  const yHasName = hasNamedAxis(raw.yAxis)
+  const topLegend = hasTopLegend(raw.legend)
+  const hasDataZoomSlider =
+    Array.isArray(raw.dataZoom) &&
+    raw.dataZoom.some((dz) => dz && typeof dz === 'object' && (dz as Record<string, unknown>).type === 'slider')
+  const normalizedGrid = raw.grid
+    ? normalizeGridSpacing(raw.grid, {
+        centeredXName: xNorm.hasCenteredName,
+        hasYName: yHasName,
+        hasTopLegend: topLegend,
+        hasDataZoomSlider,
+      })
+    : raw.grid
 
   if (theme !== 'light') {
     const titleRes = raw.title ? adaptTitleNode(raw.title, theme, pal) : { value: raw.title, changed: false }
     const legendRes = raw.legend
       ? adaptLegendNode(raw.legend, pal, isMultiSeries, false)
       : { value: raw.legend, changed: false }
-    if (!titleRes.changed && !legendRes.changed) {
+    const layoutChanged = xNorm.value !== raw.xAxis || normalizedGrid !== raw.grid
+    if (!titleRes.changed && !legendRes.changed && !layoutChanged) {
       return option
     }
     return {
       ...raw,
       ...(titleRes.changed ? { title: titleRes.value } : {}),
       ...(legendRes.changed ? { legend: legendRes.value } : {}),
+      ...(xNorm.value !== raw.xAxis ? { xAxis: xNorm.value } : {}),
+      ...(normalizedGrid !== raw.grid ? { grid: normalizedGrid } : {}),
     } as EChartsOption
   }
 
-  const out: Record<string, unknown> = { ...raw }
+  const out: Record<string, unknown> = {
+    ...raw,
+    ...(normalizedGrid !== raw.grid ? { grid: normalizedGrid } : {}),
+  }
 
   if (raw.title) {
     const titleRes = adaptTitleNode(raw.title, theme, pal)
@@ -451,7 +556,7 @@ export function adaptEChartsOptionForTheme(option: EChartsOption, theme: UiTheme
     if (legendRes.changed) out.legend = legendRes.value
   }
 
-  if (raw.xAxis) out.xAxis = adaptAxis(raw.xAxis, pal)
+  if (raw.xAxis) out.xAxis = adaptAxis(xNorm.value, pal)
   if (raw.yAxis) out.yAxis = adaptAxis(raw.yAxis, pal)
 
   if (Array.isArray(raw.dataZoom)) {

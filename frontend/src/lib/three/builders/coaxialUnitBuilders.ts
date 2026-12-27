@@ -238,10 +238,16 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
   const zLidBot = zFloorTop + cavHeight
   const zLidTop = zLidBot + lidThick
 
-  const smaFlangeHalf = clamp(dOut * 0.16, 2.0, 4.5)
+  const beadOnly =
+    unit.feedthroughPreset === 'conn_185_ptfe_030' || unit.feedthroughPreset === 'bead_020_mmwave'
+  const minCavDim = Math.min(dOut, cavHeight)
+  const smaFlangeHalf = beadOnly
+    ? clamp(dOut * 0.14, Math.min(0.45, minCavDim * 0.16), 2.2)
+    : clamp(dOut * 0.16, dOut < 8 ? Math.max(0.45, minCavDim * 0.22) : 2.0, 4.5)
   const hasPlusXPort = !unit.tap_style || (unit.port_face ?? 'side_wall') === 'side_wall'
 
   // 1) Central Resonator Post + Live Tuning Screw + Local E/H Standing-Wave Overlays
+  //    Suppress the 4 base cyan H-field tori when port feed (tap_style) is active so they never bury the Z-tap bracket!
   const postMetrics = buildCoaxialPostAndScrew(ctx, unit, palette, {
     cx: 0,
     cy: 0,
@@ -254,7 +260,7 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
     zLidBot,
     zLidTop,
     lidThick,
-    includeBaseHField: true,
+    includeBaseHField: !unit.tap_style,
   })
 
   const { rScrewClear, bossRadius, bossHeight } = postMetrics
@@ -267,25 +273,57 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
     rodLen,
     smaFlangeHalf,
   )
+  const isEndWallCutaway = portHole.face === 'end_wall'
+  const isBottomFloorCutaway = portHole.face === 'bottom_floor'
+  const portCollarMargin = clamp(rBore * 0.06, 0.06, 0.35)
 
-  // 2) Cavity Baseplate, Housing Wall & Top Lid ('square' vs 'circular' with 90° front-right cutaway)
+  // 2) Cavity Baseplate, Housing Wall & Top Lid ('square' vs 'circular' with dynamic port-aware cutaway)
   if (isCircular) {
-    // Turned circular baseplate with slight machined rim (perforated when port mounts on bottom_floor)
-    if (portHole.face === 'bottom_floor') {
-      const circFloor = new THREE.Shape()
-      circFloor.absarc(0, 0, halfOut * 1.03, 0, Math.PI * 2, false)
+    // Turned circular baseplate with slight machined rim (cutaway window on bottom_floor reveals glass bead & center pin!)
+    const outerFloorR = halfOut * 1.03
+    if (isBottomFloorCutaway) {
+      const fullCircFloor = new THREE.Shape()
+      fullCircFloor.absarc(0, 0, outerFloorR, 0, Math.PI * 2, false)
       const floorPortHole = new THREE.Path()
       floorPortHole.absarc(portHole.xFloor, 0, portHole.radius, 0, Math.PI * 2, true)
-      circFloor.holes.push(floorPortHole)
-      addCadPart(ctx, makeExtrudedShapeZUp(circFloor, floorThick, 0, 64), {
+      fullCircFloor.holes.push(floorPortHole)
+      addCadPart(ctx, makeExtrudedShapeZUp(fullCircFloor, floorThick, 0, 64), {
         color: palette.housingColor,
         metalness: palette.metalness,
         roughness: palette.roughness + 0.04,
+        visibilityMode: 'closed_only',
+      })
+
+      // Cutaway floor: slice open front-right floor window [xWin0 .. outerFloorR, y <= 0] right across the floor bore (xFloor, 0)
+      const xWin0 = clamp(
+        Math.min(postMetrics.rPostBase + 0.2, portHole.xFloor - portHole.radius - portCollarMargin * 1.5),
+        0,
+        Math.max(0.05, portHole.xFloor - portHole.radius - 0.05),
+      )
+      const thetaFloorWin = -Math.acos(clamp(xWin0 / outerFloorR, 0.02, 0.96))
+      const rHole = portHole.radius
+      const xHoleLo = Math.max(xWin0 + 0.02, portHole.xFloor - rHole)
+      const xHoleHi = Math.min(outerFloorR - 0.02, portHole.xFloor + rHole)
+      const cutCircFloor = new THREE.Shape()
+      cutCircFloor.moveTo(xWin0, outerFloorR * Math.sin(thetaFloorWin))
+      cutCircFloor.lineTo(xWin0, 0)
+      if (xHoleHi > xHoleLo + 0.02) {
+        cutCircFloor.lineTo(xHoleLo, 0)
+        cutCircFloor.absarc(portHole.xFloor, 0, rHole, Math.PI, 0, true)
+      }
+      cutCircFloor.lineTo(outerFloorR, 0)
+      cutCircFloor.absarc(0, 0, outerFloorR, 0, 2 * Math.PI + thetaFloorWin, false)
+      cutCircFloor.closePath()
+      addCadPart(ctx, makeExtrudedShapeZUp(cutCircFloor, floorThick, 0, 64), {
+        color: palette.housingColor,
+        metalness: palette.metalness,
+        roughness: palette.roughness + 0.04,
+        visibilityMode: 'cutaway_only',
       })
     } else {
       addCadPart(
         ctx,
-        makeVerticalCylinder(halfOut * 1.03, halfOut * 1.03, floorThick, 0, 0, floorThick * 0.5, 64),
+        makeVerticalCylinder(outerFloorR, outerFloorR, floorThick, 0, 0, floorThick * 0.5, 64),
         {
           color: palette.housingColor,
           metalness: palette.metalness,
@@ -294,11 +332,18 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
       )
     }
 
-    // Clean 90° front-right cylindrical cutaway (inset slightly below +X only if +X carries an SMA bulkhead)
-    const thetaCutStart = hasPlusXPort
-      ? Math.asin(clamp((-smaFlangeHalf * 1.12) / halfOut, -0.52, -0.16))
-      : 0
+    // Dynamic cylindrical cutaway:
+    // - end_wall (port on +Y): open +X half [-90° .. thetaEndWallStart] right up to +Y port collar so Z-tap on +Y is 100% exposed!
+    // - side_wall / legacy_both_x (port on +X): open Q4 [-90° .. thetaSideStub] with compact collar (no 2.0 mm mmWave wall block!)
+    const stubHalfCirc = Math.min(halfOut * 0.48, portHole.radius + portCollarMargin)
+    const thetaCutStart = isEndWallCutaway
+      ? Math.max(0.08 * Math.PI, 0.5 * Math.PI - Math.asin(clamp(stubHalfCirc / halfOut, 0.05, 0.48)))
+      : hasPlusXPort
+        ? -Math.asin(clamp(stubHalfCirc / halfOut, 0.04, 0.48))
+        : 0
     const thetaCutEnd = 1.5 * Math.PI
+    const lidArcStart = isEndWallCutaway ? 0.5 * Math.PI : 0
+    const lidArcEnd = 1.5 * Math.PI
 
     addCadPart(
       ctx,
@@ -334,15 +379,15 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
       },
     )
 
-    // Cutaway 270° circular lid + optional tuning boss (solid lid when screwless)
+    // Cutaway circular lid + optional tuning boss (180° -X half on end_wall; 270° on side_wall/floor)
     if (postMetrics.hasScrew) {
       addCadPart(
         ctx,
         makeExtrudedAnnularArcZUp(
           rScrewClear,
           halfOut * 1.02,
-          0,
-          1.5 * Math.PI,
+          lidArcStart,
+          lidArcEnd,
           lidThick,
           0,
           0,
@@ -362,8 +407,8 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
         makeExtrudedAnnularArcZUp(
           rScrewClear,
           bossRadius,
-          0,
-          1.5 * Math.PI,
+          lidArcStart,
+          lidArcEnd,
           bossHeight,
           0,
           0,
@@ -378,7 +423,7 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
         },
       )
 
-      // Closed semi-transparent circular lid
+      // Closed semi-transparent circular lid + full boss
       addCadPart(
         ctx,
         makeExtrudedFullAnnulusZUp(rScrewClear, halfOut * 1.02, lidThick, 0, 0, zLidBot, 56),
@@ -391,10 +436,22 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
           renderOrder: 2,
         },
       )
+      addCadPart(
+        ctx,
+        makeExtrudedFullAnnulusZUp(rScrewClear, bossRadius, bossHeight, 0, 0, zLidTop, 44),
+        {
+          color: palette.housingColor,
+          metalness: palette.metalness,
+          roughness: palette.roughness,
+          opacity: 0.34,
+          visibilityMode: 'closed_only',
+          renderOrder: 2,
+        },
+      )
     } else {
       const solidCutLid = new THREE.Shape()
       solidCutLid.moveTo(0, 0)
-      solidCutLid.absarc(0, 0, halfOut * 1.02, 0, 1.5 * Math.PI, false)
+      solidCutLid.absarc(0, 0, halfOut * 1.02, lidArcStart, lidArcEnd, false)
       solidCutLid.closePath()
       addCadPart(ctx, makeExtrudedShapeZUp(solidCutLid, lidThick, zLidBot, 56), {
         color: palette.housingColor,
@@ -416,43 +473,81 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
       )
     }
   } else {
-    // Machined square cavity housing with 1/4 front-right cutaway and real circular port bores
+    // Machined square cavity housing with dynamic port-aware cutaway and real circular port bores
     // eliminating SMA glass-bead / PTFE z-fighting on side_wall (+X), end_wall (+Y), and bottom_floor (-Z).
     const spanOutX = xMaxOut - xMinOut
     const spanOutY = yMaxOut - yMinOut
     const midOutX = 0.5 * (xMinOut + xMaxOut)
     const midOutY = 0.5 * (yMinOut + yMaxOut)
-    const floorGeom =
-      portHole.face === 'bottom_floor'
-        ? buildPanelWithCircularHole({
-            axis: 'z',
-            xMin: xMinOut,
-            xMax: xMaxOut,
-            yMin: yMinOut,
-            yMax: yMaxOut,
-            zMin: 0,
-            zMax: floorThick,
-            holeU: portHole.xFloor,
-            holeV: 0,
-            holeRadius: portHole.radius,
-          })
-        : makeBoxZUp(spanOutX, spanOutY, floorThick, midOutX, midOutY, floorThick * 0.5)
-    addCadPart(ctx, floorGeom, {
-      color: palette.housingColor,
-      metalness: palette.metalness,
-      roughness: palette.roughness + 0.04,
-    })
+    if (isBottomFloorCutaway) {
+      // Closed mode: full 360° perforated floor
+      addCadPart(
+        ctx,
+        buildPanelWithCircularHole({
+          axis: 'z',
+          xMin: xMinOut,
+          xMax: xMaxOut,
+          yMin: yMinOut,
+          yMax: yMaxOut,
+          zMin: 0,
+          zMax: floorThick,
+          holeU: portHole.xFloor,
+          holeV: 0,
+          holeRadius: portHole.radius,
+        }),
+        {
+          color: palette.housingColor,
+          metalness: palette.metalness,
+          roughness: palette.roughness + 0.04,
+          visibilityMode: 'closed_only',
+        },
+      )
+      // Cutaway mode: front-right floor window [xWin0 .. xMaxOut, yMinOut .. 0] sliced across y = 0
+      // revealing the bottom glass bead, Kovar sleeve, and vertical center pin inside the floor slab!
+      const xWin0 = clamp(
+        Math.min(postMetrics.rPostBase + 0.2, portHole.xFloor - portHole.radius - portCollarMargin * 1.5),
+        0,
+        Math.max(0.05, portHole.xFloor - portHole.radius - 0.05),
+      )
+      const rHole = portHole.radius
+      const xHoleLo = Math.max(xWin0 + 0.02, portHole.xFloor - rHole)
+      const xHoleHi = Math.min(xMaxOut - 0.02, portHole.xFloor + rHole)
+      const cutFloorShape = new THREE.Shape()
+      cutFloorShape.moveTo(xMinOut, yMinOut)
+      cutFloorShape.lineTo(xWin0, yMinOut)
+      cutFloorShape.lineTo(xWin0, 0)
+      if (xHoleHi > xHoleLo + 0.02) {
+        cutFloorShape.lineTo(xHoleLo, 0)
+        cutFloorShape.absarc(portHole.xFloor, 0, rHole, Math.PI, 0, true)
+      }
+      cutFloorShape.lineTo(xMaxOut, 0)
+      cutFloorShape.lineTo(xMaxOut, yMaxOut)
+      cutFloorShape.lineTo(xMinOut, yMaxOut)
+      cutFloorShape.closePath()
+      addCadPart(ctx, makeExtrudedShapeZUp(cutFloorShape, floorThick, 0, 56), {
+        color: palette.housingColor,
+        metalness: palette.metalness,
+        roughness: palette.roughness + 0.04,
+        visibilityMode: 'cutaway_only',
+      })
+    } else {
+      addCadPart(ctx, makeBoxZUp(spanOutX, spanOutY, floorThick, midOutX, midOutY, floorThick * 0.5), {
+        color: palette.housingColor,
+        metalness: palette.metalness,
+        roughness: palette.roughness + 0.04,
+      })
+    }
 
     const rCorner = clamp(unit.cavity_corner_radius_mm ?? 0, 0, Math.max(0, rBore * 0.44))
     const hasCornerFillet = rCorner > 0.02
     const yCutMaxNeg = Math.max(0.15, rBore - (hasCornerFillet ? rCorner + 0.05 : 0.1))
+    // Compact collar stub around +X bore (never blocks 75-95% of mmWave side_wall!)
     const yCutRight = hasPlusXPort
-      ? -clamp(
-          Math.max(smaFlangeHalf * 1.12, rBore * 0.28),
-          Math.min(yCutMaxNeg, rBore * 0.22),
-          yCutMaxNeg,
-        )
+      ? -Math.min(yCutMaxNeg, portHole.radius + portCollarMargin)
       : 0
+    // For end_wall (+Y port at x = 0): slice +Y back wall right beside the +Y port collar so SMA/bead stays supported
+    // while +X, +Y quadrant & side view of bead -> center pin -> Z-tap -> post are 100% unobstructed!
+    const xCutBackEndWall = Math.min(xMaxOut, portHole.radius + portCollarMargin)
 
     const cutWallOpts: AddCadPartOptions = {
       color: palette.housingColor,
@@ -469,12 +564,12 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
       renderOrder: 2,
     }
 
-    const makeBackYWall = () =>
+    const makeBackYWall = (xMaxBack: number) =>
       portHole.face === 'end_wall'
         ? buildPanelWithCircularHole({
             axis: 'y',
             xMin: xMinOut,
-            xMax: xMaxOut,
+            xMax: xMaxBack,
             yMin: rBore,
             yMax: yMaxOut,
             zMin: zFloorTop,
@@ -484,10 +579,10 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
             holeRadius: portHole.radius,
           })
         : makeBoxZUp(
-            spanOutX,
+            xMaxBack - xMinOut,
             yMaxOut - rBore,
             cavHeight,
-            midOutX,
+            0.5 * (xMinOut + xMaxBack),
             0.5 * (rBore + yMaxOut),
             zFloorTop + 0.5 * cavHeight,
           )
@@ -538,8 +633,10 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
             zFloorTop + 0.5 * cavHeight,
           )
 
-    // Cutaway 3/4 opaque walls (+Y back, -X left, -Y left-half front, +X back-to-yCutRight)
-    addCadPart(ctx, makeBackYWall(), cutWallOpts)
+    // Cutaway opaque walls:
+    // - end_wall: +Y back sliced at xCutBackEndWall, -X left full, -Y left-half front, +X right completely open!
+    // - side_wall / bottom_floor: +Y back full, -X left full, -Y left-half front, +X back-to-yCutRight
+    addCadPart(ctx, makeBackYWall(isEndWallCutaway ? xCutBackEndWall : xMaxOut), cutWallOpts)
     addCadPart(ctx, makeLeftXWall(), cutWallOpts)
     addCadPart(
       ctx,
@@ -553,10 +650,12 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
       ),
       cutWallOpts,
     )
-    addCadPart(ctx, makeRightXWall(yCutRight), cutWallOpts)
+    if (!isEndWallCutaway) {
+      addCadPart(ctx, makeRightXWall(yCutRight), cutWallOpts)
+    }
 
     // Closed semi-transparent 4-wall housing with identical circular port bore
-    addCadPart(ctx, makeBackYWall(), closedWallOpts)
+    addCadPart(ctx, makeBackYWall(xMaxOut), closedWallOpts)
     addCadPart(ctx, makeLeftXWall(), closedWallOpts)
     addCadPart(
       ctx,
@@ -575,7 +674,7 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
     if (hasCornerFillet) {
       const filletSpecs: Array<{ sx: -1 | 1; sy: -1 | 1; includeCutaway: boolean }> = [
         { sx: -1, sy: 1, includeCutaway: true },
-        { sx: 1, sy: 1, includeCutaway: true },
+        { sx: 1, sy: 1, includeCutaway: !isEndWallCutaway },
         { sx: -1, sy: -1, includeCutaway: true },
         { sx: 1, sy: -1, includeCutaway: false },
       ]
@@ -610,7 +709,23 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
     }
 
     const cutLidShape = new THREE.Shape()
-    if (postMetrics.hasScrew) {
+    if (isEndWallCutaway) {
+      // Cut open entire +X half (Q1 + Q4) of top lid so +Y Z-tap & post top are 100% unobstructed
+      if (postMetrics.hasScrew) {
+        cutLidShape.moveTo(0, rScrewClear)
+        cutLidShape.lineTo(0, yMaxOut)
+        cutLidShape.lineTo(xMinOut, yMaxOut)
+        cutLidShape.lineTo(xMinOut, yMinOut)
+        cutLidShape.lineTo(0, yMinOut)
+        cutLidShape.lineTo(0, -rScrewClear)
+        cutLidShape.absarc(0, 0, rScrewClear, 1.5 * Math.PI, 0.5 * Math.PI, true)
+      } else {
+        cutLidShape.moveTo(0, yMaxOut)
+        cutLidShape.lineTo(xMinOut, yMaxOut)
+        cutLidShape.lineTo(xMinOut, yMinOut)
+        cutLidShape.lineTo(0, yMinOut)
+      }
+    } else if (postMetrics.hasScrew) {
       cutLidShape.moveTo(rScrewClear, 0)
       cutLidShape.lineTo(xMaxOut, 0)
       cutLidShape.lineTo(xMaxOut, yMaxOut)
@@ -642,7 +757,7 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
         makeExtrudedAnnularArcZUp(
           rScrewClear,
           bossRadius,
-          0,
+          isEndWallCutaway ? 0.5 * Math.PI : 0,
           1.5 * Math.PI,
           bossHeight,
           0,
@@ -655,6 +770,18 @@ export function buildCoaxialUnit(ctx: SceneBuilderCtx, unit: ResonatorUnit3DSpec
           metalness: palette.metalness,
           roughness: palette.roughness,
           visibilityMode: 'cutaway_only',
+        },
+      )
+      addCadPart(
+        ctx,
+        makeExtrudedFullAnnulusZUp(rScrewClear, bossRadius, bossHeight, 0, 0, zLidTop, 40),
+        {
+          color: palette.housingColor,
+          metalness: palette.metalness,
+          roughness: palette.roughness,
+          opacity: 0.34,
+          visibilityMode: 'closed_only',
+          renderOrder: 2,
         },
       )
     }
@@ -1263,14 +1390,8 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
     lidShape.holes.push(hole)
   }
 
-  addCadPart(ctx, makeExtrudedShapeZUp(lidShape, lidThick, zLidBot, 48), {
-    color: palette.housingColor,
-    metalness: palette.metalness,
-    roughness: palette.roughness,
-    opacity: 0.18,
-    visibilityMode: 'cutaway_only',
-    renderOrder: 2,
-  })
+  // 4) Top Lid + Tuning Bosses: truly removed in cutaway mode (zero reflective glare over iris & posts),
+  //    rendered cleanly in Closed / Ghost shell modes!
   addCadPart(ctx, makeExtrudedShapeZUp(lidShape, lidThick, zLidBot, 48), {
     color: palette.housingColor,
     metalness: palette.metalness,
@@ -1296,7 +1417,7 @@ export function buildCoaxialDualIrisUnit(ctx: SceneBuilderCtx, unit: ResonatorUn
         color: palette.housingColor,
         metalness: palette.metalness,
         roughness: palette.roughness,
-        visibilityMode: 'always',
+        visibilityMode: 'closed_only',
       },
     )
   }

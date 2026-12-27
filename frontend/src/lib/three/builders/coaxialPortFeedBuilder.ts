@@ -4,6 +4,7 @@ import {
   addFieldPart,
   clamp,
   makeBoxZUp,
+  makeExtrudedProfileUZ,
   makeHorizontalXCylinder,
   makeVerticalCylinder,
   rotateZ90If,
@@ -23,7 +24,7 @@ import { addSmaBulkheadMount } from './coaxialBulkheadMount'
 export function buildCoaxialPortFeed(
   ctx: SceneBuilderCtx,
   unit: ResonatorUnit3DSpec,
-  palette: ConductorPalette,
+  _palette: ConductorPalette,
   postMetrics: CoaxialPostAssemblyMetrics,
   geomInfo: {
     isCircularWall: boolean
@@ -228,17 +229,20 @@ export function buildCoaxialPortFeed(
       const rTarget = postMetrics.radiusAtZ(zTap)
       const postStyleFeed: ResonatorPostStyle = unit.post_style ?? 'straight_rod'
       const hasFeedOverhang =
-        postStyleFeed === 'top_hat_disk' ||
-        postStyleFeed === 'stepped_sir' ||
-        (postStyleFeed === 't_shaped_sir' && !isEndWall && !isBottomFloor)
+        (postStyleFeed === 'top_hat_disk' ||
+          postStyleFeed === 'stepped_sir' ||
+          (postStyleFeed === 't_shaped_sir' && !isEndWall && !isBottomFloor)) &&
+        postMetrics.rCapTop > rTarget + 1e-4
       const rPostOuterMax = hasFeedOverhang ? Math.max(rTarget, postMetrics.rCapTop) : rTarget
 
+      // High-contrast warm champagne-bronze metallic finish so the Z-tap profile pops unmistakably
+      // against both the cool slate/silver housing and the bright resonator post (even on 2 mm brackets)
       const integralArmMat: AddCadPartOptions = {
-        color: palette.resonatorColor,
-        metalness: Math.min(0.95, palette.resonatorMetalness + 0.04),
-        roughness: Math.max(0.14, palette.resonatorRoughness - 0.04),
-        edgeColor: '#1e293b',
-        edgeOpacity: 0.58,
+        color: '#e5b869',
+        metalness: 0.88,
+        roughness: 0.2,
+        edgeColor: '#78350f',
+        edgeOpacity: 0.72,
       }
 
       let rMidTap = rTarget + (rBore - rTarget) * 0.45
@@ -315,29 +319,45 @@ export function buildCoaxialPortFeed(
           : zShelfTopEst < zTap
             ? Math.min(0.35, Math.max(0.2, availSpan3D - riserT3D - 0.42))
             : 0.2
-        const uBend0Centered = 0.5 * (rTarget + uArmEnd) - 0.5 * riserT3D
-        const uBend0Max = Math.max(rTarget + bendClr3D, uArmEnd - riserT3D - padMin3D)
-        const uBend0 =
-          !isMmwFeed && !hasFeedOverhang
-            ? clamp(Math.max(uBend0Centered, rTarget + 0.44), rTarget + bendClr3D, uBend0Max)
-            : clamp(
-                uBend0Centered,
-                rTarget + bendClr3D,
-                Math.max(rTarget + bendClr3D, uArmEnd - riserT3D - bendClr3D),
-              )
-        const uBend1 = uBend0 + riserT3D
-        const creviceStem3D = uBend0 - rTarget
-        const creviceHead3D = uBend0 - rPostOuterMax
+        const minHatT3D = rodLen < 2.5 ? 0.12 : 0.5
+        const minStemH3D = rodLen < 2.5 ? 0.15 : 0.8
         const hHead3D =
           postStyleFeed === 'top_hat_disk'
-            ? (unit.top_hat_thickness_mm ?? Math.min(2.4, rodLen * 0.2))
+            ? clamp(
+                unit.top_hat_thickness_mm ?? Math.max(minHatT3D, rodLen * 0.14),
+                minHatT3D,
+                Math.max(minHatT3D, rodLen * 0.48),
+              )
             : postStyleFeed === 'stepped_sir' || postStyleFeed === 't_shaped_sir'
-              ? (unit.top_hat_thickness_mm ?? rodLen * 0.35)
+              ? clamp(
+                  unit.top_hat_thickness_mm && unit.top_hat_thickness_mm > 0
+                    ? unit.top_hat_thickness_mm
+                    : rodLen * 0.42,
+                  minHatT3D,
+                  Math.max(minHatT3D, rodLen - minStemH3D),
+                )
               : 0
-        const hStemOv3D = Math.max(rodLen < 2.5 ? 0.12 : 0.5, rodLen - hHead3D)
+        const hStemOv3D = Math.max(minHatT3D, rodLen - hHead3D)
         const zRiserHiCand3D = Math.max(zRootTop3D, zShelfTop)
-        const entersHead3D = zRiserHiCand3D > zFloorTop + hStemOv3D - 0.05
+        const entersHead3D = hasFeedOverhang && zRiserHiCand3D > zFloorTop + hStemOv3D - 0.05
         const pocketZ3D = zFloorTop + hStemOv3D - zRootTop3D
+
+        // Anchor Z-riser outside overhanging top-hat / SIR head radius whenever radial clearance permits,
+        // preventing premature collapse into a solid crevice-free block!
+        const rOuterAnchor = hasFeedOverhang ? rPostOuterMax : rTarget
+        const minAnchorClr = isMmwFeed ? bendClr3D : 0.44
+        const uBend0Centered = 0.5 * (rOuterAnchor + uArmEnd) - 0.5 * riserT3D
+        const uBend0Min = rTarget + bendClr3D
+        const uBend0Max = Math.max(uBend0Min, uArmEnd - riserT3D - padMin3D)
+        const uBend0 = clamp(
+          Math.max(uBend0Centered, rOuterAnchor + minAnchorClr),
+          uBend0Min,
+          uBend0Max,
+        )
+        const uBend1 = Math.min(uArmEnd - 0.06, uBend0 + riserT3D)
+        const creviceStem3D = uBend0 - rTarget
+        const creviceHead3D = uBend0 - rPostOuterMax
+        const minCreviceClr = isMmwFeed ? 0.12 : 0.4
 
         let uShelfStart = uRootStart
         const useCreviceFree3D =
@@ -345,14 +365,14 @@ export function buildCoaxialPortFeed(
           zShelfTop <= zFloorTop + rodLen + 1e-4 &&
           ((postStyleFeed === 't_shaped_sir' && isMmwFeed) ||
             (hasFeedOverhang &&
-              (uArmEnd - rPostOuterMax < 1.0 ||
-                creviceHead3D < 0.4 ||
-                (entersHead3D && pocketZ3D < 0.4))) ||
+              (uArmEnd - rPostOuterMax < (isMmwFeed ? 0.55 : 1.0) ||
+                creviceHead3D < minCreviceClr ||
+                (entersHead3D && pocketZ3D < minCreviceClr))) ||
             (!hasFeedOverhang &&
-              (availSpan3D < (isMmwFeed ? 1.0 : 0.9) || creviceStem3D < 0.4)))
-        if (isAlignedPortTap || (!useCreviceFree3D && availSpan3D < (isMmwFeed ? 1.0 : 0.9))) {
+              (availSpan3D < (isMmwFeed ? 0.65 : 0.9) || creviceStem3D < minCreviceClr)))
+        if (isAlignedPortTap || (!useCreviceFree3D && uBend1 >= uArmEnd - 0.07)) {
           // Coplanar straight horizontal bracket from resonator post to under straight glass-bead pin
-          const shelfLen = Math.max(0.4, uArmEnd - uRootStart)
+          const shelfLen = Math.max(0.25, uArmEnd - uRootStart)
           addCadPart(
             ctx,
             rotateZ90If(
@@ -364,7 +384,8 @@ export function buildCoaxialPortFeed(
         } else if (useCreviceFree3D) {
           // Crevice-free monolithic solid tap shoulder spanning [uRootStart, uShEnd] (never enters hollow_post bore!)
           const zBotSh = Math.min(zRootBot3D, zShelfBot3D)
-          const hSh = Math.max(tArmZ, zShelfTop - zBotSh)
+          const zTopSh = Math.max(zShelfTop, zRootTop3D)
+          const hSh = Math.max(tArmZ, zTopSh - zBotSh)
           const wArmSh = postStyleFeed === 't_shaped_sir' ? Math.min(wArm, postMetrics.rPostBase * 2) : wArm
           const uShEnd = Math.max(rPostOuterMax + 0.15, uArmEnd)
           const shLen = Math.max(0.25, uShEnd - uRootStart)
@@ -377,48 +398,41 @@ export function buildCoaxialPortFeed(
             ),
             integralArmMat,
           )
+          // When tap_z > port_z, shoulder extends above zShelfTop -> butt-join pin cleanly at outer face uShEnd
+          if (zTopSh > zShelfTop + 1e-6) {
+            xPinInner = Math.max(xPinInner, Math.min(rBore - 0.02, uShEnd))
+          }
         } else {
-          // 3-piece RF-isolated Z-shaped rigid bracket: root arm at zTap -> vertical riser -> landing shelf under straight pin
-          const zRootCenter = zRootBot3D + halfArmZ
-          // 1. Horizontal root arm emerging from resonator post at zTap
-          const rootLen = Math.max(0.3, uBend1 - uRootStart)
+          // Single monolithic closed 8-vertex 2D (u, z) extruded Z-bracket polygon:
+          // ZERO coplanar Z-fighting and ZERO spurious internal seam lines!
+          const zPointsUZ: Array<[number, number]> =
+            zShelfTop >= zRootTop3D
+              ? [
+                  [uRootStart, zRootBot3D],
+                  [uBend1, zRootBot3D],
+                  [uBend1, zShelfBot3D],
+                  [uArmEnd, zShelfBot3D],
+                  [uArmEnd, zShelfTop],
+                  [uBend0, zShelfTop],
+                  [uBend0, zRootTop3D],
+                  [uRootStart, zRootTop3D],
+                ]
+              : [
+                  [uRootStart, zRootBot3D],
+                  [uBend0, zRootBot3D],
+                  [uBend0, zShelfBot3D],
+                  [uArmEnd, zShelfBot3D],
+                  [uArmEnd, zShelfTop],
+                  [uBend1, zShelfTop],
+                  [uBend1, zRootTop3D],
+                  [uRootStart, zRootTop3D],
+                ]
           addCadPart(
             ctx,
-            rotateZ90If(
-              makeBoxZUp(rootLen, wArm, tArmZ, uRootStart + 0.5 * rootLen, 0, zRootCenter),
-              isEndWall,
-            ),
+            rotateZ90If(makeExtrudedProfileUZ(zPointsUZ, wArm, 0), isEndWall),
             integralArmMat,
           )
-          // 2. Vertical rigid riser bridging zRootCenter <-> zShelfCenter (clean >=0.44 mm gap to post!)
-          const zRiserLo = Math.min(zRootBot3D, zShelfBot3D)
-          const zRiserHi = Math.max(zRootTop3D, zShelfTop)
-          addCadPart(
-            ctx,
-            rotateZ90If(
-              makeBoxZUp(
-                riserT3D,
-                wArm,
-                Math.max(tArmZ, zRiserHi - zRiserLo),
-                0.5 * (uBend0 + uBend1),
-                0,
-                0.5 * (zRiserLo + zRiserHi),
-              ),
-              isEndWall,
-            ),
-            integralArmMat,
-          )
-          // 3. Horizontal landing shelf at zShelfTop directly beneath glass-bead pin
           uShelfStart = zRootTop3D > zShelfTop + 1e-6 ? uBend1 : uBend0
-          const padLen = Math.max(0.25, uArmEnd - uBend0)
-          addCadPart(
-            ctx,
-            rotateZ90If(
-              makeBoxZUp(padLen, wArm, tArmZ, uBend0 + 0.5 * padLen, 0, zShelfCenter),
-              isEndWall,
-            ),
-            integralArmMat,
-          )
           // When portZ < tapZ, vertical riser rises across pin elevation: stop pin outside uBend1!
           if (zRootTop3D > zShelfTop + 1e-6) {
             xPinInner = Math.max(xPinInner, Math.min(uArmEnd - 0.04, uBend1 + 0.02))
@@ -551,9 +565,10 @@ export function buildCoaxialPortFeed(
         )
       }
 
+      // Subtle non-occluding local current-coupling halo (scaled down so 2 mm & sub-mm Z-brackets stay 100% crisp)
       const tapFluxRing = new THREE.TorusGeometry(
-        Math.max(wArm, tArm) * 0.85,
-        Math.max(0.12, ftPinR * 0.85),
+        Math.max(wArm, tArm) * 0.58,
+        Math.max(isMmWavePort ? 0.018 : 0.045, ftPinR * 0.34),
         14,
         36,
       )
@@ -561,9 +576,9 @@ export function buildCoaxialPortFeed(
       rotateZ90If(tapFluxRing, isEndWall)
       addFieldPart(ctx, tapFluxRing, {
         color: '#fbbf24',
-        opacity: 0.42,
+        opacity: 0.16,
         phaseOffset: Math.PI * 0.25,
-        pulseScale: [0.04, 0.04, 0.04],
+        pulseScale: [0.03, 0.03, 0.03],
         position: isEndWall ? [0, rMidTap, zTap] : [rMidTap, 0, zTap],
       })
     } else {
@@ -755,8 +770,8 @@ export function buildCoaxialPortFeed(
       }
 
       const tapFluxRing = new THREE.TorusGeometry(
-        rTapRod * 2.2,
-        Math.max(0.12, rTapRod * 0.34),
+        rTapRod * 1.85,
+        Math.max(isMmWavePort ? 0.018 : 0.045, rTapRod * 0.22),
         14,
         36,
       )
@@ -764,9 +779,9 @@ export function buildCoaxialPortFeed(
       rotateZ90If(tapFluxRing, isEndWall)
       addFieldPart(ctx, tapFluxRing, {
         color: '#fbbf24',
-        opacity: 0.42,
+        opacity: 0.18,
         phaseOffset: Math.PI * 0.25,
-        pulseScale: [0.04, 0.04, 0.04],
+        pulseScale: [0.03, 0.03, 0.03],
         position: isEndWall ? [0, rMidTap, zTap] : [rMidTap, 0, zTap],
       })
     }
@@ -1007,13 +1022,12 @@ export function buildCoaxialPortFeed(
       minArmLp,
       Math.max(minArmLp + 0.1, cavHeight * 0.35),
     )
-    const halfArm = 0.5 * tArm
     const housingBracketMat: AddCadPartOptions = {
-      color: palette.housingColor,
-      metalness: Math.min(0.95, palette.metalness + 0.04),
-      roughness: Math.max(0.14, palette.roughness - 0.04),
-      edgeColor: '#1e293b',
-      edgeOpacity: 0.58,
+      color: '#d6a85a',
+      metalness: 0.87,
+      roughness: 0.22,
+      edgeColor: '#78350f',
+      edgeOpacity: 0.7,
     }
 
     const rBase = postMetrics.rPostBase
@@ -1080,38 +1094,26 @@ export function buildCoaxialPortFeed(
       const uPostOuter = uLoopPost + postT
 
       const zShelfTop = Math.max(zFloorTop + tArm + (isMmwLoop ? 0.08 : 0.2), zPort - ftPinR)
-      const zShelfCenter = zShelfTop - halfArm
 
       wLoopEff = Math.max(isMmwLoop ? 0.25 : 1.0, rBore - uLoopPost)
       hLoopEff = Math.max(isMmwLoop ? 0.3 : 1.2, hPort)
       rLoopMid = 0.5 * (uLoopPost + rBore)
       zLoopMid = zFloorTop + 0.5 * hPort
 
-      // 1. Floor-grounded CNC vertical post from zFloorTop to zShelfTop at uLoopPost
+      // 1 & 2. Single monolithic closed 6-vertex 2D (u, z) L-shaped CNC grounded loop bracket (zero internal seam!)
+      const zShelfBotLp = Math.max(zFloorTop + (isMmwLoop ? 0.06 : 0.15), zShelfTop - tArm)
+      const uShelfOuter = Math.max(uPostOuter + (isMmwLoop ? 0.08 : 0.2), uArmEnd)
+      const loopLProfileUZ: Array<[number, number]> = [
+        [uLoopPost, zFloorTop],
+        [uPostOuter, zFloorTop],
+        [uPostOuter, zShelfBotLp],
+        [uShelfOuter, zShelfBotLp],
+        [uShelfOuter, zShelfTop],
+        [uLoopPost, zShelfTop],
+      ]
       addCadPart(
         ctx,
-        rotateZ90If(
-          makeBoxZUp(
-            postT,
-            wArm,
-            zShelfTop - zFloorTop,
-            uLoopPost + 0.5 * postT,
-            0,
-            0.5 * (zFloorTop + zShelfTop),
-          ),
-          isEndWall,
-        ),
-        housingBracketMat,
-      )
-
-      // 2. Horizontal CNC landing shelf extending toward wall and stopping strictly at uArmEnd = rBore - gWall
-      const padLen = Math.max(0.2, uArmEnd - uPostOuter)
-      addCadPart(
-        ctx,
-        rotateZ90If(
-          makeBoxZUp(padLen, wArm, tArm, uPostOuter + 0.5 * padLen, 0, zShelfCenter),
-          isEndWall,
-        ),
+        rotateZ90If(makeExtrudedProfileUZ(loopLProfileUZ, wArm, 0), isEndWall),
         housingBracketMat,
       )
 
@@ -1209,33 +1211,17 @@ export function buildCoaxialPortFeed(
       rLoopMid = 0.5 * (uLoopPost + xOut)
       zLoopMid = zFloorTop + 0.5 * hLoopFl
 
-      // 1. Floor-grounded CNC vertical post clear of floor coax bore
-      addCadPart(
-        ctx,
-        makeBoxZUp(
-          uPostOuter - uLoopPost,
-          wArm,
-          zShelfTop - zFloorTop,
-          0.5 * (uLoopPost + uPostOuter),
-          0,
-          0.5 * (zFloorTop + zShelfTop),
-        ),
-        housingBracketMat,
-      )
-
-      // 2. Horizontal CNC top arm extending cleanly to straight vertical pin
-      addCadPart(
-        ctx,
-        makeBoxZUp(
-          Math.max(0.2, uPadEnd - uPostOuter),
-          wArm,
-          zShelfTop - zShelfBot,
-          0.5 * (uPostOuter + uPadEnd),
-          0,
-          0.5 * (zShelfBot + zShelfTop),
-        ),
-        housingBracketMat,
-      )
+      // 1 & 2. Single monolithic closed 6-vertex 2D (u, z) floor-grounded L-bracket clear of floor coax bore (zero internal seam!)
+      const uPadEndSafe = Math.max(uPostOuter + 0.15, uPadEnd)
+      const floorLoopLProfileUZ: Array<[number, number]> = [
+        [uLoopPost, zFloorTop],
+        [uPostOuter, zFloorTop],
+        [uPostOuter, zShelfBot],
+        [uPadEndSafe, zShelfBot],
+        [uPadEndSafe, zShelfTop],
+        [uLoopPost, zShelfTop],
+      ]
+      addCadPart(ctx, makeExtrudedProfileUZ(floorLoopLProfileUZ, wArm, 0), housingBracketMat)
 
       // 3. Solder fillet bonding CNC L-bracket top shelf to straight vertical pin
       const filletH = Math.max(0.18, ftPinR * 0.85)

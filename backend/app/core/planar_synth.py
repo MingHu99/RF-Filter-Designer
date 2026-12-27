@@ -29,6 +29,7 @@ from app.core.dimension import (
     microstrip_synthesize_width,
 )
 from app.core.dimension_planar import (
+    _coupled_microstrip_z_even_odd,
     dimension_radial_stub_lpf,
     dimension_spiral_lc_lpf,
 )
@@ -267,6 +268,24 @@ def _gap_from_coupling_k(
     return max(min_gap_mm, min(5.0 * height_mm, g_over_h * height_mm))
 
 
+def _parallel_arm_gap(
+    coupling: float, width: float, height: float, er: float, min_gap: float, participation: float,
+) -> float:
+    """Invert modal impedance contrast for the coupled part of a standing wave."""
+    from scipy.optimize import brentq
+
+    def error(gap: float) -> float:
+        ze, zo, _, _ = _coupled_microstrip_z_even_odd(width / height, gap / height, er)
+        return participation * (ze - zo) / (ze + zo) - abs(coupling)
+
+    upper = max(min_gap, 10.0 * height)
+    if error(min_gap) <= 0.0:
+        return min_gap
+    if error(upper) >= 0.0:
+        return upper
+    return float(brentq(error, min_gap, upper, xtol=1e-6))
+
+
 def synthesize_microstrip_filter(
     cm: CouplingMatrix,
     *,
@@ -356,8 +375,10 @@ def synthesize_microstrip_filter(
     m_nl = max(abs(float(m[n, n + 1])), 1e-4)
     q_ext_in = 1.0 / max(fbw * (m_s1**2), 1e-6)
     q_ext_out = 1.0 / max(fbw * (m_nl**2), 1e-6)
-    sin_arg_in = math.sqrt(min(0.95, (math.pi / (2.0 * max(q_ext_in, 1.0))) * (res_z / z0_ohm)))
-    sin_arg_out = math.sqrt(min(0.95, (math.pi / (2.0 * max(q_ext_out, 1.0))) * (res_z / z0_ohm)))
+    # Qe = (beta L / 2) (Z_load / Z_res) / sin²(beta t), t from the voltage node.
+    beta_l = math.pi / 2 if filter_kind == "microstrip_interdigital" else math.pi
+    sin_arg_in = math.sqrt(min(0.95, beta_l * z0_ohm / (2.0 * q_ext_in * res_z)))
+    sin_arg_out = math.sqrt(min(0.95, beta_l * z0_ohm / (2.0 * q_ext_out * res_z)))
 
     # Shield enclosure dimensions (optional)
     shield_dict: dict[str, float] | None = None
@@ -387,11 +408,16 @@ def synthesize_microstrip_filter(
                     tapped_io=False,
                 )
                 end_gap_min = min(cl_full.sections[0].gap_mm, cl_full.sections[-1].gap_mm)
-                if end_gap_min < eff_min_gap:
+                # Reserve half a copper thickness of etch margin on long
+                # narrow slots. For electrically large tees (>10% of the
+                # quarter-wave arm), prefer realizable coupled launches.
+                long_arm = min(cl_full.sections[0].length_mm, cl_full.sections[-1].length_mm) > 10 * feed_line.width_mm
+                auto_gap = eff_min_gap + (0.5 * eff_cu if long_arm else 0.0)
+                if n > 1 and end_gap_min < auto_gap:
                     resolved_feed = "tapped"
                     auto_switched = True
                     switch_reason = (
-                        f"端耦首尾间隙 {end_gap_min:.3f} mm < 加工极限 {eff_min_gap:.3f} mm，"
+                        f"端耦首尾间隙 {end_gap_min:.3f} mm < 建议加工间隙 {auto_gap:.3f} mm，"
                         f"已自动切换为 50Ω 抽头馈电（仅保留内部 {n - 1} 级耦合缝）"
                     )
             except ValueError as exc:
@@ -412,23 +438,37 @@ def synthesize_microstrip_filter(
                 )
 
         if resolved_feed == "tapped":
+            if n < 2:
+                raise ValueError("Tapped parallel-coupled lines require at least two resonators.")
+            # The parallel leg of the L-feed also couples to the end
+            # resonator. At h=0.508 mm, the untuned tapped network had
+            # 270 MHz half-power width for a 200 MHz ripple band. Retain
+            # the prototype skirt allowance and reduce the inverter slope.
+            tapped_fbw_scale = 0.90
             cl = dimension_microstrip_coupled_line(
                 cm,
                 center_freq_mhz=center_freq_mhz,
-                bandwidth_mhz=bandwidth_mhz,
+                bandwidth_mhz=bandwidth_mhz * tapped_fbw_scale,
                 er=eff_er,
                 height_mm=eff_h,
                 thickness_mm=eff_cu,
                 z0_ohm=z0_ohm,
                 tapped_io=True,
             )
-            l_arm_in = max(0.4, 0.5 * l_half * _detune_length_scale(fbw, float(m[1, 1])))
-            l_arm_out = max(0.4, 0.5 * l_half * _detune_length_scale(fbw, float(m[n, n])))
-            tap_t_in = (2.0 * l_arm_in / math.pi) * math.asin(sin_arg_in)
-            tap_t_out = (2.0 * l_arm_out / math.pi) * math.asin(sin_arg_out)
+            # K-J sections already include open-end extension. Fit the
+            # remaining tee/riser loading as excess electrical length,
+            # bounded for electrically thick substrates. CAD repeats the
+            # first/last section as the two outer uncoupled arms.
+            lengths = tuple(
+                s.length_mm - min(0.06 * s.length_mm, 0.60 * s.width_mm)
+                for s in cl.sections
+            )
+            l_arm_in = lengths[0] * _detune_length_scale(fbw, float(m[1, 1]))
+            l_arm_out = lengths[-1] * _detune_length_scale(fbw, float(m[n, n]))
+            tap_t_in = (2.0 * l_arm_in / math.pi) * math.asin(sin_arg_in * math.sqrt(tapped_fbw_scale))
+            tap_t_out = (2.0 * l_arm_out / math.pi) * math.asin(sin_arg_out * math.sqrt(tapped_fbw_scale))
             tap_t = 0.5 * (tap_t_in + tap_t_out)
             widths = [s.width_mm for s in cl.sections]
-            lengths = tuple(s.length_mm for s in cl.sections)
             gaps = tuple(s.gap_mm for s in cl.sections)
             stages = tuple(
                 {
@@ -438,9 +478,9 @@ def synthesize_microstrip_filter(
                     "z0o_ohm": round(s.z0o_ohm, 3),
                     "width_mm": round(s.width_mm, 4),
                     "gap_mm": round(s.gap_mm, 4),
-                    "length_mm": round(s.length_mm, 4),
+                    "length_mm": round(length, 4),
                 }
-                for s in cl.sections
+                for s, length in zip(cl.sections, lengths, strict=True)
             )
         else:
             cl = cl_full if cl_full is not None else dimension_microstrip_coupled_line(
@@ -631,14 +671,15 @@ def synthesize_microstrip_filter(
         # U-folded half-wave hairpin: return unwrapped l_half_i; 3D builder folds with slot_w = 1.4*W & bend comp
         slot_w = 1.4 * res_line.width_mm
         lengths = tuple(
-            max(0.8, l_half * _detune_length_scale(fbw, float(m[i + 1, i + 1])))
+            # The CAD fold adds 0.60 W to the centerline after the two bends.
+            max(0.8, (l_half - 0.60 * res_line.width_mm) * _detune_length_scale(fbw, float(m[i + 1, i + 1])))
             for i in range(n)
         )
-        l_arm_in = max(1.8 * res_line.width_mm, 0.5 * (lengths[0] - slot_w + 0.60 * res_line.width_mm))
-        l_arm_out = max(1.8 * res_line.width_mm, 0.5 * (lengths[-1] - slot_w + 0.60 * res_line.width_mm))
         l_arm_nom = max(1.8 * res_line.width_mm, 0.5 * (max(lengths) - slot_w + 0.60 * res_line.width_mm))
         gaps = tuple(
-            _gap_from_coupling_k(fbw * float(m[i + 1, i + 2]), eff_h, eff_er, scale=0.95, min_gap_mm=eff_min_gap)
+            # One of the two U arms participates. The measured 0.16/0.27 mm
+            # gaps at h=0.508 give k / k_modal ~0.73/0.69 respectively.
+            _parallel_arm_gap(fbw * float(m[i + 1, i + 2]), res_line.width_mm, eff_h, eff_er, eff_min_gap, 0.72)
             for i in range(n - 1)
         )
         # Estimate equivalent edge-coupled I/O gap for hairpin to inform DFM/auto-switch or coupled-arm mode
@@ -670,8 +711,10 @@ def synthesize_microstrip_filter(
                 if hp_auto
                 else "采用标准 50Ω 抽头馈电 (Wong / Hong-Lancaster Eq. 8.16)"
             )
-            tap_t_in = (2.0 * l_arm_in / math.pi) * math.asin(sin_arg_in)
-            tap_t_out = (2.0 * l_arm_out / math.pi) * math.asin(sin_arg_out)
+            # CAD measures from the outer bend edge. The node is at the
+            # midpoint of the horizontal bridge, half a slot farther along.
+            tap_t_in = max(0.5 * feed_line.width_mm, lengths[0] / math.pi * math.asin(sin_arg_in) - 0.5 * slot_w)
+            tap_t_out = max(0.5 * feed_line.width_mm, lengths[-1] / math.pi * math.asin(sin_arg_out) - 0.5 * slot_w)
             tap_t = 0.5 * (tap_t_in + tap_t_out)
             io_gap_in = None
             io_gap_out = None
@@ -732,27 +775,46 @@ def synthesize_microstrip_filter(
         side_nom = max(3.2 * res_line.width_mm, 0.25 * (l_mean + open_gap) + res_line.width_mm)
         side_in = max(3.2 * res_line.width_mm, 0.25 * (lengths[0] + open_gap) + res_line.width_mm)
         side_out = max(3.2 * res_line.width_mm, 0.25 * (lengths[-1] + open_gap) + res_line.width_mm)
-        gaps = tuple(
-            _gap_from_coupling_k(fbw * float(m[i + 1, i + 2]), eff_h, eff_er, scale=0.85, min_gap_mm=eff_min_gap)
-            for i in range(n - 1)
-        )
         cross_list: list[dict[str, Any]] = []
-        all_gaps = list(gaps) + [open_gap]
+        all_gaps = [open_gap]
         for i in range(1, n + 1):
             for j in range(i + 2, n + 1):
                 mv = float(m[i, j])
                 if abs(mv) > 1e-4:
                     # Negative M_ij -> electric coupling (open gaps facing); Positive -> magnetic (closed backs facing)
                     c_mode = "electric_open_face" if mv < 0.0 else "magnetic_closed_face"
-                    g_cross = _gap_from_coupling_k(
-                        fbw * mv, eff_h, eff_er, scale=0.75 if mv < 0.0 else 0.90, min_gap_mm=eff_min_gap
+                    g_cross = _parallel_arm_gap(
+                        fbw * mv, res_line.width_mm, eff_h, eff_er, eff_min_gap, 0.38 if mv < 0.0 else 0.5,
                     )
                     all_gaps.append(g_cross)
                     cross_list.append(
                         {"i": i, "j": j, "m_ij": round(mv, 5), "coupling_mode": c_mode, "gap_mm": round(g_cross, 4)}
                     )
-        tap_t_in = (0.5 * side_in) * math.asin(sin_arg_in) / (0.5 * math.pi)
-        tap_t_out = (0.5 * side_out) * math.asin(sin_arg_out) / (0.5 * math.pi)
+        folded = bool(cross_list) and n >= 4 and n % 2 == 0
+        # Mixed coupling along one side of an open loop. For folded CQ
+        # the central pair couples through the full closed back.
+        gaps = tuple(
+            _parallel_arm_gap(
+                fbw * float(m[i, i + 1]), res_line.width_mm, eff_h, eff_er, eff_min_gap,
+                0.50 if folded and i == n // 2 else 0.40,
+            )
+            for i in range(1, n)
+        )
+        all_gaps.extend(gaps)
+
+        def loop_tap(side: float, length: float, sin_arg: float) -> float:
+            if not folded:
+                return side * math.asin(sin_arg) / math.pi
+            # Node at the midpoint of the closed back. Project its
+            # electrical distance onto the available straight side,
+            # measuring from the first feed center clear of the miter.
+            travel = max(0.0, 0.5 * (side - feed_line.width_mm) - 0.15 * res_line.width_mm - miter)
+            t_node = length * math.asin(sin_arg) / math.pi
+            offset = t_node - (side - res_line.width_mm)
+            return min(travel, max(0.0, travel + offset))
+
+        tap_t_in = loop_tap(side_in, lengths[0], sin_arg_in)
+        tap_t_out = loop_tap(side_out, lengths[-1], sin_arg_out)
         tap_t = 0.5 * (tap_t_in + tap_t_out)
         if shield_enabled:
             enc_w = (2.2 * side_nom if cross_list else side_nom) + 2.0 * max(2.0, 3.5 * eff_h)
@@ -1176,7 +1238,9 @@ def synthesize_microstrip_filter(
             for i in range(n)
         )
         gaps = tuple(
-            _gap_from_coupling_k(fbw * float(m[i + 1, i + 2]), eff_h, eff_er, scale=1.35, min_gap_mm=eff_min_gap)
+            # Alternating short/open ends: the full quarter-wave overlap
+            # contributes electric and magnetic terms (2/pi each).
+            _parallel_arm_gap(fbw * float(m[i + 1, i + 2]), res_line.width_mm, eff_h, eff_er, eff_min_gap, 4.0 / math.pi)
             for i in range(n - 1)
         )
         tap_t_in = (2.0 * lengths[0] / math.pi) * math.asin(sin_arg_in)

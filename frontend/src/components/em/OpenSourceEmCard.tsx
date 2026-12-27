@@ -2,6 +2,8 @@ import { parseTouchstonePreview } from '../../lib/touchstonePreview'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { EChartsOption } from 'echarts'
 import {
+  Activity,
+  AlertTriangle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -22,6 +24,8 @@ import {
 import { useShallow } from 'zustand/react/shallow'
 import { ApiHttpError, fetchBlob, getJsonEnvelope, postJsonEnvelope } from '../../lib/apiClient'
 import { downloadBinaryBlob, downloadTextBlob } from '../../lib/download'
+import { getOpenEmsHighQAdvisory, parseOpenEmsProgress } from '../../lib/openemsProgress'
+import type { OpenEmsPhase } from '../../lib/openemsProgress'
 import { computeMatrixSignature, computePlanarConfigSignature } from '../../lib/requestEpoch'
 import { useFilterStore } from '../../store/useFilterStore'
 import { EChartBox } from '../EChartBox'
@@ -78,6 +82,13 @@ const JOB_STATUS_LABELS: Record<string, string> = {
   failed: '失败',
   cancelled: '已中止',
   stopped: '已中止',
+}
+
+const FDTD_PHASE_LABELS: Record<OpenEmsPhase, string> = {
+  ramping: '激励爬坡中',
+  decaying: '场能衰减中',
+  converged: '已达收敛阈值',
+  unknown: '等待遥测',
 }
 
 interface ExternalAsmSessionState {
@@ -176,6 +187,7 @@ export function OpenSourceEmCard({
     recordTuningRound,
     clearStageStale,
     notify,
+    hfssPillStatus,
   } = useFilterStore(
     useShallow((s) => ({
       specOrder: s.spec.order,
@@ -193,6 +205,7 @@ export function OpenSourceEmCard({
       recordTuningRound: s.recordTuningRound,
       clearStageStale: s.clearStageStale,
       notify: s.notify,
+      hfssPillStatus: s.hfssPillStatus,
     })),
   )
 
@@ -1041,6 +1054,62 @@ export function OpenSourceEmCard({
     }
   }, [s2pPreview])
 
+  // Local Ansys HFSS readiness from the global top-bar pill (version is populated once AEDT is detected;
+  // active stages `ready`/`completed`/`analyzing`/`updating` also imply a live local install).
+  const hfssReady = Boolean(
+    hfssPillStatus &&
+      (hfssPillStatus.stage === 'ready' ||
+        hfssPillStatus.stage === 'completed' ||
+        hfssPillStatus.stage === 'analyzing' ||
+        hfssPillStatus.stage === 'updating' ||
+        hfssPillStatus.version.trim().length > 0),
+  )
+
+  const openemsAdvisory = useMemo(
+    () =>
+      getOpenEmsHighQAdvisory({
+        solver,
+        exportOnly: exportOnly || !selectedAvail,
+        filterKind,
+        centerFreqMhz,
+        bandwidthMhz,
+        openemsMode: caps?.openems.mode,
+        palaceAvailable: Boolean(caps?.palace.available),
+        hfssReady,
+      }),
+    [solver, exportOnly, selectedAvail, filterKind, centerFreqMhz, bandwidthMhz, caps, hfssReady],
+  )
+
+  const fdtdEndCriteriaDb = filterKind === 'waveguide_iris' ? -50 : -40
+  const fdtdProgress = useMemo(
+    () => parseOpenEmsProgress(job?.stdout_tail ?? '', job?.stderr_tail ?? '', fdtdEndCriteriaDb),
+    [job?.stdout_tail, job?.stderr_tail, fdtdEndCriteriaDb],
+  )
+
+  const fdtdEnergyTxt =
+    fdtdProgress.energyDb != null
+      ? `${fdtdProgress.energyDb <= 0 ? '-' : '+'}${Math.abs(fdtdProgress.energyDb).toFixed(2)} dB`
+      : '—'
+  const fdtdTimestepTxt =
+    fdtdProgress.timestep != null ? `#${fdtdProgress.timestep.toLocaleString('en-US')}` : '—'
+  const fdtdSpeedTxt =
+    fdtdProgress.speedMcs != null ? `${fdtdProgress.speedMcs.toFixed(1)} MC/s` : '—'
+  const hasFdtdTelemetry =
+    fdtdProgress.timestep !== null ||
+    fdtdProgress.energyDb !== null ||
+    fdtdProgress.hasGeometryWarning
+  const isTerminalWithLogs =
+    (job?.status === 'completed' ||
+      job?.status === 'stopped' ||
+      job?.status === 'cancelled' ||
+      job?.status === 'failed') &&
+    Boolean(job.stdout_tail?.trim() || job.stderr_tail?.trim())
+  const showFdtdTelemetry =
+    job?.solver === 'openems' &&
+    !job.dry_run_export_only &&
+    (job.status === 'running' || isTerminalWithLogs) &&
+    hasFdtdTelemetry
+
   const hasLogs = Boolean(job && ((job.stdout_tail && job.stdout_tail.trim()) || (job.stderr_tail && job.stderr_tail.trim())))
 
   return (
@@ -1106,7 +1175,7 @@ export function OpenSourceEmCard({
         </div>
       </div>
 
-      {!compact && (
+      {!compact && !openemsAdvisory && (
         <div
           className="rounded px-2 py-1 text-[10px] leading-snug"
           style={{ background: 'var(--s1)', border: '1px solid var(--ln)', color: 'var(--t2)' }}
@@ -1114,6 +1183,19 @@ export function OpenSourceEmCard({
           {isHighQCavity
             ? '选型建议：高 Q 金属腔体 / 波导 / DR 优先使用本机 HFSS 频域 FEM（FDTD 衰减周期较长）；无 HFSS 许可证时可选 AWS Palace FEM 或直接打包下载 ZIP 到外部工作站求解。'
             : '选型建议：微带 / SIW 平面结构适合先用 openEMS (FDTD) 或 Palace (FEM) 免费快算，再回 HFSS 精修；本机未安装时可直接导出完整 ZIP 求解包。'}
+        </div>
+      )}
+
+      {openemsAdvisory && (
+        <div
+          className={`rf-banner ${openemsAdvisory.level === 'warn' ? 'warn' : 'info'} items-start text-[10.5px]`}
+          role="status"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="font-semibold">{openemsAdvisory.title}</div>
+            <div className="leading-snug">{openemsAdvisory.detail}</div>
+          </div>
         </div>
       )}
 
@@ -1357,6 +1439,91 @@ export function OpenSourceEmCard({
             <div className="pt-1">
               <div className="h-[190px] w-full">
                 <EChartBox option={chartOption} className="w-full h-full" />
+              </div>
+            </div>
+          )}
+
+          {showFdtdTelemetry && (
+            <div
+              className="rounded px-2 py-1.5 space-y-1.5 font-sans"
+              style={{ background: 'var(--s2)', border: '1px solid var(--ln)' }}
+            >
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span className="inline-flex items-center gap-1 font-semibold" style={{ color: 'var(--t1)' }}>
+                  <Activity className="h-3 w-3" style={{ color: 'var(--ac)' }} />
+                  FDTD 实时遥测
+                </span>
+                {fdtdProgress.elapsedLabel && (
+                  <span className="rf-tag rf-mono" title="openEMS 控制台已用时间 (elapsed)">
+                    @ {fdtdProgress.elapsedLabel}
+                  </span>
+                )}
+                <span className="rf-tag rf-mono" title="最新时间步 (Timestep)">
+                  步 {fdtdTimestepTxt}
+                </span>
+                <span
+                  className="rf-tag rf-mono"
+                  title={
+                    fdtdProgress.secPerTs != null
+                      ? `网格推进速度 (${fdtdProgress.secPerTs.toExponential(3)} s/TS)`
+                      : '网格推进速度 (Speed)'
+                  }
+                >
+                  {fdtdSpeedTxt}
+                </span>
+                <span
+                  className={`rf-tag rf-mono ${fdtdProgress.phase === 'converged' ? 'ok' : ''}`}
+                  title="相对峰值能量的累计衰减 (Energy)"
+                >
+                  能量 {fdtdEnergyTxt}
+                </span>
+                <span
+                  className={`rf-tag font-sans ${
+                    fdtdProgress.phase === 'converged'
+                      ? 'ok'
+                      : fdtdProgress.phase === 'ramping'
+                        ? 'cy'
+                        : fdtdProgress.phase === 'decaying'
+                          ? 'am'
+                          : ''
+                  }`}
+                >
+                  {FDTD_PHASE_LABELS[fdtdProgress.phase]}
+                </span>
+                {fdtdProgress.hasGeometryWarning && (
+                  <span
+                    className="rf-tag warn font-sans"
+                    title={`stderr 检测到 ${fdtdProgress.geometryWarningCount} 行 CGAL/STL 几何告警（Polyhedron_Builder / invalid faces）：模型可能存在非封闭面或无效面片，请展开日志核查。`}
+                  >
+                    ⚠ STL 几何告警{fdtdProgress.geometryWarningCount > 1 ? ` ×${fdtdProgress.geometryWarningCount}` : ''}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 text-[10px]">
+                <div
+                  className="h-1.5 flex-1 rounded-full overflow-hidden"
+                  style={{ background: 'var(--s3)', border: '1px solid var(--ln)' }}
+                  role="progressbar"
+                  aria-label={`openEMS 能量衰减进度 (0 dB → ${fdtdEndCriteriaDb} dB)`}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(fdtdProgress.decayProgressPct)}
+                >
+                  <div
+                    className="h-full rounded-full"
+                    style={{
+                      width: `${Math.min(100, Math.max(0, fdtdProgress.decayProgressPct))}%`,
+                      background: fdtdProgress.phase === 'converged' ? 'var(--ok)' : 'var(--ac)',
+                      transition: 'width 0.25s ease',
+                    }}
+                  />
+                </div>
+                <span
+                  className="rf-mono shrink-0"
+                  style={{ color: fdtdProgress.phase === 'converged' ? 'var(--ok)' : 'var(--t2)' }}
+                >
+                  衰减进度 {Math.round(fdtdProgress.decayProgressPct)}% / {fdtdEndCriteriaDb} dB
+                </span>
               </div>
             </div>
           )}

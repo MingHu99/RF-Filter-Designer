@@ -220,6 +220,35 @@ export function CommandPalette() {
         run: () => setCoTuneSplitOpen(!coTuneSplitOpen),
       },
       {
+        id: 'goto-siw-planar',
+        group: '结构族快速切换',
+        title: '切换至基片集成波导 (SIW) 平面工作台',
+        subtitle: 'PCB 金属化通孔谐振腔 · 3D 装配 / 2D 蓝图 / Gerber 制板出图',
+        keywords: 'siw planar pcb substrate integrated waveguide 基片集成波导 平面',
+        icon: Sparkles,
+        run: () => {
+          const st = useFilterStore.getState()
+          st.setCavityConfig({ filterKind: 'siw_cavity' })
+          st.setActiveTab('em_3d')
+          st.setActiveStage('em')
+        },
+      },
+      {
+        id: 'goto-specialty-dr-bandstop',
+        group: '结构族快速切换',
+        title: '打开扩展特种工艺族（TE₀₁δ 介质谐振器 / 带阻陷波）',
+        subtitle: '在 ② 波导/介质/带阻 工作台自动展开并滚动定位至特种工艺族卡片',
+        keywords: 'dr dielectric bandstop notch 介质谐振器 带阻 陷波 te01d',
+        icon: Sparkles,
+        run: () => {
+          const st = useFilterStore.getState()
+          st.setDimensionFormat('waveguide')
+          st.setActiveTab('dimension')
+          st.setActiveStage('em')
+          setTimeout(() => window.dispatchEvent(new CustomEvent('rf-open-p2-families')), 60)
+        },
+      },
+      {
         id: 'toggle-surface',
         group: '外观与显示',
         title: uiSurface === 'liquid-glass' ? '切换为经典极简风格 (Classic V7)' : '切换为液态玻璃风格 (Liquid Glass)',

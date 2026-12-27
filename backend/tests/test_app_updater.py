@@ -95,24 +95,24 @@ def test_check_update_api_with_mocked_github_releases_and_offline_fallback(
             "assets": [],
         },
         {
-            "tag_name": "v0.4.0",
-            "name": "RF Filter Designer v0.4.0",
+            "tag_name": "v9.9.0",
+            "name": "RF Filter Designer v9.9.0",
             "draft": False,
             "prerelease": False,
             "published_at": "2026-12-27T08:00:00Z",
-            "html_url": "https://github.com/MingHu99/RF-Filter-Designer/releases/tag/v0.4.0",
+            "html_url": "https://github.com/MingHu99/RF-Filter-Designer/releases/tag/v9.9.0",
             "body": "## Highlights\n- Unified versioning",
             "assets": [
                 {
-                    "name": "RF_Filter_Designer_v0.4.0_Portable_win64.zip",
+                    "name": "RF_Filter_Designer_v9.9.0_Portable_win64.zip",
                     "size": 85_000_000,
-                    "browser_download_url": "https://github.com/MingHu99/RF-Filter-Designer/releases/download/v0.4.0/RF_Filter_Designer_v0.4.0_Portable_win64.zip",
+                    "browser_download_url": "https://github.com/MingHu99/RF-Filter-Designer/releases/download/v9.9.0/RF_Filter_Designer_v9.9.0_Portable_win64.zip",
                 },
                 {
-                    "name": "RF_Filter_Designer_0.4.0_x64-setup.exe",
+                    "name": "RF_Filter_Designer_9.9.0_x64-setup.exe",
                     "size": 92_000_000,
                     "digest": f"sha256:{sample_sha}",
-                    "browser_download_url": "https://github.com/MingHu99/RF-Filter-Designer/releases/download/v0.4.0/RF_Filter_Designer_0.4.0_x64-setup.exe",
+                    "browser_download_url": "https://github.com/MingHu99/RF-Filter-Designer/releases/download/v9.9.0/RF_Filter_Designer_9.9.0_x64-setup.exe",
                 },
             ],
         },
@@ -128,7 +128,7 @@ def test_check_update_api_with_mocked_github_releases_and_offline_fallback(
     data = r.json()["data"]
     assert data["status"] == "update_available"
     assert data["has_update"] is True
-    assert data["latest_release"]["tag_name"] == "v0.4.0"
+    assert data["latest_release"]["tag_name"] == "v9.9.0"
     assert data["latest_release"]["recommended_asset"]["kind"] == "nsis_exe"
     assert data["latest_release"]["recommended_asset"]["sha256"] == sample_sha
     assert data["cached"] is False
@@ -148,7 +148,7 @@ def test_check_update_api_with_mocked_github_releases_and_offline_fallback(
     off_data = r_off.json()["data"]
     assert off_data["status"] == "offline"
     assert off_data["stale_cache"] is True
-    assert off_data["latest_release"]["tag_name"] == "v0.4.0"
+    assert off_data["latest_release"]["tag_name"] == "v9.9.0"
 
     # Download route rejects disallowed host with HTTP 422
     r_bad_dl = client.post(

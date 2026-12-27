@@ -22,6 +22,7 @@ from app.core.diplexer import DiplexerChannelSpec, synthesize_diplexer
 from app.schemas import ApiEnvelope, Diagnostics, FiniteFloat, Geometry3DRequest, StrictBaseModel, TouchstoneExportData
 from app.services.design_report import build_design_review_report
 from app.services.project_workspace import (
+    compare_project_revisions,
     diff_project_revisions,
     load_project_revision,
     rollback_project_revision,
@@ -239,6 +240,29 @@ def api_diff_project_revisions(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Filesystem rollback error: {exc}") from exc
+    return ApiEnvelope(
+        ok=True,
+        data=data,
+        diagnostics=Diagnostics(elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3)),
+    )
+
+
+@router.get("/api/v1/projects/{project_id}/revisions/compare", response_model=ApiEnvelope[dict])
+def api_compare_project_revisions(
+    project_id: str,
+    revs: str = Query(..., min_length=1, description="Comma-separated list of 2 to 4 revision tags"),
+) -> ApiEnvelope[dict]:
+    """Compare 2 to 4 immutable project revisions side-by-side across RF, 3D volume, DFM, yield, and EM KPIs."""
+    t0 = time.perf_counter()
+    tags = [t.strip() for t in revs.split(",") if t.strip()]
+    try:
+        data = compare_project_revisions(project_id, tags)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Filesystem compare error: {exc}") from exc
     return ApiEnvelope(
         ok=True,
         data=data,

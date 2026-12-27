@@ -36,6 +36,7 @@ import { Stage1RightInspector } from './components/Stage1RightInspector'
 import { StatusBar } from './components/layout/StatusBar'
 import { TopKpiStrip } from './components/layout/TopKpiStrip'
 import { ErrorBoundary } from './components/ui/ErrorBoundary'
+import { getFilterFamilyLabel } from './lib/familyLabels'
 import { isPlanarLpfKind } from './lib/payloads/planarAndWaveguidePayload'
 import { SplitResizer, useResizablePane } from './components/ui/SplitResizer'
 import { NotificationBell, ToastStack } from './components/ui/ToastCenter'
@@ -77,6 +78,7 @@ import {
   type ReliabilitySubMode,
   type WorkflowStage,
   useFilterStore,
+  validateSynthSpecPreflight,
 } from './store/useFilterStore'
 
 const LINEAGE_STAGES: {
@@ -94,9 +96,9 @@ const LINEAGE_STAGES: {
 ]
 
 const STAGE2_VIEWPORTS: { id: PhysViewportMode; label: string }[] = [
-  { id: 'k_cal', label: '① 单腔/端口/双腔标定' },
-  { id: 'assembly3d', label: '② 整机 3D 装配' },
-  { id: 'lid_bore', label: '③ 顶盖防破孔钻孔图' },
+  { id: 'k_cal', label: '单腔/端口/双腔标定' },
+  { id: 'assembly3d', label: '整机 3D 装配' },
+  { id: 'lid_bore', label: '顶盖防破孔钻孔图' },
 ]
 
 const STAGE4_MODES: { id: 'cme' | 'cat'; label: string }[] = [
@@ -837,16 +839,16 @@ export default function App() {
             <kbd>Ctrl K</kbd>
           </button>
 
-          {/* Revision Timeline & S11/S21 Diff Modal */}
+          {/* Revision Timeline & Multi-Revision Comparison Modal */}
           <button
             type="button"
             onClick={() => setRevisionModalOpen(true)}
             className="rf-btn ghost px-1.5 2xl:px-[9px]"
-            aria-label="版本快照"
-            title="不可变工程版本快照 · S11/S21 Diff 与安全回滚"
+            aria-label="版本对比"
+            title="不可变工程版本快照 · 多方案横向对比 (2–4) 与安全回滚"
           >
             <History className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">版本快照</span>
+            <span className="hidden 2xl:inline">版本对比</span>
           </button>
 
           {/* Unified Export & Sign-Off Pack */}
@@ -1372,11 +1374,61 @@ export default function App() {
                         )}
                       </>
                     ) : (
-                      <span className="rf-tag cy hidden sm:inline-flex">
-                        {isPlanarLpfKind(cavityConfig.filterKind)
-                          ? '低通物理 ABCD 综合 · 单源 3D / 2D / Gerber'
-                          : '与阶段 ① 耦合矩阵实时同步 · 3D / 2D / 本征模合一'}
-                      </span>
+                      <>
+                        <div className="rf-vsep" />
+                        <div className="flex items-stretch gap-0.5 self-stretch">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const isCurBp =
+                                cavityConfig.filterKind.startsWith('microstrip_') &&
+                                !isPlanarLpfKind(cavityConfig.filterKind)
+                              if (!isCurBp) {
+                                setCavityConfig({ filterKind: 'microstrip_hairpin' })
+                              }
+                              setActiveTab('em_3d')
+                            }}
+                            className={`rf-tab ${
+                              cavityConfig.filterKind.startsWith('microstrip_') &&
+                              !isPlanarLpfKind(cavityConfig.filterKind)
+                                ? 'on'
+                                : ''
+                            }`}
+                            title="微带带通滤波器（发夹 / 平行耦合 / 开环 / 交指 / 支节 LC）"
+                          >
+                            微带带通
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!isPlanarLpfKind(cavityConfig.filterKind)) {
+                                setCavityConfig({ filterKind: 'microstrip_radial_stub' })
+                              }
+                              setActiveTab('em_3d')
+                            }}
+                            className={`rf-tab ${isPlanarLpfKind(cavityConfig.filterKind) ? 'on' : ''}`}
+                            title="微带低通滤波器（高低阻 / 扇形支节 / 半集总 T 形支节）"
+                          >
+                            微带低通
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCavityConfig({ filterKind: 'siw_cavity' })
+                              setActiveTab('em_3d')
+                            }}
+                            className={`rf-tab ${cavityConfig.filterKind === 'siw_cavity' ? 'on' : ''}`}
+                            title="基片集成波导 (SIW) 平面 PCB 滤波器建模、3D 装配与 Gerber 制板出图"
+                          >
+                            基片集成波导 (SIW)
+                          </button>
+                        </div>
+                        <span className="rf-tag cy hidden 2xl:inline-flex">
+                          {isPlanarLpfKind(cavityConfig.filterKind)
+                            ? '低通物理 ABCD 综合 · 单源 3D / 2D / Gerber'
+                            : '与阶段 ① 耦合矩阵实时同步 · 3D / 2D / 本征模合一'}
+                        </span>
+                      </>
                     )}
                   </div>
                   <div className="ml-auto flex items-center gap-1.5 shrink-0">
@@ -1414,20 +1466,9 @@ export default function App() {
                 {hfssPillEl}
                 <span className="rf-tag em hidden md:inline-flex rf-mono">
                   {(() => {
-                    const kindMap: Record<string, string> = {
-                      coaxial_cavity: '同轴腔体',
-                      siw_cavity: 'SIW 波导腔',
-                      waveguide_iris: cavityConfig.waveguideMode === 'circular' ? '圆波导 TE₁₁₁' : '矩形波导膜片',
-                      microstrip_coupled_line: '微带耦合线',
-                      microstrip_hairpin: '微带发夹',
-                      microstrip_open_loop: '微带开环',
-                      microstrip_interdigital: '微带交指',
-                      microstrip_stub_lc: '微带支节 LC',
-                      microstrip_stepped_lpf: '微带阶跃 LPF',
-                      microstrip_radial_stub: '扇形支节 LPF',
-                      microstrip_spiral_lc: '半集总 T形支节 LPF',
-                    }
-                    const kLabel = kindMap[cavityConfig.filterKind] ?? cavityConfig.filterKind
+                    const kLabel = getFilterFamilyLabel(cavityConfig.filterKind, {
+                      waveguideMode: cavityConfig.waveguideMode,
+                    })
                     const fText =
                       isPlanarLpfKind(cavityConfig.filterKind) || spec.filter_type === 'lowpass'
                         ? `fc=${(spec.filter_type === 'lowpass' ? spec.bandwidth_mhz : spec.center_freq_mhz).toFixed(0)}MHz`
@@ -1600,7 +1641,14 @@ export default function App() {
       )}
 
       {/* Stage-Aware Stale Sync Bar: zero vertical cost when clean; surfaces exact stale reason + action */}
-      {!zenFocusMode && !coTuneSplitOpen && staleStages[activeStage] && (
+      {!zenFocusMode &&
+        !coTuneSplitOpen &&
+        staleStages[activeStage] &&
+        !(
+          activeStage === 'synth' &&
+          spec.topology !== 'custom' &&
+          validateSynthSpecPreflight(spec) === null
+        ) && (
         <div
           role="status"
           className="shrink-0 px-2.5 py-1 text-[11px] flex flex-wrap items-center gap-2 border-b"

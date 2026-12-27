@@ -1,11 +1,12 @@
 import { Fragment, Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { EChartsOption } from 'echarts'
-import { MapPin, Play, Table2, Trash2 } from 'lucide-react'
+import { Crosshair, MapPin, Play, Table2, Trash2, Zap } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { adaptTraceSwatchColor } from '../lib/chartTheme'
 import { evaluateMasks, mapNormalizedOmegaToMhz, mapTzToPhysicalMhz } from '../lib/rfMetrics'
 import { type ActivePlotTab, useFilterStore } from '../store/useFilterStore'
 import { EChartBox } from './EChartBox'
+import { LocalSensitivityStrip } from './LocalSensitivityStrip'
 import { MarkerTable } from './MarkerTable'
 import { ErrorBoundary } from './ui/ErrorBoundary'
 import { SplitResizer } from './ui/SplitResizer'
@@ -150,9 +151,12 @@ export function ResponsePlots() {
     coTuneSplitOpen,
     plotMarkers,
     isSynthesizing,
+    localSensitivity,
+    localSensitivityLoading,
     setPlotMarkers,
     removeSnapshot,
     synthesize,
+    inspectLocalSensitivityAtFreq,
   } = useFilterStore(
     useShallow((s) => ({
       spec: s.spec,
@@ -166,13 +170,17 @@ export function ResponsePlots() {
       coTuneSplitOpen: s.coTuneSplitOpen,
       plotMarkers: s.plotMarkers,
       isSynthesizing: s.isSynthesizing,
+      localSensitivity: s.localSensitivity,
+      localSensitivityLoading: s.localSensitivityLoading,
       setPlotMarkers: s.setPlotMarkers,
       removeSnapshot: s.removeSnapshot,
       synthesize: s.synthesize,
+      inspectLocalSensitivityAtFreq: s.inspectLocalSensitivityAtFreq,
     })),
   )
 
   const [clickDropMarker, setClickDropMarker] = useState<boolean>(true)
+  const [sensitivityProbeMode, setSensitivityProbeMode] = useState<boolean>(false)
   const [markerTableOpen, setMarkerTableOpen] = useState<boolean>(() => plotMarkers.length > 0)
   const [refMarkerId, setRefMarkerId] = useState<number | null>(null)
   const prevMarkerCountRef = useRef<number>(plotMarkers.length)
@@ -250,11 +258,37 @@ export function ResponsePlots() {
 
   const handlePlotClick = useCallback(
     (xFreqMhz: number) => {
+      if (sensitivityProbeMode) {
+        void inspectLocalSensitivityAtFreq(xFreqMhz)
+        return
+      }
       if (!clickDropMarker) return
       addMarkerAtFreq(xFreqMhz)
     },
-    [clickDropMarker, addMarkerAtFreq],
+    [sensitivityProbeMode, inspectLocalSensitivityAtFreq, clickDropMarker, addMarkerAtFreq],
   )
+
+  const handleInspectWorstPassbandS11 = useCallback(() => {
+    if (!response || response.freq_mhz.length === 0) return
+    const pbLo = spec.filter_type === 'lowpass' ? 0 : mapNormalizedOmegaToMhz(spec, -1)
+    const pbHi = spec.filter_type === 'lowpass' ? spec.bandwidth_mhz : mapNormalizedOmegaToMhz(spec, 1)
+    let worstIdx = -1
+    let worstS11 = -Infinity
+    for (let i = 0; i < response.freq_mhz.length; i += 1) {
+      const f = response.freq_mhz[i]
+      if (f >= pbLo && f <= pbHi && response.s11_db[i] > worstS11) {
+        worstS11 = response.s11_db[i]
+        worstIdx = i
+      }
+    }
+    const targetF =
+      worstIdx >= 0
+        ? response.freq_mhz[worstIdx]
+        : spec.filter_type === 'lowpass'
+          ? spec.bandwidth_mhz * 0.5
+          : spec.center_freq_mhz
+    void inspectLocalSensitivityAtFreq(targetF, 's11')
+  }, [response, spec, inspectLocalSensitivityAtFreq])
 
   const markerReadouts = useMemo(() => {
     if (!response) return []
@@ -404,6 +438,27 @@ export function ResponsePlots() {
           formatter: () => `${mk.label} ${mk.freqMhz.toFixed(1)}`,
         },
       })),
+      ...(localSensitivity &&
+      localSensitivity.freq_mhz >= fMin &&
+      localSensitivity.freq_mhz <= fMax
+        ? [
+            {
+              xAxis: localSensitivity.freq_mhz,
+              lineStyle: { color: '#f59e0b', type: 'solid' as const, width: 2 },
+              label: {
+                color: '#0f172a',
+                backgroundColor: '#f59e0b',
+                padding: [2, 5],
+                borderRadius: 3,
+                fontSize: 10,
+                fontWeight: 'bold' as const,
+                fontFamily: 'monospace',
+                position: 'insideStartTop' as const,
+                formatter: () => `∂S 探针 ${localSensitivity.freq_mhz.toFixed(1)}`,
+              },
+            },
+          ]
+        : []),
     ]
 
     const s11MarkerPoints = visibleMarkers
@@ -597,7 +652,7 @@ export function ResponsePlots() {
           return `<div style="min-width:165px"><div style="color:var(--ac-tx);font-weight:700;border-bottom:1px solid var(--ln2);padding-bottom:2px;margin-bottom:4px">${fVal.toFixed(2)} MHz</div>${rows}${marginRow}</div>`
         },
       },
-      grid: { left: 48, right: 16, top: 14, bottom: 38 },
+      grid: { left: 48, right: 18, top: 30, bottom: 44 },
       dataZoom: [
         { type: 'inside', xAxisIndex: 0 },
         { type: 'slider', xAxisIndex: 0, height: 12, bottom: 6, borderColor: '#1a2335', backgroundColor: '#0b101b', fillerColor: 'rgba(56,189,248,0.14)' },
@@ -614,14 +669,14 @@ export function ResponsePlots() {
         type: 'value',
         name: 'dB',
         min: -80,
-        max: 2,
+        max: 4,
         nameTextStyle: { color: '#94a6be', fontSize: 10 },
         axisLabel: { color: '#94a6be', fontSize: 10, fontFamily: 'monospace' },
         splitLine: { lineStyle: { color: '#111a2a' } },
       },
       series,
     }
-  }, [response, masks, maskEval, snapshots, tzMhzList, markerReadouts, traceVis, spec])
+  }, [response, masks, maskEval, snapshots, tzMhzList, markerReadouts, traceVis, spec, localSensitivity])
 
   const gdPhaseOption = useMemo<EChartsOption>(() => {
     if (!response) return {}
@@ -925,12 +980,42 @@ export function ResponsePlots() {
 
                 <button
                   type="button"
-                  onClick={() => setClickDropMarker((v) => !v)}
-                  className={`rf-btn sm ${clickDropMarker ? 'on' : 'ghost'}`}
+                  onClick={() => {
+                    setSensitivityProbeMode((v) => !v)
+                  }}
+                  className={`rf-btn sm ${sensitivityProbeMode ? 'warn' : 'ghost'}`}
+                  title="开启后点击曲线任意频点即可分析 ∂S/∂M 灵敏度排序，并反向联动高亮拓扑图与 3D 部件"
+                >
+                  <Crosshair className="w-3 h-3" />
+                  <span className="hidden @2xl:inline">
+                    {sensitivityProbeMode ? '灵敏度探针开' : '灵敏度探针'}
+                  </span>
+                </button>
+                {activeTab === 'sparam' && (
+                  <button
+                    type="button"
+                    disabled={localSensitivityLoading}
+                    onClick={handleInspectWorstPassbandS11}
+                    className="rf-btn sm ghost"
+                    title="一键定位通带最差 S11 失配频点，计算最敏感腔体/耦合窗并联动高亮 3D 部件"
+                  >
+                    <Zap className="w-3 h-3" style={{ color: 'var(--wa)' }} />
+                    <span className="hidden @3xl:inline">最差失配归因</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSensitivityProbeMode(false)
+                    setClickDropMarker((v) => !v)
+                  }}
+                  className={`rf-btn sm ${!sensitivityProbeMode && clickDropMarker ? 'on' : 'ghost'}`}
                   title="点击曲线直接落 Marker"
                 >
                   <MapPin className="w-3 h-3" />
-                  <span className="hidden @3xl:inline">{clickDropMarker ? '落标开' : '落标关'}</span>
+                  <span className="hidden @3xl:inline">
+                    {!sensitivityProbeMode && clickDropMarker ? '落标开' : '落标关'}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -1012,9 +1097,10 @@ export function ResponsePlots() {
                 <EChartBox
                   option={sparamOption}
                   onPlotClick={handlePlotClick}
-                  className={`w-full h-full ${clickDropMarker ? 'cursor-crosshair' : ''}`}
+                  className={`w-full h-full ${sensitivityProbeMode || clickDropMarker ? 'cursor-crosshair' : ''}`}
                 />
               </div>
+              <LocalSensitivityStrip />
               {markerTableOpen && (
                 <MarkerTable
                   spec={spec}
@@ -1026,6 +1112,7 @@ export function ResponsePlots() {
                   onAddFreq={addMarkerAtFreq}
                   onUpdateFreq={updateMarkerFreq}
                   onRemove={removeMarker}
+                  onInspectSensitivity={(f) => void inspectLocalSensitivityAtFreq(f, 's11')}
                   onClearAll={() => setPlotMarkers([])}
                   onCollapse={() => setMarkerTableOpen(false)}
                 />

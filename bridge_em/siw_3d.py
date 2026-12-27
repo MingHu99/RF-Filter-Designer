@@ -494,14 +494,16 @@ def build_siw_filter_model(params: Siw3DParams) -> Filter3DModel:
 
     w_io1 = iris_map.get((0, 1), max(params.taper_width_mm, 1.5 * d_via))
     w_io2 = iris_map.get((n, n + 1), max(params.taper_width_mm, 1.5 * d_via))
+    inline_rect = params.cavity_shape == "rectangular" and params.layout == "inline"
+    wall_offset = 1.08 * d_via**2 / max(p_via, d_via + 0.05)
 
     # Build list of all open window zones (center_x, center_y, half_width) where vias MUST be omitted!
     open_zones: list[tuple[float, float, float]] = []
-    if params.feed_type != "coax_probe":
+    if params.feed_type != "coax_probe" and not inline_rect:
         open_zones.append((p1_throat[0], p1_throat[1], 0.5 * max(w_io1, params.taper_width_mm) + 0.25 * d_via))
         open_zones.append((p2_throat[0], p2_throat[1], 0.5 * max(w_io2, params.taper_width_mm) + 0.25 * d_via))
     for (ii, jj), w_ap in iris_map.items():
-        if 1 <= ii <= n and 1 <= jj <= n:
+        if not inline_rect and 1 <= ii <= n and 1 <= jj <= n:
             ci, cj = params.cavities[ii - 1], params.cavities[jj - 1]
             if params.cavity_shape == "rectangular":
                 mx, my, _nx, _ny, shared_span = _rect_shared_wall_geometry(ci, cj)
@@ -522,6 +524,24 @@ def build_siw_filter_model(params: Siw3DParams) -> Filter3DModel:
             hl_p, hw_p = hl + pad_ext, hw + pad_ext
             cavity_polys.append(((cx - hl_p, cy - hw_p), (cx + hl_p, cy - hw_p), (cx + hl_p, cy + hw_p), (cx - hl_p, cy + hw_p)))
             for k in range(4):
+                if inline_rect and k in (1, 3):
+                    # Anchor the first posts at the specified aperture instead
+                    # of dropping whole pitches from a pre-sampled wall.
+                    boundary = idx_c + 1 if k == 1 else idx_c
+                    if boundary in (0, n):
+                        throat = w_io1 if boundary == 0 else w_io2
+                        aperture = 0.0 if params.feed_type == "coax_probe" else max(throat, params.taper_width_mm)
+                    else:
+                        # Stage 1 cuts w_ap - d/2 in its equivalent wall.
+                        aperture = iris_map.get((boundary, boundary + 1), 0.0) - 0.5 * d_via
+                    if aperture > 0.0:
+                        half_gap = min(max(0.0, hw - d_via), 0.5 * (aperture + wall_offset))
+                        x_wall = corners[k][0]
+                        for sign in (-1, 1):
+                            edge = (x_wall, cy + sign * half_gap)
+                            corner = (x_wall, cy + sign * hw)
+                            raw_vias.extend(_sample_segment_vias(edge, corner, p_via))
+                        continue
                 raw_vias.extend(_sample_segment_vias(corners[k], corners[(k + 1) % 4], p_via))
         elif params.cavity_shape == "circular":
             r_c = 0.5 * w_siw
@@ -546,7 +566,7 @@ def build_siw_filter_model(params: Siw3DParams) -> Filter3DModel:
                 raw_vias.extend(_sample_segment_vias(verts[k], verts[(k + 1) % 6], p_via))
 
         # Keep explicit iris fence posts right at aperture edges for crisp window width control
-        if idx_c == 0 and params.feed_type != "coax_probe":
+        if idx_c == 0 and params.feed_type != "coax_probe" and not inline_rect:
             dy1 = 0.5 * w_io1 + 0.5 * d_via
             if params.cavity_shape == "circular":
                 r_c = 0.5 * w_siw
@@ -560,7 +580,7 @@ def build_siw_filter_model(params: Siw3DParams) -> Filter3DModel:
                 tx1 = p1_throat[0]
             raw_vias.append((tx1, p1_throat[1] - dy1))
             raw_vias.append((tx1, p1_throat[1] + dy1))
-        if idx_c == n - 1 and params.feed_type != "coax_probe":
+        if idx_c == n - 1 and params.feed_type != "coax_probe" and not inline_rect:
             dy2 = 0.5 * w_io2 + 0.5 * d_via
             if params.cavity_shape == "circular":
                 r_c = 0.5 * w_siw
@@ -760,7 +780,7 @@ def build_siw_filter_model(params: Siw3DParams) -> Filter3DModel:
             category="substrate",
             material=f"rogers_er_{params.substrate_er:g}",
             color="#0f766e",
-            opacity=0.88,
+            opacity=0.78,
             primitives=[
                 BoxPrimitive3D(
                     x_board_min,
@@ -794,6 +814,7 @@ def build_siw_filter_model(params: Siw3DParams) -> Filter3DModel:
                     category="copper_trace",
                     material="copper",
                     color="#d97706",
+                    cutaway_hide=True,
                     primitives=[
                         PolygonPrismPrimitive3D(
                             points_xy=sub_poly,

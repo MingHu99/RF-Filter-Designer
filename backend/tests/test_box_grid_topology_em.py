@@ -496,3 +496,84 @@ def test_screw_tune_negative_jacobian_workspace_sync_and_dfm_rf_02() -> None:
     assert len(fe_design["cross_dims_mm"]) == 4
 
 
+def test_extended_box_n6_balanced_gauge_and_weak_rung_asm_stability() -> None:
+    """Regression guard for cross-platform (Linux OpenBLAS vs Windows) Extended-Box N=6 stability:
+    1) synthesize_coupling_matrix must prefer a well-conditioned gauge slice (min |M_offdiag| >= 0.16)
+       instead of stopping on a collapsed-rung corner of the 1D similarity manifold.
+    2) Even when given a manually-selected weak-rung extended_box-6 matrix (|M[3,4]| ~ 0.074),
+       Space Mapping ASM must damp weak-coupling CME artifacts during coarse centering and converge.
+    """
+    import numpy as np
+    from scipy.optimize import least_squares
+
+    from app.core.matrix import CouplingMatrix, canonicalize_signs
+    from app.core.polynomials import synthesize_polynomials
+    from app.core.response import solve_port_columns_schur_eigh
+    from app.core.topology_opt import _build_probe_frequencies, extended_box_mask
+
+    # 1. Default synthesis across multiple seeds must avoid collapsed active couplings
+    for seed in (0, 7, 42, 99):
+        cm = synthesize_coupling_matrix(
+            order=6,
+            return_loss_db=20.0,
+            transmission_zeros=[1.5j, -1.5j],
+            topology="extended_box",
+            seed=seed,
+        ).matrix
+        active_off = [
+            abs(float(cm.matrix[i, j]))
+            for i in range(8)
+            for j in range(i + 1, 8)
+            if abs(float(cm.matrix[i, j])) > 1e-5
+        ]
+        assert min(active_off) >= 0.15, f"seed={seed} collapsed coupling {min(active_off):.4f}"
+
+    # 2. Weak-rung gauge branch (|M[3,4]| ~ 0.074) must still converge cleanly in ASM
+    poly = synthesize_polynomials(6, 20.0, [1.5j, -1.5j])
+    mask = extended_box_mask(6)
+    free_rows, free_cols = np.where(np.triu(mask))
+    w_probe = _build_probe_frequencies(poly)
+    s_probe = 1j * w_probe
+    e_val = np.polyval(poly.e_coeffs, s_probe)
+    f_val = np.polyval(poly.f_coeffs, s_probe)
+    p_val = np.polyval(poly.p_coeffs, s_probe)
+    s11_t = -f_val / (poly.eps_r * e_val)
+    s21_t = p_val / (poly.eps * e_val)
+    is_diag = free_rows == free_cols
+
+    def _fun(x: np.ndarray) -> np.ndarray:
+        m = np.zeros((8, 8))
+        m[free_rows, free_cols] = x
+        m[free_cols, free_rows] = x
+        vs, vl = solve_port_columns_schur_eigh(m, w_probe, sigma=0.0)
+        e11 = (1.0 + 2j * vs[:, 0]) - s11_t
+        e21 = (-2j * vl[:, 0]) - s21_t
+        return np.concatenate([e11.real, e11.imag, e21.real, e21.imag])
+
+    rng = np.random.default_rng(113)
+    x0 = np.where(
+        is_diag,
+        rng.normal(0.0, 0.1, len(is_diag)),
+        rng.uniform(0.3, 1.0, len(is_diag)) * rng.choice([-1.0, 1.0], len(is_diag)),
+    )
+    res = least_squares(_fun, x0, method="lm", max_nfev=2000)
+    assert res.cost < 1e-8
+    m_weak = np.zeros((8, 8))
+    m_weak[free_rows, free_cols] = res.x
+    m_weak[free_cols, free_rows] = res.x
+    cm_weak = canonicalize_signs(CouplingMatrix.from_array(m_weak, "extended_box"))
+    assert abs(float(cm_weak.matrix[3, 4])) < 0.10
+
+    sm = run_space_mapping(
+        cm_weak,
+        center_freq_mhz=2400.0,
+        bandwidth_mhz=100.0,
+        filter_kind="coaxial_cavity",
+        max_iterations=8,
+        target_rl_db=19.0,
+    )
+    assert sm.converged is True
+    assert sm.final_rl_db >= 19.0
+
+
+

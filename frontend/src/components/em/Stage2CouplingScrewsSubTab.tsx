@@ -732,42 +732,44 @@ export function Stage2CouplingScrewsSubTab(props: Stage2CouplingScrewsSubTabProp
               ))}
             </select>
           </label>
-          <label className="space-y-0.5">
-            <span style={{ color: 'var(--t3)' }}>默认耦合螺钉</span>
-            <select
-              value={
-                cavityConfig.irisScrewDiameterMm === null
-                  ? 'inherit'
-                  : String(cavityConfig.irisScrewDiameterMm)
-              }
-              onChange={(e) => {
-                const raw = e.target.value
-                setCavityConfig({
-                  irisScrewDiameterMm: raw === 'inherit' ? null : Number(raw),
-                  irisScrewDiametersByPair: {},
-                })
-                scheduleLive3DRefresh()
-              }}
-              className="rf-inp w-full"
-            >
-              <option value="inherit">
-                同调谐 (Ø{cavityConfig.tuningScrewDiameterMm.toFixed(1)})
-              </option>
-              {cavityConfig.irisScrewDiameterMm !== null &&
-                !METRIC_SCREW_PRESETS.some(
-                  (p) => Math.abs(p.d - cavityConfig.irisScrewDiameterMm!) < 0.01,
-                ) && (
-                  <option value={String(cavityConfig.irisScrewDiameterMm)}>
-                    自定义 Ø{cavityConfig.irisScrewDiameterMm.toFixed(2)}
-                  </option>
-                )}
-              {METRIC_SCREW_PRESETS.map((p) => (
-                <option key={p.label} value={String(p.d)}>
-                  {p.label} (Ø{p.d.toFixed(1)})
+          {!isOpenChannel && (
+            <label className="space-y-0.5">
+              <span style={{ color: 'var(--t3)' }}>默认耦合螺钉</span>
+              <select
+                value={
+                  cavityConfig.irisScrewDiameterMm === null
+                    ? 'inherit'
+                    : String(cavityConfig.irisScrewDiameterMm)
+                }
+                onChange={(e) => {
+                  const raw = e.target.value
+                  setCavityConfig({
+                    irisScrewDiameterMm: raw === 'inherit' ? null : Number(raw),
+                    irisScrewDiametersByPair: {},
+                  })
+                  scheduleLive3DRefresh()
+                }}
+                className="rf-inp w-full"
+              >
+                <option value="inherit">
+                  同调谐 (Ø{cavityConfig.tuningScrewDiameterMm.toFixed(1)})
                 </option>
-              ))}
-            </select>
-          </label>
+                {cavityConfig.irisScrewDiameterMm !== null &&
+                  !METRIC_SCREW_PRESETS.some(
+                    (p) => Math.abs(p.d - cavityConfig.irisScrewDiameterMm!) < 0.01,
+                  ) && (
+                    <option value={String(cavityConfig.irisScrewDiameterMm)}>
+                      自定义 Ø{cavityConfig.irisScrewDiameterMm.toFixed(2)}
+                    </option>
+                  )}
+                {METRIC_SCREW_PRESETS.map((p) => (
+                  <option key={p.label} value={String(p.d)}>
+                    {p.label} (Ø{p.d.toFixed(1)})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
         <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]">
           <select
@@ -784,22 +786,24 @@ export function Stage2CouplingScrewsSubTab(props: Stage2CouplingScrewsSubTabProp
             <option value="brass">裸黄铜 (C360)</option>
             <option value="stainless_steel">304 不锈钢</option>
           </select>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => applyPresetIrisScrewsLive(0)}
-              className="rf-btn sm ghost"
-            >
-              窗螺钉置0
-            </button>
-            <button
-              type="button"
-              onClick={() => applyPresetIrisScrewsLive(1.5)}
-              className="rf-btn sm acc"
-            >
-              预置1.5mm
-            </button>
-          </div>
+          {!isOpenChannel && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => applyPresetIrisScrewsLive(0)}
+                className="rf-btn sm ghost"
+              >
+                窗螺钉置0
+              </button>
+              <button
+                type="button"
+                onClick={() => applyPresetIrisScrewsLive(1.5)}
+                className="rf-btn sm acc"
+              >
+                预置1.5mm
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

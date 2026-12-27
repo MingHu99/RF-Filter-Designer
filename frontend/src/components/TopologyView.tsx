@@ -9,8 +9,9 @@ import {
   type OnNodesChange,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { RotateCcw } from 'lucide-react'
+import { Box, RotateCcw } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
+import type { Semantic3DTarget } from '../lib/partIdSemantics'
 import { sameCell } from '../lib/rfMetrics'
 import { useFilterStore } from '../store/useFilterStore'
 import type { FilterSpec } from '../types/filter'
@@ -68,6 +69,18 @@ function nodeToCell(idx: number, n: number): [number, number] {
   if (idx === 0) return [0, Math.min(1, n)]
   if (idx === n + 1) return [Math.max(1, n), n + 1]
   return [idx, idx]
+}
+
+function cellToSemantic3DTarget(cell: [number, number] | null, n: number): Semantic3DTarget | null {
+  if (!cell) return null
+  const [r, c] = cell
+  if (r === 0 || c === 0) return { kind: 'port', index: 1 }
+  if (r === n + 1 || c === n + 1) return { kind: 'port', index: 2 }
+  if (r === c && r >= 1 && r <= n) return { kind: 'resonator', index: r }
+  if (r >= 1 && c >= 1 && r <= n && c <= n && r !== c) {
+    return { kind: 'coupling', pair: r < c ? [r, c] : [c, r] }
+  }
+  return null
 }
 
 function buildNodeVisuals(
@@ -147,6 +160,10 @@ export function TopologyView() {
     topologyNodePositions,
     setSelectedCell,
     setHoveredCell,
+    setHoveredResonatorIdx,
+    setHoveredCouplingPair,
+    setHoveredPortIdx,
+    focus3DTarget,
     setTopologyNodePositions,
     clearTopologyNodePositions,
   } = useFilterStore(
@@ -160,6 +177,10 @@ export function TopologyView() {
       topologyNodePositions: s.topologyNodePositions,
       setSelectedCell: s.setSelectedCell,
       setHoveredCell: s.setHoveredCell,
+      setHoveredResonatorIdx: s.setHoveredResonatorIdx,
+      setHoveredCouplingPair: s.setHoveredCouplingPair,
+      setHoveredPortIdx: s.setHoveredPortIdx,
+      focus3DTarget: s.focus3DTarget,
       setTopologyNodePositions: s.setTopologyNodePositions,
       clearTopologyNodePositions: s.clearTopologyNodePositions,
     })),
@@ -343,6 +364,41 @@ export function TopologyView() {
     return rfEdges
   }, [goldenResult, activeMatrix, spec, selectedCell, hoveredCell, theme])
 
+  const sync3DHoverFromCell = useCallback(
+    (cell: [number, number] | null) => {
+      if (!cell || !goldenResult) {
+        setHoveredResonatorIdx(null)
+        setHoveredCouplingPair(null)
+        setHoveredPortIdx(null)
+        return
+      }
+      const target = cellToSemantic3DTarget(cell, goldenResult.order)
+      if (!target) {
+        setHoveredResonatorIdx(null)
+        setHoveredCouplingPair(null)
+        setHoveredPortIdx(null)
+      } else if (target.kind === 'resonator') {
+        setHoveredResonatorIdx(target.index)
+        setHoveredCouplingPair(null)
+        setHoveredPortIdx(null)
+      } else if (target.kind === 'coupling') {
+        setHoveredCouplingPair(target.pair)
+        setHoveredResonatorIdx(null)
+        setHoveredPortIdx(null)
+      } else {
+        setHoveredPortIdx(target.index)
+        setHoveredResonatorIdx(null)
+        setHoveredCouplingPair(null)
+      }
+    },
+    [goldenResult, setHoveredResonatorIdx, setHoveredCouplingPair, setHoveredPortIdx],
+  )
+
+  const selected3DTarget = useMemo(
+    () => (goldenResult ? cellToSemantic3DTarget(selectedCell, goldenResult.order) : null),
+    [goldenResult, selectedCell],
+  )
+
   return (
     <div className="h-full flex-1 min-h-0 flex flex-col" style={{ background: 'var(--s0)' }}>
       <div
@@ -355,6 +411,16 @@ export function TopologyView() {
             <span className="rf-tag cy uppercase">
               {goldenResult.topology}
             </span>
+          )}
+          {selected3DTarget && (
+            <button
+              type="button"
+              onClick={() => focus3DTarget(selected3DTarget, { jumpToEm: true })}
+              className="rf-btn sm acc"
+              title="跳转到阶段 ② 3D 结构并在视口中联动高亮定位当前选中节点/耦合"
+            >
+              <Box className="w-3 h-3" /> 定位 3D
+            </button>
           )}
           {hasCustomLayout && (
             <button
@@ -409,10 +475,15 @@ export function TopologyView() {
           onNodeMouseEnter={(_e, node) => {
             const idx = Number(node.id)
             if (Number.isInteger(idx) && goldenResult) {
-              setHoveredCell(nodeToCell(idx, goldenResult.order))
+              const cell = nodeToCell(idx, goldenResult.order)
+              setHoveredCell(cell)
+              sync3DHoverFromCell(cell)
             }
           }}
-          onNodeMouseLeave={() => setHoveredCell(null)}
+          onNodeMouseLeave={() => {
+            setHoveredCell(null)
+            sync3DHoverFromCell(null)
+          }}
           onEdgeClick={(_e, edge) => {
             const d = edge.data as { row?: number; col?: number } | undefined
             if (d?.row !== undefined && d?.col !== undefined) {
@@ -422,10 +493,15 @@ export function TopologyView() {
           onEdgeMouseEnter={(_e, edge) => {
             const d = edge.data as { row?: number; col?: number } | undefined
             if (d?.row !== undefined && d?.col !== undefined) {
-              setHoveredCell([d.row, d.col])
+              const cell: [number, number] = [d.row, d.col]
+              setHoveredCell(cell)
+              sync3DHoverFromCell(cell)
             }
           }}
-          onEdgeMouseLeave={() => setHoveredCell(null)}
+          onEdgeMouseLeave={() => {
+            setHoveredCell(null)
+            sync3DHoverFromCell(null)
+          }}
         >
           <Background color={theme === 'light' ? '#cbd5e1' : '#1e293b'} gap={18} />
           <Controls showInteractive={false} />

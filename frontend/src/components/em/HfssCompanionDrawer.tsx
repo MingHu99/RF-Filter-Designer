@@ -1,11 +1,10 @@
-import { useCallback, useRef } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import {
   Play,
   RefreshCw,
   Square,
   X,
 } from 'lucide-react'
-import { useDialogFocusTrap } from '../../lib/useDialogFocusTrap'
 import { useFilterStore } from '../../store/useFilterStore'
 import { SplitResizer } from '../ui/SplitResizer'
 import { AutoAsmControlCard } from './AutoAsmControlCard'
@@ -83,7 +82,14 @@ export function HfssCompanionDrawer() {
 
   const drawerRef = useRef<HTMLDivElement | null>(null)
   const handleCloseDrawer = useCallback(() => setHfssDrawerOpen(false), [setHfssDrawerOpen])
-  useDialogFocusTrap(true, drawerRef, handleCloseDrawer)
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') handleCloseDrawer()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [handleCloseDrawer])
 
   const currentSpecSig = computeCoaxSpecSig(spec, cavityConfig)
   const isAutoAsmStale = Boolean(autoAsmJob?.originSig && autoAsmJob.originSig !== currentSpecSig)
@@ -102,21 +108,13 @@ export function HfssCompanionDrawer() {
         : desc
 
   return (
-    <>
-      <div
-        className="fixed inset-0 z-[39]"
-        style={{ background: 'var(--s-backdrop)' }}
-        aria-hidden="true"
-        onClick={handleCloseDrawer}
-      />
-      <div
-        ref={drawerRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label="HFSS 联动伴随抽屉"
-        className={`rf-xd flex-row ${zenFocusMode ? 'top-[38px]' : 'top-[68px]'}`}
-        style={{ width: `${hfssDrawerW}px` }}
-      >
+    <div
+      ref={drawerRef}
+      role="complementary"
+      aria-label="HFSS 联动伴随抽屉"
+      className={`rf-xd flex-row z-[38] ${zenFocusMode ? 'top-[38px]' : 'top-[76px]'}`}
+      style={{ width: `${hfssDrawerW}px` }}
+    >
           <SplitResizer
             direction="horizontal"
             invert
@@ -510,6 +508,5 @@ export function HfssCompanionDrawer() {
             </div>
           </div>
         </div>
-    </>
   )
 }

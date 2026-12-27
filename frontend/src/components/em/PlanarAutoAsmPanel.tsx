@@ -172,7 +172,7 @@ function parse2PortTouchstoneS2p(
 }
 
 const FILTER_KIND_LABELS: Record<string, string> = {
-  siw_cavity: 'SIW 介质集成波导',
+  siw_cavity: '基片集成波导 (SIW)',
   waveguide_iris: '矩形波导感性膜片 (TE10)',
   microstrip_coupled_line: '微带平行耦合线',
   microstrip_hairpin: '微带发夹滤波器',
@@ -181,7 +181,7 @@ const FILTER_KIND_LABELS: Record<string, string> = {
   microstrip_stub_lc: '微带支节 LC 谐振器',
   microstrip_stepped_lpf: '微带阶跃阻抗低通 (LPF)',
   microstrip_radial_stub: '扇形支节电容低通 (Radial Stub)',
-  microstrip_spiral_lc: '环形电感半集总 LC 低通',
+  microstrip_spiral_lc: '半集总 T 形支节 LC 低通',
 }
 
 export interface PlanarAutoAsmPanelProps {
@@ -267,17 +267,27 @@ export function PlanarAutoAsmPanel({
     [selectedHfssVer, customHfssExe],
   )
 
-  const [projectId, setProjectId] = useState(
+  const defaultAutoProjectId = useMemo(
     () =>
-      currentProjectId ||
-      `${cfg.filterKind}_N${spec.order}_${Math.round(effFreqMhz)}MHz`.replace(/[^a-zA-Z0-9_-]/g, '_'),
+      `${cfg.filterKind}_N${spec.order}_${Math.round(effFreqMhz)}MHz`.replace(
+        /[^a-zA-Z0-9_-]/g,
+        '_',
+      ),
+    [cfg.filterKind, spec.order, effFreqMhz],
   )
+  const [projectId, setProjectId] = useState(() => currentProjectId || defaultAutoProjectId)
+  const prevAutoProjectIdRef = useRef(defaultAutoProjectId)
 
   useEffect(() => {
     if (currentProjectId) {
       setProjectId(currentProjectId)
+      return
     }
-  }, [currentProjectId])
+    setProjectId((cur) =>
+      cur === prevAutoProjectIdRef.current || !cur.trim() ? defaultAutoProjectId : cur,
+    )
+    prevAutoProjectIdRef.current = defaultAutoProjectId
+  }, [currentProjectId, defaultAutoProjectId])
   const [autoWriteback, setAutoWriteback] = useState(true)
   const [showHfssGui, setShowHfssGui] = useState(false)
   const [job, setJob] = useState<PlanarAsmStatus | null>(null)
@@ -1988,7 +1998,7 @@ export function PlanarAutoAsmPanel({
                 <Download className="h-3.5 w-3.5" />{' '}
                 {exportBusy === 'gerber'
                   ? '正在打包 Gerber…'
-                  : '导出制板 Gerber + 阻焊开窗 (.gtl/.gts/.gbs/.drl)'}
+                  : '导出制板 Gerber + 钻孔 (.zip)'}
               </button>
             )}
             <button
@@ -2006,8 +2016,8 @@ export function PlanarAutoAsmPanel({
               {exportBusy === 'dxf'
                 ? '正在导出 .dxf…'
                 : isWaveguide
-                  ? '导出波导腔体/膜片工程图 (.dxf)'
-                  : '导出完整 PCB / SIW 工程图 (.dxf 含叠层+钻孔表)'}
+                  ? '导出波导工程图 (.dxf)'
+                  : '导出 2D 工程图 (.dxf 含叠层)'}
             </button>
             <button
               type="button"

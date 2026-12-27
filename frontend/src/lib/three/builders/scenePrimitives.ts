@@ -5,6 +5,7 @@ import type {
   BoundingBox3D,
   CameraPreset,
   ConductorPalette,
+  PortMountFace,
   SceneBuilderCtx,
 } from './unitTypes'
 
@@ -216,6 +217,7 @@ export function applyCameraPreset(
   controls: OrbitControls,
   bbox: BoundingBox3D,
   preset: CameraPreset,
+  focusPortFace?: PortMountFace,
 ): void {
   const [x0, y0, z0] = bbox.min
   const [x1, y1, z1] = bbox.max
@@ -239,8 +241,21 @@ export function applyCameraPreset(
   controls.target.set(cx, cy, cz)
   if (preset === 'top') {
     camera.position.set(cx, cy - dist * 0.0015, cz + dist * 1.06)
+  } else if (preset === 'bottom') {
+    camera.position.set(cx, cy + dist * 0.0015, cz - dist * 1.06)
   } else if (preset === 'front') {
     camera.position.set(cx, cy - dist * 1.08, cz + dist * 0.08)
+  } else if (preset === 'side') {
+    camera.position.set(cx + dist * 1.08, cy - dist * 0.02, cz + dist * 0.08)
+  } else if (focusPortFace === 'end_wall') {
+    // Port on +Y (x = 0) with +X half cut open: view broadside from (+X, slight -Y, +Z) onto YZ Z-tap profile
+    camera.position.set(cx + dist * 0.94, cy - dist * 0.30, cz + dist * 0.48)
+  } else if (focusPortFace === 'side_wall') {
+    // Port on +X (y = 0) with Q4 (+X, -Y) cut open: view broadside onto XZ Z-tap profile
+    camera.position.set(cx + dist * 0.56, cy - dist * 0.82, cz + dist * 0.48)
+  } else if (focusPortFace === 'bottom_floor') {
+    // Port on -Z floor (x > 0, y = 0) with front-right floor window cut open: lower elevation to frame bead + pin + tap
+    camera.position.set(cx + dist * 0.62, cy - dist * 0.84, cz + dist * 0.34)
   } else {
     camera.position.set(cx + dist * 0.64, cy - dist * 0.74, cz + dist * 0.56)
   }
@@ -265,7 +280,7 @@ export function addCadPart(
   const roughness = opts.roughness ?? 0.24
   const useDoubleSide = Boolean(opts.doubleSide || isTransparent)
 
-  const meshPoolKey = `${opts.color}|${Math.round(metalness * 1000)}|${Math.round(roughness * 1000)}|${Math.round(opacity * 1000)}|${useDoubleSide ? 1 : 0}|${ctx.wireframe ? 1 : 0}`
+  const meshPoolKey = `${visibilityMode}|${opts.color}|${Math.round(metalness * 1000)}|${Math.round(roughness * 1000)}|${Math.round(opacity * 1000)}|${useDoubleSide ? 1 : 0}|${ctx.wireframe ? 1 : 0}`
   let material = pools.meshMats.get(meshPoolKey)
   if (!material) {
     material = new THREE.MeshStandardMaterial({
@@ -279,12 +294,18 @@ export function addCadPart(
       side: useDoubleSide ? THREE.DoubleSide : THREE.FrontSide,
     })
     material.userData.baseColorHex = opts.color
+    material.userData.baseOpacity = opacity
+    material.userData.baseMetalness = metalness
+    material.userData.baseRoughness = roughness
+    material.userData.baseDoubleSide = useDoubleSide
     pools.meshMats.set(meshPoolKey, material)
   }
 
   const mesh = new THREE.Mesh(geometry, material)
-  mesh.renderOrder =
+  const baseRenderOrder =
     opts.renderOrder ?? (isTransparent ? (opacity < 0.45 ? 3 : 2) : 1)
+  mesh.renderOrder = baseRenderOrder
+  mesh.userData.baseRenderOrder = baseRenderOrder
 
   const bboxDz = geometry.boundingBox
     ? geometry.boundingBox.max.z - geometry.boundingBox.min.z
@@ -299,7 +320,7 @@ export function addCadPart(
   const baseEdgeOpacity = skipEdges ? 0 : (opts.edgeOpacity ?? 0.44)
   const hasCustomEdgeColor = Boolean(opts.edgeColor)
   const baseEdgeColor = opts.edgeColor ?? '#334155'
-  const edgePoolKey = `${hasCustomEdgeColor ? 1 : 0}|${baseEdgeColor}|${Math.round(baseEdgeOpacity * 1000)}`
+  const edgePoolKey = `${visibilityMode}|${hasCustomEdgeColor ? 1 : 0}|${baseEdgeColor}|${Math.round(baseEdgeOpacity * 1000)}`
   let edgeMat = pools.edgeMats.get(edgePoolKey)
   if (!edgeMat) {
     edgeMat = new THREE.LineBasicMaterial({
@@ -570,6 +591,39 @@ export function makeExtrudedShapeZUp(
     curveSegments,
   })
   g.translate(0, 0, zBottom)
+  return g
+}
+
+/**
+ * Extrudes a closed 2D `(u, z)` profile symmetrically across `y in [yCenter - widthY/2, yCenter + widthY/2]`
+ * using a pure right-handed +90° X-rotation (`det = +1`) so all outward normals and edges are 100% valid
+ * with zero internal faces or coplanar Z-fighting seams.
+ */
+export function makeExtrudedProfileUZ(
+  pointsUZ: ReadonlyArray<readonly [number, number]>,
+  widthY: number,
+  yCenter = 0,
+): THREE.BufferGeometry {
+  const shape = new THREE.Shape()
+  if (pointsUZ.length > 0) {
+    shape.moveTo(pointsUZ[0][0], pointsUZ[0][1])
+    for (let i = 1; i < pointsUZ.length; i++) {
+      shape.lineTo(pointsUZ[i][0], pointsUZ[i][1])
+    }
+    shape.closePath()
+  }
+  const depth = Math.max(1e-3, widthY)
+  const g = new THREE.ExtrudeGeometry(shape, {
+    depth,
+    bevelEnabled: false,
+    curveSegments: 12,
+  })
+  g.translate(0, 0, -0.5 * depth)
+  g.rotateX(Math.PI * 0.5)
+  if (Math.abs(yCenter) > 1e-6) {
+    g.translate(0, yCenter, 0)
+  }
+  g.computeVertexNormals()
   return g
 }
 

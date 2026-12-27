@@ -74,6 +74,7 @@ function EmWorkbench({ isActiveVisible }: { isActiveVisible: boolean }) {
 
   const [dismissedErr, setDismissedErr] = useState<string | null>(null)
   const prevErrRef = useRef<string | null>(err)
+  const prevViewCtxRef = useRef({ filterKind, isHfssStage })
 
   useEffect(() => {
     if (err !== prevErrRef.current) {
@@ -82,14 +83,16 @@ function EmWorkbench({ isActiveVisible }: { isActiveVisible: boolean }) {
     }
   }, [err])
 
-  // Dismiss stale error banners when switching stages or filter families
+  // Dismiss stale error banners ONLY on real view context transitions (never on initial mount!)
   useEffect(() => {
-    if (err) {
-      setDismissedErr(err)
+    const prev = prevViewCtxRef.current
+    if (prev.filterKind !== filterKind || prev.isHfssStage !== isHfssStage) {
+      prevViewCtxRef.current = { filterKind, isHfssStage }
+      if (err) {
+        setDismissedErr(err)
+      }
     }
-    // Intentionally only react to view context transitions, not `err` updates
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterKind, isHfssStage])
+  }, [filterKind, isHfssStage, err])
 
   const visibleErr = err && err !== dismissedErr ? err : null
 
@@ -131,12 +134,13 @@ function EmWorkbench({ isActiveVisible }: { isActiveVisible: boolean }) {
                 refMatrix={refMatrix}
                 isActiveOwner
                 onBackToStage2={() => {
+                  const st = useFilterStore.getState()
                   if (filterKind === 'waveguide_iris') {
-                    const st = useFilterStore.getState()
                     st.setDimensionFormat('waveguide')
                     st.setActiveTab('dimension')
                     st.setActiveStage('em')
                   } else {
+                    st.setActiveTab('em_3d')
                     setActiveStage('em')
                   }
                 }}

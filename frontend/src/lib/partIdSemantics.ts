@@ -105,11 +105,34 @@ export function parsePartIdSemantics(
   // -------------------------------------------------------------------------
   // 1. Ports (1-based: Port 1, Port 2, and Diplexer Port 3)
   // -------------------------------------------------------------------------
-  if (id === 'port_in' || id === 'coupled_arm_in' || id === 'tap_riser_in') {
+  if (
+    id === 'port_in' ||
+    id.startsWith('port_in_') ||
+    id === 'coupled_arm_in' ||
+    id === 'tap_riser_in' ||
+    id.startsWith('tap_riser_in_') ||
+    id === 'tap_arm_in' ||
+    id.startsWith('tap_arm_in_')
+  ) {
     return makePort(1)
   }
-  if (id === 'port_out' || id === 'coupled_arm_out' || id === 'tap_riser_out') {
+  if (
+    id === 'port_out' ||
+    id.startsWith('port_out_') ||
+    id === 'coupled_arm_out' ||
+    id === 'tap_riser_out' ||
+    id.startsWith('tap_riser_out_') ||
+    id === 'tap_arm_out' ||
+    id.startsWith('tap_arm_out_')
+  ) {
     return makePort(2)
+  }
+  const mFeedInOut =
+    /^(?:feedthrough|tap_probe|tap_loop|tap_bracket|loop_bracket|feed_line|feed_taper)_(in|out)(?:_|$)/.exec(
+      id,
+    )
+  if (mFeedInOut) {
+    return makePort(mFeedInOut[1] === 'in' ? 1 : 2)
   }
   if (id === 'wg_folded_flange_neg_y') {
     return makePort(2)
@@ -129,14 +152,23 @@ export function parsePartIdSemantics(
     return makePort(Number(mDipPort[1]))
   }
 
-  const mCircStub = /^wg_circ_stub_([1-9]\d*)$/.exec(id)
+  const mCircStub = /^wg_circ_stub_([1-9]\d*)(?:_cut)?$/.exec(id)
   if (mCircStub) {
     return makePort(Number(mCircStub[1]))
   }
 
-  const mNumberedPort = /^(?:dr_|bs_|wg_circ_|wg_)?port_?([1-9]\d*)(?:_|$)/.exec(id)
+  const mNumberedPort =
+    /^(?:dr_|bs_|wg_circ_|wg_|siw_|ms_)?port_?([1-9]\d*)(?:_|$)/.exec(id)
   if (mNumberedPort) {
     return makePort(Number(mNumberedPort[1]))
+  }
+
+  const mNumberedFeed =
+    /^(?:feedthrough|tap_riser|tap_arm|tap_probe|tap_loop|tap_bracket|loop_bracket|siw_feed|ms_feed|feed_line|feed_taper)_?([1-9]\d*)(?:_|$)/.exec(
+      id,
+    )
+  if (mNumberedFeed) {
+    return makePort(Number(mNumberedFeed[1]))
   }
 
   // -------------------------------------------------------------------------
@@ -210,7 +242,10 @@ export function parsePartIdSemantics(
     return makeResonator(Number(mRes[1]))
   }
 
-  const mCircWgCav = /^wg_circ_cav_(\d+)_(?:barrel|tuner_v(?:_seat)?|tuner_h(?:_seat)?|tuner_45)$/.exec(id)
+  const mCircWgCav =
+    /^wg_circ_cav_(\d+)_(?:barrel(?:_cut)?|tuner_v(?:_seat)?|tuner_h(?:_seat)?|tuner_45)$/.exec(
+      id,
+    )
   if (mCircWgCav) {
     return makeResonator(Number(mCircWgCav[1]))
   }
@@ -292,7 +327,11 @@ export function semanticTargetsEqual(
   if (a.kind === 'resonator' && b.kind === 'resonator') return a.index === b.index
   if (a.kind === 'port' && b.kind === 'port') return a.index === b.index
   if (a.kind === 'coupling' && b.kind === 'coupling') {
-    return a.pair[0] === b.pair[0] && a.pair[1] === b.pair[1]
+    const aLo = Math.min(a.pair[0], a.pair[1])
+    const aHi = Math.max(a.pair[0], a.pair[1])
+    const bLo = Math.min(b.pair[0], b.pair[1])
+    const bHi = Math.max(b.pair[0], b.pair[1])
+    return aLo === bLo && aHi === bHi
   }
   return false
 }
