@@ -84,6 +84,7 @@ from app.services.planar_asm_math import (
     build_planar_interaction_mask,
     compute_oof_rescue_step,
     detect_oof_frequency_shift_scale,
+    evaluate_bpf_metrics,
     evaluate_lpf_composite_residual,
     evaluate_passband_metrics,
     extract_coarse_target_vector,
@@ -354,6 +355,39 @@ class PlanarAutoAsmManager:
         plan = build_planar_asm_var_plan(payload, mat)
         if not plan:
             raise ValueError(f"No tunable variables discovered for {kind}.")
+
+        def _open_loop_geometry(x: np.ndarray) -> list[dict[str, Any]]:
+            from bridge_em.hfss_planar_siw import _extract_planar_spec
+
+            design, _ = apply_planar_asm_vector(payload, plan, x, snap_grid_mm=snap_grid_mm)
+            spec = _extract_planar_spec(
+                build_model_from_payload(design),
+                center_freq_mhz=center_freq_mhz, bandwidth_mhz=bandwidth_mhz,
+            )
+            return spec["copper_polys"]
+
+        def _open_loop_activity(x: np.ndarray) -> tuple[list[dict[str, Any]], np.ndarray]:
+            # Probe the manufactured coordinates exported to HFSS. An outward
+            # move at a mechanical stop is allowed to have zero sensitivity.
+            geometry = _open_loop_geometry(x)
+            active = np.zeros(len(plan), dtype=bool)
+            step = snap_grid_mm if snap_grid_mm > 0 else 0.01
+            for i, var in enumerate(plan):
+                for direction in (-1, 1):
+                    probe = x.copy()
+                    probe[i] = np.clip(x[i] + direction * step, var.lo, var.hi)
+                    if probe[i] != x[i] and _open_loop_geometry(probe) != geometry:
+                        active[i] = True
+            return geometry, active
+
+        is_open_loop = kind == "microstrip_open_loop"
+        if is_open_loop:
+            initial = np.array([var.init_val for var in plan], dtype=float)
+            _, active = _open_loop_activity(initial)
+            inactive = [var.name for var, moves in zip(plan, active) if not moves]
+            if inactive:
+                raise ValueError(f"制造步进未改变开环 HFSS 铜箔几何，失效变量 {', '.join(inactive)}")
+
 
         aedt_py: Path | None = None
         if worker_factory is None:
@@ -628,33 +662,35 @@ class PlanarAutoAsmManager:
                 s11 = np.asarray(ts.s11, dtype=np.complex128)
                 s21 = np.asarray(ts.s21, dtype=np.complex128)
                 s22 = np.asarray(ts.s22, dtype=np.complex128)
-                rl_db, il_db = evaluate_passband_metrics(
-                    freq_mhz,
-                    s11,
-                    s21,
-                    center_freq_mhz=center_freq_mhz,
-                    bandwidth_mhz=bandwidth_mhz,
-                    is_lowpass=is_lpf,
-                )
+                bpf = None
+                if is_lpf:
+                    rl_db, il_db = evaluate_passband_metrics(
+                        freq_mhz, s11, s21, center_freq_mhz=center_freq_mhz,
+                        bandwidth_mhz=bandwidth_mhz, is_lowpass=True,
+                    )
+                    oof_info = (False, 1.0, float(center_freq_mhz))
+                else:
+                    oof_info = detect_oof_frequency_shift_scale(
+                        freq_mhz, s21, center_freq_mhz=center_freq_mhz,
+                        bandwidth_mhz=bandwidth_mhz, s11=s11,
+                    )
+                    bpf = evaluate_bpf_metrics(
+                        freq_mhz, s11, s21, s22, center_freq_mhz=center_freq_mhz,
+                        bandwidth_mhz=bandwidth_mhz, detuned=oof_info[0],
+                    )
+                    if not bpf.covered:
+                        raise ValueError("S2P 未完整覆盖目标通带或包含无效采样，无法判定收敛。")
+                    rl_db, il_db = bpf.rl_db, bpf.il_db
                 s_params_dict = {
                     "freq_mhz": [round(float(f), 3) for f in freq_mhz],
                     "s11_db": [round(float(20.0 * math.log10(max(abs(v), 1e-12))), 3) for v in s11],
                     "s21_db": [round(float(20.0 * math.log10(max(abs(v), 1e-12))), 3) for v in s21],
+                    "s22_db": [round(float(20.0 * math.log10(max(abs(v), 1e-12))), 3) for v in s22],
                 }
                 f_3db = float(center_freq_mhz)
                 cme_fit_rmse = 0.0
-                oof_info = (
-                    (False, 1.0, float(center_freq_mhz))
-                    if is_lpf
-                    else detect_oof_frequency_shift_scale(
-                        freq_mhz,
-                        s21,
-                        center_freq_mhz=center_freq_mhz,
-                        bandwidth_mhz=bandwidth_mhz,
-                        s11=s11,
-                    )
-                )
                 eval_aux: dict[str, Any] = {
+                    "bpf_ok": bpf is not None and bpf.meets_target(target_rl_db),
                     "freq_mhz": freq_mhz,
                     "solve_res": solve_res,
                     "cme_res": None,
@@ -868,12 +904,17 @@ class PlanarAutoAsmManager:
                     best_worst_case_rl = -1e9
                     active_target_xc = x_c_star.copy()
 
+                    def _needs_verification(delta: float, sweep: str) -> bool:
+                        if is_lpf:
+                            return _is_coarse_evaluation(delta, sweep)
+                        return sweep != "Interpolating" or delta > FINE_VERIFY_MAX_DELTA_S + 1e-12
+
                     def _best_is_converged() -> bool:
                         if is_lpf:
                             return _is_lpf_converged(st.best_rl_db, st.best_residual, target_rl_db)
                         if eff_two_stage and not in_stage2:
                             return False
-                        return st.best_rl_db >= target_rl_db and (not enable_design_centering or centering_done)
+                        return best_bpf_ok and (not enable_design_centering or centering_done)
 
                     def _fine_verify_point(
                         x_point: np.ndarray,
@@ -902,7 +943,7 @@ class PlanarAutoAsmManager:
                     def _verify_best_fine(iter_tag: int | str, *, history_iteration: int) -> None:
                         nonlocal cur_payload, var_map, rl_cur, il_cur, res_cur, xc_cur, sp_cur, s2p_cur
                         nonlocal f3db_cur, rmse_cur, oof_cur, aux_cur, cur_eval_delta_s, cur_eval_sweep_type
-                        nonlocal best_eval_delta_s, best_eval_sweep_type, best_worst_case_rl
+                        nonlocal best_eval_delta_s, best_eval_sweep_type, best_worst_case_rl, best_bpf_ok
                         nonlocal prev_delta_s, prev_sweep_type
                         eq_wall_fine = False if in_stage2 else stage1_eq
                         verified = _fine_verify_point(x_best, iter_tag=iter_tag, eq_wall=eq_wall_fine)
@@ -928,6 +969,7 @@ class PlanarAutoAsmManager:
                         st.best_payload = copy.deepcopy(v_payload)
                         st.best_s2p_path = v_s2p
                         st.best_s_params = v_sp
+                        best_bpf_ok = v_aux["bpf_ok"]
                         best_eval_delta_s = FINE_VERIFY_MAX_DELTA_S
                         best_eval_sweep_type = "Interpolating"
                         if np.allclose(x_cur, x_best, atol=1e-9):
@@ -1007,6 +1049,7 @@ class PlanarAutoAsmManager:
                     st.best_payload = copy.deepcopy(cur_payload)
                     st.best_s2p_path = s2p_cur
                     st.best_s_params = sp_cur
+                    best_bpf_ok = aux_cur["bpf_ok"]
                     st.history.append(
                         PlanarAsmIterRecord(
                             iteration=0,
@@ -1083,6 +1126,7 @@ class PlanarAutoAsmManager:
                                 st.best_payload = copy.deepcopy(cur_payload)
                                 st.best_s2p_path = s2p_cur
                                 st.best_s_params = sp_cur
+                                best_bpf_ok = aux_cur["bpf_ok"]
                                 # Reset Jacobian & trust-region state for Stage-2 discrete-via physics
                                 B = build_initial_jacobian(plan, x_c_star, fbw=fbw, filter_kind=kind)
                                 diag_anchor = np.diag(B).copy()
@@ -1117,7 +1161,7 @@ class PlanarAutoAsmManager:
                                     )
                                 )
                                 write_json_atomic(job_dir / "planar_asm_state.json", st.to_dict())
-                                if rl_cur >= target_rl_db and not enable_design_centering:
+                                if best_bpf_ok and not enable_design_centering:
                                     terminal_status = "converged"
                                     terminal_message = f"Stage-2 离散通孔终验一次达标 (RL={rl_cur:.2f} dB ≥ {target_rl_db:.1f} dB)。"
                                     break
@@ -1127,8 +1171,8 @@ class PlanarAutoAsmManager:
                         # (e.g. Pass-0 Fast/0.04 unexpectedly hits target RL directly)
                         if (
                             (not eff_two_stage or in_stage2)
-                            and _is_coarse_evaluation(cur_eval_delta_s, cur_eval_sweep_type)
-                            and rl_cur >= target_rl_db
+                            and _needs_verification(cur_eval_delta_s, cur_eval_sweep_type)
+                            and (rl_cur >= target_rl_db if is_lpf else aux_cur["bpf_ok"])
                         ):
                             (
                                 cur_payload,
@@ -1162,14 +1206,14 @@ class PlanarAutoAsmManager:
                                 )
                             promote_verified = (
                                 np.allclose(x_cur, x_best, atol=1e-9)
-                                or _is_coarse_evaluation(best_eval_delta_s, best_eval_sweep_type)
+                                or _needs_verification(best_eval_delta_s, best_eval_sweep_type)
                                 or (
                                     is_lpf
                                     and _is_lpf_candidate_better(
                                         rl_cur, res_cur, st.best_rl_db, st.best_residual, target_rl_db
                                     )
                                 )
-                                or ((not is_lpf) and rl_cur > st.best_rl_db)
+                                or ((not is_lpf) and (aux_cur["bpf_ok"], rl_cur) > (best_bpf_ok, st.best_rl_db))
                             )
                             if promote_verified:
                                 x_best = x_cur.copy()
@@ -1180,6 +1224,7 @@ class PlanarAutoAsmManager:
                                 st.best_payload = copy.deepcopy(cur_payload)
                                 st.best_s2p_path = s2p_cur
                                 st.best_s_params = sp_cur
+                                best_bpf_ok = aux_cur["bpf_ok"]
                                 best_eval_delta_s = FINE_VERIFY_MAX_DELTA_S
                                 best_eval_sweep_type = "Interpolating"
                             st.history.append(
@@ -1206,7 +1251,7 @@ class PlanarAutoAsmManager:
                         if (
                             (not eff_two_stage or in_stage2)
                             and (not is_lpf)
-                            and rl_cur >= target_rl_db
+                            and aux_cur["bpf_ok"]
                         ):
                             if (
                                 enable_design_centering
@@ -1332,12 +1377,17 @@ class PlanarAutoAsmManager:
                         x_cand = np.clip(x_cur + dx, lo_vec, hi_vec)
                         if snap_grid_mm > 0.0:
                             x_cand = np.array([_snap_mm(v, snap_grid_mm) for v in x_cand], dtype=np.float64)
+                        if is_open_loop:
+                            geometry, active = _open_loop_activity(x_cur)
+                            x_cand[~active] = x_cur[~active]
+                            if _open_loop_geometry(x_cand) == geometry:
+                                x_cand = x_cur.copy()
                         actual_dx = x_cand - x_cur
                         step_norm = float(np.linalg.norm(actual_dx))
                         if step_norm < max(1e-4, 0.4 * snap_grid_mm):
-                            if _is_coarse_evaluation(
+                            if _needs_verification(
                                 best_eval_delta_s, best_eval_sweep_type
-                            ) and st.best_rl_db >= target_rl_db:
+                            ) and (st.best_rl_db >= target_rl_db if is_lpf else best_bpf_ok):
                                 _verify_best_fine(f"{it}b", history_iteration=it)
                             terminal_status = "converged" if _best_is_converged() else "completed"
                             terminal_message = f"步长已小于 PCB 网格精度 ({snap_grid_mm} mm)，结束迭代 (最优 RL={st.best_rl_db:.2f} dB)。"
@@ -1398,8 +1448,8 @@ class PlanarAutoAsmManager:
                         cand_eval_sweep_type = sweep_type
                         verified_fine_note = ""
                         if (
-                            _is_coarse_evaluation(cand_eval_delta_s, cand_eval_sweep_type)
-                            and rl_cand >= target_rl_db
+                            _needs_verification(cand_eval_delta_s, cand_eval_sweep_type)
+                            and (rl_cand >= target_rl_db if is_lpf else aux_cand["bpf_ok"])
                         ):
                             (
                                 cand_payload,
@@ -1525,7 +1575,7 @@ class PlanarAutoAsmManager:
                             tol_cand = _compute_tol_report(B, aux_cand)
                             yield_promoted = (
                                 is_centering_step
-                                and rl_cand >= target_rl_db
+                                and aux_cand["bpf_ok"]
                                 and tol_cand is not None
                                 and float(tol_cand["worst_case_rl_db"]) > best_worst_case_rl + 0.10
                             )
@@ -1563,9 +1613,12 @@ class PlanarAutoAsmManager:
                                 or (abs(rl_cand - st.best_rl_db) < 0.05 and res_cand < st.best_residual)
                                 or (
                                     rl_cand >= target_rl_db
-                                    and _is_coarse_evaluation(best_eval_delta_s, best_eval_sweep_type)
+                                    and _needs_verification(best_eval_delta_s, best_eval_sweep_type)
                                 )
                             )
+
+                            if aux_cand["bpf_ok"] != best_bpf_ok:
+                                is_better_best = aux_cand["bpf_ok"]
 
                         if is_better_best:
                             x_best = x_cand.copy()
@@ -1576,6 +1629,7 @@ class PlanarAutoAsmManager:
                             st.best_payload = copy.deepcopy(cand_payload)
                             st.best_s2p_path = s2p_cand
                             st.best_s_params = sp_cand
+                            best_bpf_ok = aux_cand["bpf_ok"]
                             best_eval_delta_s = cand_eval_delta_s
                             best_eval_sweep_type = cand_eval_sweep_type
                             if tol_cand is not None:
@@ -1609,7 +1663,7 @@ class PlanarAutoAsmManager:
                         write_json_atomic(job_dir / "planar_asm_state.json", st.to_dict())
 
                         if (not eff_two_stage or in_stage2) and _best_is_converged():
-                            if _is_coarse_evaluation(best_eval_delta_s, best_eval_sweep_type):
+                            if _needs_verification(best_eval_delta_s, best_eval_sweep_type):
                                 _verify_best_fine(f"{it}b", history_iteration=it)
                             if _best_is_converged():
                                 terminal_status = "converged"
@@ -1658,6 +1712,7 @@ class PlanarAutoAsmManager:
                         st.best_payload = copy.deepcopy(cand_payload)
                         st.best_s2p_path = s2p_cand
                         st.best_s_params = sp_cand
+                        best_bpf_ok = aux_fin["bpf_ok"]
                         best_eval_delta_s = FINE_VERIFY_MAX_DELTA_S
                         best_eval_sweep_type = "Interpolating"
                         cur_eval_delta_s = FINE_VERIFY_MAX_DELTA_S
@@ -1677,7 +1732,7 @@ class PlanarAutoAsmManager:
                                 s2p_path=s2p_cand,
                             )
                         )
-                        terminal_status = "converged" if st.best_rl_db >= target_rl_db else "completed"
+                        terminal_status = "converged" if best_bpf_ok else "completed"
 
                     # Roll back .aedt project cleanly to x_best whenever last built candidate != x_best
                     st.stage = "finalizing"
@@ -1712,21 +1767,33 @@ class PlanarAutoAsmManager:
                         final_is_converged = (
                             _is_lpf_converged(st.best_rl_db, st.best_residual, target_rl_db)
                             if is_lpf
-                            else st.best_rl_db >= target_rl_db
+                            else best_bpf_ok
                         )
-                        if final_is_converged and _is_coarse_evaluation(
+                        if final_is_converged and _needs_verification(
                             best_eval_delta_s, best_eval_sweep_type
                         ):
                             _verify_best_fine(f"{max_iterations + 1}b", history_iteration=max_iterations + 1)
                             final_is_converged = (
                                 _is_lpf_converged(st.best_rl_db, st.best_residual, target_rl_db)
                                 if is_lpf
-                                else st.best_rl_db >= target_rl_db
+                                else best_bpf_ok
                             )
                         terminal_status = "converged" if final_is_converged else "completed"
+                        reject_suffix = (
+                            "（注：输入 RL 达标，但未通过 S22 双端口匹配、插损或失谐强校验，拒判收敛。）"
+                            if (not is_lpf and not final_is_converged and st.best_rl_db >= target_rl_db)
+                            else ""
+                        )
                         terminal_message = (
                             f"自动闭环完成（共 {eval_count} 次仿真，最优 RL={st.best_rl_db:.2f} dB，IL={st.best_il_db:.2f} dB）。"
+                            f"{reject_suffix}"
                         )
+
+                    if not is_lpf and terminal_status == "converged" and (
+                        not best_bpf_ok or _needs_verification(best_eval_delta_s, best_eval_sweep_type)
+                    ):
+                        terminal_status = "completed"
+                        terminal_message = "最优解未通过双端口通带、插损、失谐及细网格终验。"
 
                     if st.best_s2p_path and Path(st.best_s2p_path).is_file():
                         (job_dir / "final_hfss.s2p").write_text(

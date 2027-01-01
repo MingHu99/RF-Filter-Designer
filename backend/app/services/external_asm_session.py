@@ -485,6 +485,62 @@ def _compute_geometry_hash(vars_mm: dict[str, float]) -> str:
     return hashlib.sha256(canonical).hexdigest()[:16]
 
 
+def _compute_matrix_hash(matrix: Any) -> str:
+    """Stable 16-hex fingerprint of the (N+2)x(N+2) target coupling matrix."""
+    try:
+        arr = np.asarray(matrix, dtype=np.float64)
+    except (TypeError, ValueError):
+        return ""
+    if arr.ndim != 2 or arr.size == 0:
+        return ""
+    rows: list[list[Any]] = []
+    for row in arr.tolist():
+        row_out: list[Any] = []
+        for v in row:
+            fv = float(v)
+            if not math.isfinite(fv):
+                row_out.append("nan")
+            else:
+                rv = round(fv, 6)
+                if abs(rv) < 1e-12:
+                    rv = 0.0
+                row_out.append(rv)
+        rows.append(row_out)
+    canonical = json.dumps(rows, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()[:16]
+
+
+def _compute_design_signature(
+    *,
+    matrix_hash: str,
+    filter_kind: str,
+    order: int,
+    center_freq_mhz: float,
+    bandwidth_mhz: float,
+    topology: str,
+    target_rl_db: float,
+) -> str:
+    """Stable 16-hex fingerprint binding electrical/EM target parameters to the target matrix."""
+    def _num(v: float) -> float:
+        fv = float(v)
+        if not math.isfinite(fv):
+            return 0.0
+        rv = round(fv, 6)
+        return 0.0 if abs(rv) < 1e-12 else rv
+
+    payload = {
+        "filter_kind": str(filter_kind),
+        "order": int(order),
+        "center_freq_mhz": _num(center_freq_mhz),
+        "bandwidth_mhz": _num(bandwidth_mhz),
+        "topology": str(topology),
+        "target_rl_db": _num(target_rl_db),
+        "matrix_hash": str(matrix_hash),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()[:16]
+
+
 def _serialize_plan_spec(v: PlanarAsmVarSpec) -> dict[str, Any]:
     return {
         "name": v.name,
@@ -581,6 +637,8 @@ class ExternalAsmSession:
     converged: bool = False
     convergence_reason: str = ""
     current_geometry_hash: str = ""
+    matrix_hash: str = ""
+    design_signature: str = ""
     last_s2p_sha256: str | None = None
     last_rho: float | None = None
     stepping: bool = False
@@ -622,6 +680,8 @@ class ExternalAsmSessionManager:
                 "center_freq_mhz": sess.center_freq_mhz,
                 "bandwidth_mhz": sess.bandwidth_mhz,
                 "target_rl_db": sess.target_rl_db,
+                "matrix_hash": sess.matrix_hash,
+                "design_signature": sess.design_signature,
                 "snap_grid_mm": sess.snap_grid_mm,
                 "symmetric": sess.symmetric,
                 "cm_target_matrix": sess.cm_target.matrix.tolist(),
@@ -714,14 +774,32 @@ class ExternalAsmSessionManager:
                 for sd in (doc.get("snapshots") or [])
             ]
             cur_vars = {str(k): float(v) for k, v in dict(doc["current_vars_mm"]).items()}
+            filter_kind = str(doc["filter_kind"])
+            order = int(doc["order"])
+            center_freq_mhz = float(doc["center_freq_mhz"])
+            bandwidth_mhz = float(doc["bandwidth_mhz"])
+            topology = str(doc["topology"])
+            target_rl_db = float(doc["target_rl_db"])
+            matrix_hash = str(doc.get("matrix_hash") or "").strip() or _compute_matrix_hash(
+                doc.get("cm_target_matrix") or cm_target.matrix.tolist()
+            )
+            design_signature = str(doc.get("design_signature") or "").strip() or _compute_design_signature(
+                matrix_hash=matrix_hash,
+                filter_kind=filter_kind,
+                order=order,
+                center_freq_mhz=center_freq_mhz,
+                bandwidth_mhz=bandwidth_mhz,
+                topology=topology,
+                target_rl_db=target_rl_db,
+            )
             sess = ExternalAsmSession(
                 session_id=str(doc["session_id"]),
-                filter_kind=str(doc["filter_kind"]),
-                topology=str(doc["topology"]),
-                order=int(doc["order"]),
-                center_freq_mhz=float(doc["center_freq_mhz"]),
-                bandwidth_mhz=float(doc["bandwidth_mhz"]),
-                target_rl_db=float(doc["target_rl_db"]),
+                filter_kind=filter_kind,
+                topology=topology,
+                order=order,
+                center_freq_mhz=center_freq_mhz,
+                bandwidth_mhz=bandwidth_mhz,
+                target_rl_db=target_rl_db,
                 snap_grid_mm=float(doc["snap_grid_mm"]),
                 symmetric=bool(doc["symmetric"]),
                 cm_target=cm_target,
@@ -751,6 +829,8 @@ class ExternalAsmSessionManager:
                 converged=bool(doc.get("converged", False)),
                 convergence_reason=str(doc.get("convergence_reason") or ""),
                 current_geometry_hash=str(doc.get("current_geometry_hash") or _compute_geometry_hash(cur_vars)),
+                matrix_hash=matrix_hash,
+                design_signature=design_signature,
                 last_s2p_sha256=doc.get("last_s2p_sha256"),
                 last_rho=float(doc["last_rho"]) if doc.get("last_rho") is not None else None,
                 history=list(doc.get("history") or []),
@@ -789,14 +869,33 @@ class ExternalAsmSessionManager:
                     fk = str(doc.get("filter_kind") or "")
                     if filter_kind and fk != filter_kind:
                         continue
+                    order = int(doc.get("order") or 0)
+                    center_freq_mhz = float(doc.get("center_freq_mhz") or 0.0)
+                    bandwidth_mhz = float(doc.get("bandwidth_mhz") or 0.0)
+                    topology = str(doc.get("topology") or "")
+                    target_rl_db = float(doc.get("target_rl_db") or 20.0)
+                    matrix_hash = str(doc.get("matrix_hash") or "").strip() or _compute_matrix_hash(
+                        doc.get("cm_target_matrix") or []
+                    )
+                    design_signature = str(doc.get("design_signature") or "").strip() or _compute_design_signature(
+                        matrix_hash=matrix_hash,
+                        filter_kind=fk,
+                        order=order,
+                        center_freq_mhz=center_freq_mhz,
+                        bandwidth_mhz=bandwidth_mhz,
+                        topology=topology,
+                        target_rl_db=target_rl_db,
+                    )
                     summaries[sid] = {
                         "session_id": sid,
                         "filter_kind": fk,
-                        "topology": str(doc.get("topology") or ""),
-                        "order": int(doc.get("order") or 0),
-                        "center_freq_mhz": float(doc.get("center_freq_mhz") or 0.0),
-                        "bandwidth_mhz": float(doc.get("bandwidth_mhz") or 0.0),
-                        "target_rl_db": float(doc.get("target_rl_db") or 20.0),
+                        "topology": topology,
+                        "order": order,
+                        "center_freq_mhz": center_freq_mhz,
+                        "bandwidth_mhz": bandwidth_mhz,
+                        "target_rl_db": target_rl_db,
+                        "matrix_hash": matrix_hash,
+                        "design_signature": design_signature,
                         "iteration_count": len(doc.get("history") or []),
                         "best_rl_db": (
                             float(doc["best_rl_db"])
@@ -815,6 +914,16 @@ class ExternalAsmSessionManager:
             for sid, s in self._sessions.items():
                 if filter_kind and s.filter_kind != filter_kind:
                     continue
+                s_matrix_hash = s.matrix_hash or _compute_matrix_hash(s.cm_target.matrix)
+                s_design_signature = s.design_signature or _compute_design_signature(
+                    matrix_hash=s_matrix_hash,
+                    filter_kind=s.filter_kind,
+                    order=s.order,
+                    center_freq_mhz=s.center_freq_mhz,
+                    bandwidth_mhz=s.bandwidth_mhz,
+                    topology=s.topology,
+                    target_rl_db=s.target_rl_db,
+                )
                 summaries[sid] = {
                     "session_id": sid,
                     "filter_kind": s.filter_kind,
@@ -823,6 +932,8 @@ class ExternalAsmSessionManager:
                     "center_freq_mhz": s.center_freq_mhz,
                     "bandwidth_mhz": s.bandwidth_mhz,
                     "target_rl_db": s.target_rl_db,
+                    "matrix_hash": s_matrix_hash,
+                    "design_signature": s_design_signature,
                     "iteration_count": len(s.history),
                     "best_rl_db": s.best_rl_db if s.best_rl_db > -900.0 else None,
                     "converged": s.converged,
@@ -969,6 +1080,16 @@ class ExternalAsmSessionManager:
             center_freq_mhz=float(center_freq_mhz),
             bandwidth_mhz=float(bandwidth_mhz),
             target_rl_db=float(target_rl_db),
+            matrix_hash=_compute_matrix_hash(cm_target.matrix),
+            design_signature=_compute_design_signature(
+                matrix_hash=_compute_matrix_hash(cm_target.matrix),
+                filter_kind=kind,
+                order=n,
+                center_freq_mhz=float(center_freq_mhz),
+                bandwidth_mhz=float(bandwidth_mhz),
+                topology=eff_topo,
+                target_rl_db=float(target_rl_db),
+            ),
             snap_grid_mm=float(snap_grid_mm),
             symmetric=bool(symmetric),
             cm_target=cm_target,
@@ -1326,6 +1447,17 @@ class ExternalAsmSessionManager:
             "center_freq_mhz": sess.center_freq_mhz,
             "bandwidth_mhz": sess.bandwidth_mhz,
             "target_rl_db": sess.target_rl_db,
+            "matrix_hash": sess.matrix_hash or _compute_matrix_hash(sess.cm_target.matrix),
+            "design_signature": sess.design_signature
+            or _compute_design_signature(
+                matrix_hash=sess.matrix_hash or _compute_matrix_hash(sess.cm_target.matrix),
+                filter_kind=sess.filter_kind,
+                order=sess.order,
+                center_freq_mhz=sess.center_freq_mhz,
+                bandwidth_mhz=sess.bandwidth_mhz,
+                topology=sess.topology,
+                target_rl_db=sess.target_rl_db,
+            ),
             "iteration_count": len(sess.history),
             "converged": sess.converged,
             "convergence_reason": sess.convergence_reason,

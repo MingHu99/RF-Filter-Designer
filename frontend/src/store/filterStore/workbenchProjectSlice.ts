@@ -16,10 +16,13 @@ import {
 import { tuneWsClient } from '../../lib/wsClient'
 import {
   DEFAULT_SPEC_MODE_BY_STAGE,
+  EMPTY_DISMISSED_STALE_STAGES,
   EMPTY_STALE_STAGES,
   createCatSessionBadge,
   createSnapshotCurve,
+  computeDesignFingerprint,
   currentExportMatrix,
+  isOriginSigFresh,
 } from './helpers'
 import {
   STAGE_DEFAULT_TAB,
@@ -99,11 +102,17 @@ async function downloadRectangularWgFile(
   state: FilterWorkbenchState,
 ) {
   const { spec, cavityConfig, activeMatrix, planarAsmConverged } = state
+  const freshPlanarAsmConverged = isOriginSigFresh(
+    state.planarAsmConvergedOriginSig,
+    computeDesignFingerprint(spec, activeMatrix),
+  )
+    ? planarAsmConverged
+    : null
   const { payload } = buildPlanarOrWaveguideExportPayload({
     cavityConfig,
     spec,
     refMatrix: activeMatrix,
-    planarAsmConverged,
+    planarAsmConverged: freshPlanarAsmConverged,
     fmt: kind === 'step' || kind === 'dxf' ? kind : 'step',
   })
   const order = activeMatrix && activeMatrix.length >= 3 ? activeMatrix.length - 2 : spec.order
@@ -158,9 +167,11 @@ export function createWorkbenchProjectSlice(
   | 'theme'
   | 'uiSurface'
   | 'catSessionData'
+  | 'catSessionDataOriginSig'
   | 'cmeS2pText'
   | 'cmeSourceLabel'
   | 'cmeResultData'
+  | 'cmeResultDataOriginSig'
   | 'currentProjectId'
   | 'managedProjects'
   | 'cmeAppliedIndices'
@@ -173,6 +184,7 @@ export function createWorkbenchProjectSlice(
   | 'tuningTimeline'
   | 'activeTimelineId'
   | 'staleStages'
+  | 'dismissedStaleStages'
   | 'hfssDrawerOpen'
   | 'hfssPillStatus'
   | 'pendingHfssAction'
@@ -241,9 +253,11 @@ export function createWorkbenchProjectSlice(
     theme: readInitialUiTheme(),
     uiSurface: readInitialUiSurface(),
     catSessionData: null,
+    catSessionDataOriginSig: null,
     cmeS2pText: '',
     cmeSourceLabel: '未加载 .s2p',
     cmeResultData: null,
+    cmeResultDataOriginSig: null,
     currentProjectId: null,
     managedProjects: [],
     cmeAppliedIndices: [],
@@ -256,6 +270,7 @@ export function createWorkbenchProjectSlice(
     tuningTimeline: [],
     activeTimelineId: null,
     staleStages: { ...EMPTY_STALE_STAGES },
+    dismissedStaleStages: { ...EMPTY_DISMISSED_STALE_STAGES },
     hfssDrawerOpen: false,
     hfssPillStatus: null,
     pendingHfssAction: null,
@@ -643,16 +658,26 @@ export function createWorkbenchProjectSlice(
     },
 
     setCatSessionData: (data) =>
-      set({
+      set((s) => ({
         catSessionData: data,
         catSessionBadge: createCatSessionBadge(data),
-      }),
+        catSessionDataOriginSig: data
+          ? computeDesignFingerprint(s.spec, s.activeMatrix)
+          : null,
+      })),
 
     setCmeState: (patch) =>
       set((s) => ({
         cmeS2pText: patch.s2pText !== undefined ? patch.s2pText : s.cmeS2pText,
         cmeSourceLabel: patch.sourceLabel !== undefined ? patch.sourceLabel : s.cmeSourceLabel,
         cmeResultData: patch.result !== undefined ? patch.result : s.cmeResultData,
+        ...(patch.result !== undefined
+          ? {
+              cmeResultDataOriginSig: patch.result
+                ? computeDesignFingerprint(s.spec, s.activeMatrix)
+                : null,
+            }
+          : {}),
       })),
   }
 }

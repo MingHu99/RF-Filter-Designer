@@ -15,7 +15,12 @@ import {
   buildPlanarOrWaveguideExportPayload,
   isPlanarLpfKind,
 } from '../../lib/payloads/planarAndWaveguidePayload'
-import { type CavityDesignConfig, useFilterStore } from '../../store/useFilterStore'
+import {
+  type CavityDesignConfig,
+  computeDesignFingerprint,
+  isOriginSigFresh,
+  useFilterStore,
+} from '../../store/useFilterStore'
 import type { Filter3DSceneData } from '../Filter3DViewer'
 import type { DfmLintItem } from './DfmLintBar'
 import {
@@ -84,13 +89,16 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     emCalData,
     setEmCalData,
     emSmData,
+    emSmDataOriginSig,
     setEmSmData,
     planarAsmConverged,
+    planarAsmConvergedOriginSig,
     emSceneData,
     setEmSceneData,
     emCncTolData,
     setEmCncTolData,
     emLiveTuneOverrides,
+    emLiveTuneOverridesOriginSig,
     setEmLiveTuneOverrides,
     clearEmLiveTuneOverrides,
     symTuneLock,
@@ -146,13 +154,16 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
       emCalData: s.emCalData,
       setEmCalData: s.setEmCalData,
       emSmData: s.emSmData,
+      emSmDataOriginSig: s.emSmDataOriginSig,
       setEmSmData: s.setEmSmData,
       planarAsmConverged: s.planarAsmConverged,
+      planarAsmConvergedOriginSig: s.planarAsmConvergedOriginSig,
       emSceneData: s.emSceneData,
       setEmSceneData: s.setEmSceneData,
       emCncTolData: s.emCncTolData,
       setEmCncTolData: s.setEmCncTolData,
       emLiveTuneOverrides: s.emLiveTuneOverrides,
+      emLiveTuneOverridesOriginSig: s.emLiveTuneOverridesOriginSig,
       setEmLiveTuneOverrides: s.setEmLiveTuneOverrides,
       clearEmLiveTuneOverrides: s.clearEmLiveTuneOverrides,
       symTuneLock: s.symTuneLock,
@@ -195,7 +206,40 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     (d: CalibrationWizardData | null) => setEmCalData(d as unknown as Record<string, unknown> | null),
     [setEmCalData],
   )
-  const smData = emSmData as SpaceMappingData | null
+  const currentDesignFingerprint = useMemo(
+    () => computeDesignFingerprint(spec, activeMatrix),
+    [spec, activeMatrix],
+  )
+  const freshEmSmData = useMemo(
+    () =>
+      isOriginSigFresh(emSmDataOriginSig, currentDesignFingerprint) ? emSmData : null,
+    [emSmData, emSmDataOriginSig, currentDesignFingerprint],
+  )
+  const freshPlanarAsmConverged = useMemo(
+    () =>
+      isOriginSigFresh(planarAsmConvergedOriginSig, currentDesignFingerprint)
+        ? planarAsmConverged
+        : null,
+    [planarAsmConverged, planarAsmConvergedOriginSig, currentDesignFingerprint],
+  )
+  const freshEmLiveTuneOverrides = useMemo(
+    () =>
+      isOriginSigFresh(emLiveTuneOverridesOriginSig, currentDesignFingerprint)
+        ? emLiveTuneOverrides
+        : {
+            perScrewDepths: null,
+            perRodLengths: null,
+            perIrisWidths: null,
+            perIrisHeights: null,
+            perIrisThicknesses: null,
+            perIrisScrewDepths: null,
+            overrideTapHeights: null,
+            perCrossPens: null,
+            perCrossWidths: null,
+          },
+    [emLiveTuneOverrides, emLiveTuneOverridesOriginSig, currentDesignFingerprint],
+  )
+  const smData = freshEmSmData as SpaceMappingData | null
   const setSmData = useCallback(
     (d: SpaceMappingData | null) => setEmSmData(d as unknown as Record<string, unknown> | null),
     [setEmSmData],
@@ -231,7 +275,7 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     overrideTapHeights,
     perCrossPens,
     perCrossWidths,
-  } = emLiveTuneOverrides
+  } = freshEmLiveTuneOverrides
   const setPerScrewDepths = (v: number[] | null) => setEmLiveTuneOverrides({ perScrewDepths: v })
   const setPerRodLengths = (v: number[] | null) => setEmLiveTuneOverrides({ perRodLengths: v })
   const setPerIrisWidths = (v: number[] | null) => setEmLiveTuneOverrides({ perIrisWidths: v })
@@ -594,7 +638,7 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
         refMatrix,
         filterKindOverride: filterKind,
         fmt,
-        planarAsmConverged: useFilterStore.getState().planarAsmConverged,
+        planarAsmConverged: freshPlanarAsmConverged,
       }).payload
     },
     [
@@ -612,6 +656,7 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
       overrideTapHeights,
       perCrossPens,
       perCrossWidths,
+      freshPlanarAsmConverged,
     ],
   )
 
@@ -667,7 +712,7 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
       : refMatrix
         ? refMatrix.length - 2
         : spec.order
-    const { hydratedCaches, emSceneData: cachedScene, emSmData: latestSm } = useFilterStore.getState()
+    const { hydratedCaches, emSceneData: cachedScene } = useFilterStore.getState()
     if (
       hydratedCaches.sceneData &&
       cachedScene &&
@@ -677,7 +722,12 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
       return
     }
     const timer = window.setTimeout(() => {
-      const latestDesign = (latestSm as SpaceMappingData | null)?.final_design
+      const latestState = useFilterStore.getState()
+      const latestFp = computeDesignFingerprint(latestState.spec, latestState.activeMatrix)
+      const latestSm = isOriginSigFresh(latestState.emSmDataOriginSig, latestFp)
+        ? (latestState.emSmData as SpaceMappingData | null)
+        : null
+      const latestDesign = latestSm?.final_design
       void refresh3DPreviewRef.current(
         filterKind === 'coaxial_cavity' ? latestDesign : undefined,
         { silent: Boolean(cachedScene) },
@@ -745,7 +795,10 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     tuneDebounceRef.current = window.setTimeout(() => {
       tuneDebounceRef.current = null
       const st = useFilterStore.getState()
-      const latestSm = st.emSmData as SpaceMappingData | null
+      const latestFp = computeDesignFingerprint(st.spec, st.activeMatrix)
+      const latestSm = isOriginSigFresh(st.emSmDataOriginSig, latestFp)
+        ? (st.emSmData as SpaceMappingData | null)
+        : null
       void refresh3DPreviewRef.current(
         st.cavityConfig.filterKind === 'coaxial_cavity' ? latestSm?.final_design : undefined,
         { silent: true },
@@ -1415,7 +1468,7 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
       filterKind === 'coaxial_cavity' ? smData?.final_design : undefined,
       { silent: true },
     )
-  }, [emLiveTuneOverrides, filterKind, smData?.final_design])
+  }, [freshEmLiveTuneOverrides, filterKind, smData?.final_design])
 
   useEffect(() => {
     if (cmeAppliedIndices.length > 0 && (wizardStep === 5 || coTuneSplitOpen)) {
@@ -1611,8 +1664,8 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     effectiveTuningScrewDiameters,
     emChartH,
     emInspW,
-    emLiveTuneOverrides,
-    emSmData,
+    emLiveTuneOverrides: freshEmLiveTuneOverrides,
+    emSmData: freshEmSmData,
     ensureLiveBaselineCaptured,
     err,
     exportAutoAsmReport,

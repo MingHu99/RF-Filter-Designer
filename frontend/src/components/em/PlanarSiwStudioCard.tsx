@@ -19,7 +19,11 @@ import {
   isPlanarLpfKind,
   resolveEffectivePlanarFreqs,
 } from '../../lib/payloads/planarAndWaveguidePayload'
-import { useFilterStore } from '../../store/useFilterStore'
+import {
+  computeDesignFingerprint,
+  isOriginSigFresh,
+  useFilterStore,
+} from '../../store/useFilterStore'
 import type {
   MicrostripFeedMode,
   PcbProcessTier,
@@ -427,7 +431,12 @@ export function PlanarSiwStudioCard({
         spec,
         refMatrix,
         fmt: fmt === 'bom' || fmt === 'bom_csv' ? undefined : fmt,
-        planarAsmConverged: st.planarAsmConverged,
+        planarAsmConverged: isOriginSigFresh(
+          st.planarAsmConvergedOriginSig,
+          computeDesignFingerprint(st.spec, st.activeMatrix),
+        )
+          ? st.planarAsmConverged
+          : null,
       })
       if (fmt === 'bom' || fmt === 'bom_csv') {
         const res = await fetch('/api/v1/em/geometry/bom', {

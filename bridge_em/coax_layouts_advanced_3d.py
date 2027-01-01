@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 from bridge_em.primitives_3d import (
     BoxPrimitive3D,
@@ -1587,6 +1589,58 @@ def _build_cul_de_sac_coaxial_parts(
 
 
 
+@dataclass(frozen=True)
+class CtIrisWidths:
+    requested: tuple[float, ...]
+    effective: tuple[float, ...]
+    upper: tuple[float, ...]
+    minimum: float
+
+    def metadata(self) -> dict[str, object]:
+        clamps = [
+            {"pair": (i + 1, i + 2), "requested_mm": raw, "effective_mm": actual, "max_mm": limit}
+            for i, (raw, actual, limit) in enumerate(zip(self.requested, self.effective, self.upper))
+            if abs(raw - actual) > 1e-8
+        ]
+        return {
+            "iris_widths_mm": self.effective,
+            "requested_iris_widths_mm": self.requested,
+            "iris_width_limits_mm": self.upper,
+            "iris_width_clamps": clamps,
+            "iris_width_clamp_warnings": [
+                (
+                    f"CT iris {c['pair'][0]}-{c['pair'][1]} width clamped from "
+                    f"{c['requested_mm']:.2f} mm to {c['effective_mm']:.2f} mm "
+                    f"(shared-wall max {c['max_mm']:.2f} mm)."
+                )
+                for c in clamps
+            ],
+        }
+
+
+def resolve_ct_iris_widths(
+    cavity_width_mm: float,
+    iris_thickness_mm: float,
+    widths: Sequence[float],
+    apex_entries: Sequence[tuple[int, int]],
+) -> CtIrisWidths:
+    """Each apex consumes half of the shared wall on both incident main links."""
+    w = cavity_width_mm
+    half_wall = 0.5 * (w - iris_thickness_mm)
+    if half_wall <= 0.0:
+        raise ValueError("CT shared wall is too short for the minimum iris width.")
+    minimum = min(0.25 if w < 5.0 else 1.0, max(0.05, 0.9 * half_wall))
+    full = max(minimum, w - (0.15 if w < 5.0 else 0.4))
+    staggered = max(minimum, half_wall - (0.15 if w < 5.0 else 0.35))
+    slots = {i for apex, _ in apex_entries for i in (apex - 1, apex)}
+    upper = tuple(staggered if i in slots else full for i in range(len(widths)))
+    effective = tuple(
+        _clamp(float(raw), minimum, limit) if raw > 1e-6 else 0.0
+        for raw, limit in zip(widths, upper)
+    )
+    return CtIrisWidths(tuple(widths), effective, upper, minimum)
+
+
 def _build_cascaded_triplet_coaxial_parts(
     params: CoaxialCavity3DParams,
     palette: _CoaxialPalette,
@@ -1856,6 +1910,7 @@ def _build_cascaded_triplet_coaxial_parts(
     )
     iw_min = 0.25 if w < 5.0 else 1.0
     iw_margin = 0.15 if w < 5.0 else 0.4
+    ct_widths = resolve_ct_iris_widths(w, t_sep, params.iris_widths_mm, apex_entries)
 
     # 4. Base-Row Vertical X-Septum Walls (c = 0 .. n_base - 2)
     #    Handles both direct sequential links (k, k+1) AND triplet cross-couplings (a, a+2)!
@@ -2012,7 +2067,7 @@ def _build_cascaded_triplet_coaxial_parts(
             )
             continue
 
-        iw = _clamp(raw_iw, iw_min, max(iw_min, w - iw_margin))
+        iw = ct_widths.effective[lo_p] if is_seq else _clamp(raw_iw, iw_min, max(iw_min, w - iw_margin))
         _record_quadrant_wall_opening(
             ct_corners[res_a], centers_xy[res_a][0], centers_xy[res_a][1], "e", cy_base - 0.5 * iw, cy_base + 0.5 * iw
         )
@@ -2067,7 +2122,6 @@ def _build_cascaded_triplet_coaxial_parts(
 
     # 5. Staggered Horizontal Y-Walls connecting each apex cavity (a+1) to its left (a) & right (a+2) base cavities
     l_ov = max(iw_min, 0.5 * (w - t_sep))
-    ct_y_max_w = max(iw_min, l_ov - (0.15 if w < 5.0 else 0.35))
     for apex_res, _c_left, ax0, ax1, cx_a in apex_spans:
         triplet_y_walls = [
             (apex_res - 1, apex_res, ax0, cx_a - 0.5 * t_sep),
@@ -2224,7 +2278,7 @@ def _build_cascaded_triplet_coaxial_parts(
                 )
                 continue
 
-            iw_y = _clamp(raw_iw, iw_min, ct_y_max_w)
+            iw_y = ct_widths.effective[lo_p]
             _record_quadrant_wall_opening(
                 ct_corners[lo_y_cav],
                 centers_xy[lo_y_cav][0],

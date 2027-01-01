@@ -223,6 +223,10 @@ class SynthesizeResponseData(StrictBaseModel):
     matrix: CouplingMatrixResult
     polynomials: PolynomialSummary
     response: FrequencyResponse
+    requested_topology: str | None = None
+    realized_topology: str | None = None
+    target_met: bool = True
+    max_s_error: float | None = None
 
 
 class TopologyTransformRequest(StrictBaseModel):

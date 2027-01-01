@@ -16,7 +16,11 @@ import {
 import { useShallow } from 'zustand/react/shallow'
 import { evaluateMasks, mapNormalizedOmegaToMhz } from '../lib/rfMetrics'
 import { useDialogFocusTrap } from '../lib/useDialogFocusTrap'
-import { useFilterStore, validateSynthSpecPreflight } from '../store/useFilterStore'
+import {
+  isValidTopologyKind,
+  useFilterStore,
+  validateSynthSpecPreflight,
+} from '../store/useFilterStore'
 import type { PrototypeKind, TopologyKind } from '../types/filter'
 import { NumericInput, ScrubNumericField } from './NumericInput'
 import { SpecOrderWizardModal } from './spec/SpecOrderWizardModal'
@@ -25,6 +29,21 @@ import { SplitResizer, useResizablePane } from './ui/SplitResizer'
 export interface SpecPanelProps {
   containerRef?: RefObject<HTMLElement | null>
   rightPaneWidth?: number
+}
+
+function formatTopologyLabel(topology: string): string {
+  switch (topology) {
+    case 'folded':
+      return 'Folded'
+    case 'inline':
+      return 'Inline'
+    case 'extended_box':
+      return 'Ext. Box'
+    case 'cul_de_sac':
+      return 'Cul-de-Sac'
+    default:
+      return topology.toUpperCase()
+  }
 }
 
 /**
@@ -135,6 +154,7 @@ export const SpecPanel = memo(function SpecPanel({
     masks,
     benchmarks,
     diagnostics,
+    topologyMismatch,
     specCollapsed,
     specPeekOpen,
     staleStages,
@@ -161,6 +181,7 @@ export const SpecPanel = memo(function SpecPanel({
       masks: s.masks,
       benchmarks: s.benchmarks,
       diagnostics: s.diagnostics,
+      topologyMismatch: s.topologyMismatch,
       specCollapsed: s.specCollapsed,
       specPeekOpen: s.specPeekOpen,
       staleStages: s.staleStages,
@@ -204,6 +225,7 @@ export const SpecPanel = memo(function SpecPanel({
 
   const masksSectionRef = useRef<HTMLDivElement | null>(null)
   const peekDrawerRef = useRef<HTMLElement | null>(null)
+  const lastAutoSynthKeyRef = useRef<string | null>(null)
   const [newTzReal, setNewTzReal] = useState(0)
   const [newTzImag, setNewTzImag] = useState(1.5)
   const [tzHint, setTzHint] = useState<string | null>(null)
@@ -287,21 +309,28 @@ export const SpecPanel = memo(function SpecPanel({
     [spec, predistortQu],
   )
   useEffect(() => {
-    if (!staleStages.synth) return
+    if (!staleStages.synth) {
+      lastAutoSynthKeyRef.current = null
+      return
+    }
+    if (isSynthesizing) return
     if (spec.topology === 'custom') return
     if (validateSynthSpecPreflight(spec) !== null) return
+    if (lastAutoSynthKeyRef.current === synthAutoSpecKey) return
     const timer = window.setTimeout(() => {
       const latest = useFilterStore.getState()
       if (
+        !latest.isSynthesizing &&
         latest.staleStages.synth &&
         latest.spec.topology !== 'custom' &&
         validateSynthSpecPreflight(latest.spec) === null
       ) {
+        lastAutoSynthKeyRef.current = synthAutoSpecKey
         void latest.synthesize()
       }
     }, 160)
     return () => window.clearTimeout(timer)
-  }, [staleStages.synth, synthAutoSpecKey, spec])
+  }, [staleStages.synth, isSynthesizing, synthAutoSpecKey, spec])
 
   const startEditMask = (
     m: (typeof masks)[number],
@@ -428,6 +457,21 @@ export const SpecPanel = memo(function SpecPanel({
     preflightViolation && preflightViolation.code !== 'tz_exceeds_order'
       ? preflightViolation
       : null
+  const topoFallbackRequested = topologyMismatch?.requestedTopology ?? spec.topology
+  const topoFallbackRealized = topologyMismatch?.realizedTopology ?? ''
+  const topoFallbackIsMismatch =
+    Boolean(topologyMismatch) &&
+    topoFallbackRealized.length > 0 &&
+    topoFallbackRealized !== topoFallbackRequested
+  const topoFallbackMessage = topologyMismatch
+    ? topoFallbackIsMismatch
+      ? `目标 ${formatTopologyLabel(topoFallbackRequested)} 未实现，已回退 ${formatTopologyLabel(topoFallbackRealized)}`
+      : `目标 ${formatTopologyLabel(topoFallbackRequested)} 约束未满足${
+          topologyMismatch.targetMet === false ? '（target_met=false）' : ''
+        }`
+    : null
+  const canAdoptRealizedTopology =
+    isValidTopologyKind(topoFallbackRealized) && topoFallbackRealized !== spec.topology
   // Exact geometric bandpass edges: f_high - f_low = BW and f_high * f_low = f0^2
   const halfBw = spec.bandwidth_mhz / 2
   const fGeoCenter = Math.sqrt(spec.center_freq_mhz * spec.center_freq_mhz + halfBw * halfBw)
@@ -446,12 +490,33 @@ export const SpecPanel = memo(function SpecPanel({
       {/* 30px V4 Panel Header (.rf-pnh) */}
       <div className="rf-pnh gap-1">
         <b className="shrink-0">设计指标</b>
-        <span
-          className={`rf-tag shrink-0 ${isDirtySynth ? 'am' : 'em'}`}
-          title={isDirtySynth ? (staleStages.synth ?? '设计指标已变更，请重新综合') : '当前矩阵与指标同步'}
-        >
-          {isDirtySynth ? '待重算' : '✓ 已综合'}
-        </span>
+        {topologyMismatch && topoFallbackIsMismatch ? (
+          <span
+            className="rf-tag shrink-0 warn"
+            title={`${topoFallbackMessage ?? ''}${
+              topologyMismatch.warnings.length > 0
+                ? ` · ${topologyMismatch.warnings.join('；')}`
+                : ''
+            }`}
+          >
+            ⚠ {formatTopologyLabel(topoFallbackRequested)}→{formatTopologyLabel(topoFallbackRealized)} 回退
+          </span>
+        ) : topologyMismatch ? (
+          <span className="rf-tag shrink-0 warn" title={topoFallbackMessage ?? ''}>
+            ⚠ 未达目标
+          </span>
+        ) : (
+          <span
+            className={`rf-tag shrink-0 ${isDirtySynth ? 'am' : 'em'}`}
+            title={
+              isDirtySynth
+                ? (staleStages.synth ?? '设计指标已变更，请重新综合')
+                : '当前矩阵与指标同步'
+            }
+          >
+            {isDirtySynth ? '待重算' : '✓ 已综合'}
+          </span>
+        )}
         <div className="flex-1 min-w-0" />
         {isDirtySynth && (
           <button
@@ -503,6 +568,84 @@ export const SpecPanel = memo(function SpecPanel({
           </button>
         )}
       </div>
+
+      {/* Prominent topology fallback / target-not-met alert: never show a green "synthesized" badge on fallback */}
+      {topologyMismatch && topoFallbackMessage && (
+        <div
+          role="alert"
+          className="shrink-0 px-2 py-1.5 space-y-1 text-[10.5px]"
+          style={{
+            borderBottom: '1px solid var(--wa-l)',
+            background: 'var(--wa-s)',
+            color: 'var(--wa-tx)',
+          }}
+        >
+          <div className="flex items-start gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--wa)' }} />
+            <div className="flex-1 min-w-0 space-y-0.5">
+              <div className="font-semibold break-words">{topoFallbackMessage}</div>
+              {typeof topologyMismatch.maxSError === 'number' && (
+                <div className="rf-mono text-[10px]" style={{ color: 'var(--t2)' }}>
+                  max |ΔS| = {topologyMismatch.maxSError.toExponential(2)}
+                </div>
+              )}
+              {topologyMismatch.warnings.length > 0 && (
+                <div className="space-y-0.5" style={{ color: 'var(--t1)' }}>
+                  {topologyMismatch.warnings.map((w, idx) => (
+                    <div key={idx} className="break-words">
+                      ⚠ {w}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {diagnostics && diagnostics.warnings.length > 0 && topologyMismatch.warnings.length === 0 && (
+                <div className="space-y-0.5" style={{ color: 'var(--t1)' }}>
+                  {diagnostics.warnings.map((w, idx) => (
+                    <div key={`diag-${idx}`} className="break-words">
+                      ⚠ {w}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {topologyMismatch.source === 'synthesis' &&
+              preflightViolation?.actions?.map((action) => (
+                <button
+                  key={action.id}
+                  type="button"
+                  onClick={() => setSpec(action.patch)}
+                  className="rf-btn sm warn"
+                >
+                  {action.label}
+                </button>
+              ))}
+            {canAdoptRealizedTopology && (
+              <button
+                type="button"
+                onClick={() =>
+                  setSpec({ topology: topoFallbackRealized as TopologyKind })
+                }
+                className="rf-btn sm acc"
+                title={`将设计目标拓扑改为实际实现的 ${topoFallbackRealized.toUpperCase()} 并重新综合`}
+              >
+                采用实际拓扑 {formatTopologyLabel(topoFallbackRealized)}
+              </button>
+            )}
+            {isValidTopologyKind(topoFallbackRequested) &&
+              topoFallbackRequested !== spec.topology && (
+                <button
+                  type="button"
+                  onClick={() => setSpec({ topology: topoFallbackRequested })}
+                  className="rf-btn sm ghost"
+                >
+                  切回目标 {formatTopologyLabel(topoFallbackRequested)}
+                </button>
+              )}
+          </div>
+        </div>
+      )}
 
       {/* Always-Visible Global Synthesis Errors & Warnings (outside collapsible accordions) */}
       {(error || (diagnostics && diagnostics.warnings.length > 0)) && (
@@ -730,22 +873,38 @@ export const SpecPanel = memo(function SpecPanel({
                     <span>{topoConstraint.message}</span>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    {topoConstraint.suggestedOrder !== undefined && (
-                      <button
-                        type="button"
-                        onClick={() => setSpec({ order: topoConstraint.suggestedOrder })}
-                        className="rf-btn sm warn"
-                      >
-                        升至 N={topoConstraint.suggestedOrder}
-                      </button>
+                    {topoConstraint.actions && topoConstraint.actions.length > 0 ? (
+                      topoConstraint.actions.map((action) => (
+                        <button
+                          key={action.id}
+                          type="button"
+                          onClick={() => setSpec(action.patch)}
+                          className="rf-btn sm warn"
+                          title={JSON.stringify(action.patch)}
+                        >
+                          {action.label}
+                        </button>
+                      ))
+                    ) : (
+                      <>
+                        {topoConstraint.suggestedOrder !== undefined && (
+                          <button
+                            type="button"
+                            onClick={() => setSpec({ order: topoConstraint.suggestedOrder })}
+                            className="rf-btn sm warn"
+                          >
+                            升至 N={topoConstraint.suggestedOrder}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSpec({ topology: 'folded' })}
+                          className="rf-btn sm ghost"
+                        >
+                          切换 Folded
+                        </button>
+                      </>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => setSpec({ topology: 'folded' })}
-                      className="rf-btn sm ghost"
-                    >
-                      切换 Folded
-                    </button>
                   </div>
                 </div>
               )}

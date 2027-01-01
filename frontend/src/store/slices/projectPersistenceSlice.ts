@@ -29,6 +29,11 @@ import {
   validateProjectFile,
 } from '../projectValidation'
 import {
+  EMPTY_DISMISSED_STALE_STAGES,
+  computeDesignFingerprint,
+  selectFreshDesignData,
+} from '../filterStore/helpers'
+import {
   type ActivePlotTab,
   type BenchSignalSource,
   type FilterWorkbenchState,
@@ -105,6 +110,7 @@ export function createProjectPersistenceSlice(
           .replace(/^_+|_+$/g, '')
           .slice(0, 64) ||
         'rf_filter_project'
+      const freshDesign = selectFreshDesignData(s)
       const bundle = {
         schema_version: 5 as const,
         project_id: slugBase,
@@ -128,7 +134,7 @@ export function createProjectPersistenceSlice(
           em_wizard_step: s.emWizardStep,
           em_target_rl: s.emTargetRl,
           em_max_iters: s.emMaxIters,
-          em_live_tune_overrides: s.emLiveTuneOverrides,
+          em_live_tune_overrides: freshDesign.emLiveTuneOverrides,
           sym_tune_lock: s.symTuneLock,
           hfss_half_symmetry: s.hfssHalfSymmetry,
           tuning_timeline: s.tuningTimeline,
@@ -150,18 +156,23 @@ export function createProjectPersistenceSlice(
           em_unit_sim: s.emUnitSim,
           em_tap_sweep: s.emTapSweep,
           em_calibration: s.emCalData,
-          em_space_mapping: s.emSmData,
+          em_space_mapping: freshDesign.emSmData,
+          em_space_mapping_origin_sig: s.emSmDataOriginSig,
           coax_auto_asm_summary: s.coaxAutoAsmSummary as unknown as Record<string, unknown> | null,
-          planar_asm_converged: s.planarAsmConverged as unknown as Record<string, unknown> | null,
+          planar_asm_converged: freshDesign.planarAsmConverged as unknown as Record<string, unknown> | null,
+          planar_asm_converged_origin_sig: s.planarAsmConvergedOriginSig,
+          em_live_tune_overrides_origin_sig: s.emLiveTuneOverridesOriginSig,
           // Omit raw 3D mesh triangle arrays (300KB-2MB) from saved project files:
           // geometry is deterministically rebuilt from cavity_config in ~15 ms on demand.
           em_scene_data: null,
           em_cnc_tol: s.emCncTolData,
           wave3_family_data: s.wave3FamilyData,
-          cat_session: s.catSessionData,
+          cat_session: freshDesign.catSessionData,
+          cat_session_origin_sig: s.catSessionDataOriginSig,
           cme_s2p_text: s.cmeS2pText || null,
           cme_source_label: s.cmeSourceLabel || null,
-          cme_result: s.cmeResultData,
+          cme_result: freshDesign.cmeResultData,
+          cme_result_origin_sig: s.cmeResultDataOriginSig,
           cme_applied_indices: s.cmeAppliedIndices,
           cme_recommended_depths: s.cmeRecommendedDepths,
         },
@@ -255,8 +266,9 @@ export function createProjectPersistenceSlice(
       }
     },
 
-    exportProjectJson: () => {
+  exportProjectJson: () => {
       const s = get()
+      const freshDesign = selectFreshDesignData(s)
       const dataBundle = {
         synthesized_baseline: s.synthesizedBaseline,
         golden_result: s.goldenResult,
@@ -270,47 +282,55 @@ export function createProjectPersistenceSlice(
         em_unit_sim: s.emUnitSim,
         em_tap_sweep: s.emTapSweep,
         em_calibration: s.emCalData,
-        em_space_mapping: s.emSmData,
+        em_space_mapping: freshDesign.emSmData,
+        em_space_mapping_origin_sig: s.emSmDataOriginSig,
         coax_auto_asm_summary: s.coaxAutoAsmSummary as unknown as Record<string, unknown> | null,
-        planar_asm_converged: s.planarAsmConverged as unknown as Record<string, unknown> | null,
+        planar_asm_converged: freshDesign.planarAsmConverged as unknown as Record<string, unknown> | null,
+        planar_asm_converged_origin_sig: s.planarAsmConvergedOriginSig,
+        em_live_tune_overrides_origin_sig: s.emLiveTuneOverridesOriginSig,
         // Omit raw 3D mesh triangle arrays from exported .rfproj.json (re-hydrated on open).
         em_scene_data: null,
         em_cnc_tol: s.emCncTolData,
         wave3_family_data: s.wave3FamilyData,
-        cat_session: s.catSessionData,
+        cat_session: freshDesign.catSessionData,
+        cat_session_origin_sig: s.catSessionDataOriginSig,
         cme_s2p_text: s.cmeS2pText || null,
         cme_source_label: s.cmeSourceLabel || null,
-        cme_result: s.cmeResultData,
+        cme_result: freshDesign.cmeResultData,
+        cme_result_origin_sig: s.cmeResultDataOriginSig,
         cme_applied_indices: s.cmeAppliedIndices,
         cme_recommended_depths: s.cmeRecommendedDepths,
       }
       const overridesClone = {
-        perScrewDepths: s.emLiveTuneOverrides.perScrewDepths
-          ? [...s.emLiveTuneOverrides.perScrewDepths]
+        perScrewDepths: freshDesign.emLiveTuneOverrides.perScrewDepths
+          ? [...freshDesign.emLiveTuneOverrides.perScrewDepths]
           : null,
-        perRodLengths: s.emLiveTuneOverrides.perRodLengths
-          ? [...s.emLiveTuneOverrides.perRodLengths]
+        perRodLengths: freshDesign.emLiveTuneOverrides.perRodLengths
+          ? [...freshDesign.emLiveTuneOverrides.perRodLengths]
           : null,
-        perIrisWidths: s.emLiveTuneOverrides.perIrisWidths
-          ? [...s.emLiveTuneOverrides.perIrisWidths]
+        perIrisWidths: freshDesign.emLiveTuneOverrides.perIrisWidths
+          ? [...freshDesign.emLiveTuneOverrides.perIrisWidths]
           : null,
-        perIrisHeights: s.emLiveTuneOverrides.perIrisHeights
-          ? [...s.emLiveTuneOverrides.perIrisHeights]
+        perIrisHeights: freshDesign.emLiveTuneOverrides.perIrisHeights
+          ? [...freshDesign.emLiveTuneOverrides.perIrisHeights]
           : null,
-        perIrisThicknesses: s.emLiveTuneOverrides.perIrisThicknesses
-          ? [...s.emLiveTuneOverrides.perIrisThicknesses]
+        perIrisThicknesses: freshDesign.emLiveTuneOverrides.perIrisThicknesses
+          ? [...freshDesign.emLiveTuneOverrides.perIrisThicknesses]
           : null,
-        perIrisScrewDepths: s.emLiveTuneOverrides.perIrisScrewDepths
-          ? [...s.emLiveTuneOverrides.perIrisScrewDepths]
+        perIrisScrewDepths: freshDesign.emLiveTuneOverrides.perIrisScrewDepths
+          ? [...freshDesign.emLiveTuneOverrides.perIrisScrewDepths]
           : null,
-        overrideTapHeights: s.emLiveTuneOverrides.overrideTapHeights
-          ? [s.emLiveTuneOverrides.overrideTapHeights[0], s.emLiveTuneOverrides.overrideTapHeights[1]]
+        overrideTapHeights: freshDesign.emLiveTuneOverrides.overrideTapHeights
+          ? [
+              freshDesign.emLiveTuneOverrides.overrideTapHeights[0],
+              freshDesign.emLiveTuneOverrides.overrideTapHeights[1],
+            ]
           : null,
-        perCrossPens: s.emLiveTuneOverrides.perCrossPens
-          ? { ...s.emLiveTuneOverrides.perCrossPens }
+        perCrossPens: freshDesign.emLiveTuneOverrides.perCrossPens
+          ? { ...freshDesign.emLiveTuneOverrides.perCrossPens }
           : null,
-        perCrossWidths: s.emLiveTuneOverrides.perCrossWidths
-          ? { ...s.emLiveTuneOverrides.perCrossWidths }
+        perCrossWidths: freshDesign.emLiveTuneOverrides.perCrossWidths
+          ? { ...freshDesign.emLiveTuneOverrides.perCrossWidths }
           : null,
       } as ProjectFile['em_live_tune_overrides']
       const exportActiveMatrix =
@@ -381,8 +401,10 @@ export function createProjectPersistenceSlice(
               cme_s2p_text: saved?.cme_s2p_text,
               cme_source_label: saved?.cme_source_label,
               cat_session: saved?.cat_session,
+              cat_session_origin_sig: saved?.cat_session_origin_sig,
               wave3_family_data: saved?.wave3_family_data,
               cme_result: saved?.cme_result,
+              cme_result_origin_sig: saved?.cme_result_origin_sig,
             }
           : saved
         const rawCav = (parsed.cavity_config ?? {}) as Record<string, unknown>
@@ -619,8 +641,22 @@ export function createProjectPersistenceSlice(
           clearPendingHttpSim()
           const mat = parsed.active_matrix ? cloneMatrix(parsed.active_matrix) : null
           const golden = cached.golden_result ?? null
+          const restoredSpec: FilterSpec = { ...DEFAULT_SPEC, ...parsed.spec }
+          const restoredFingerprint = computeDesignFingerprint(
+            restoredSpec,
+            mat ?? golden?.matrix ?? null,
+          )
+          const bindOriginSig = (
+            stored: string | null | undefined,
+            hasData: boolean,
+          ): string | null => {
+            if (!hasData || parsed.synthesis_stale) return null
+            if (typeof stored === 'string' && stored.length > 0) return stored
+            if (stored === undefined) return restoredFingerprint
+            return null
+          }
           set((s) => ({
-            spec: { ...DEFAULT_SPEC, ...parsed.spec },
+            spec: restoredSpec,
             spanFactor: parsed.span_factor ?? s.spanFactor,
             numPoints: parsed.num_points ?? s.numPoints,
             masks: parsed.masks,
@@ -665,13 +701,25 @@ export function createProjectPersistenceSlice(
             emTapSweep: cached.em_tap_sweep ?? null,
             emCalData: cached.em_calibration ?? null,
             emSmData: cached.em_space_mapping ?? null,
+            emSmDataOriginSig: bindOriginSig(
+              cached.em_space_mapping_origin_sig,
+              Boolean(cached.em_space_mapping),
+            ),
             coaxAutoAsmSummary:
               (cached.coax_auto_asm_summary as FilterWorkbenchState['coaxAutoAsmSummary']) ?? null,
             planarAsmConverged: (cached.planar_asm_converged as FilterWorkbenchState['planarAsmConverged']) ?? null,
+            planarAsmConvergedOriginSig: bindOriginSig(
+              cached.planar_asm_converged_origin_sig,
+              Boolean(cached.planar_asm_converged),
+            ),
             emSceneData: sceneCacheFresh ? (cached.em_scene_data ?? null) : null,
             emCncTolData: cached.em_cnc_tol ?? null,
             wave3FamilyData: sanitizeWave3FamilyData(cached.wave3_family_data),
             catSessionData: cached.cat_session ?? null,
+            catSessionDataOriginSig: bindOriginSig(
+              cached.cat_session_origin_sig,
+              Boolean(cached.cat_session),
+            ),
             catSessionBadge:
               cached.cat_session && typeof cached.cat_session.session_id === 'string'
                 ? {
@@ -685,8 +733,16 @@ export function createProjectPersistenceSlice(
             cmeSourceLabel:
               cached.cme_source_label ?? (cached.cme_s2p_text ? '工程已保存 .s2p' : '未加载 .s2p'),
             cmeResultData: cached.cme_result ?? null,
+            cmeResultDataOriginSig: bindOriginSig(
+              cached.cme_result_origin_sig,
+              Boolean(cached.cme_result),
+            ),
             currentProjectId: parsed.project_id ?? null,
             emLiveTuneOverrides: restoredOverrides,
+            emLiveTuneOverridesOriginSig: bindOriginSig(
+              cached.em_live_tune_overrides_origin_sig,
+              true,
+            ),
             symTuneLock: parsed.sym_tune_lock ?? s.symTuneLock,
             hfssHalfSymmetry: parsed.hfss_half_symmetry ?? s.hfssHalfSymmetry,
             cmeAppliedIndices: Array.isArray(cached.cme_applied_indices)
@@ -707,6 +763,8 @@ export function createProjectPersistenceSlice(
             staleStages: parsed.synthesis_stale
               ? { ...EMPTY_STALE_STAGES, synth: '工程保存时指标已更改，请重新综合', em: '待重新综合' }
               : { ...EMPTY_STALE_STAGES },
+            dismissedStaleStages: { ...EMPTY_DISMISSED_STALE_STAGES },
+            topologyMismatch: null,
             pendingHfssAction: null,
             pendingExportAction: null,
             specCollapsed: s.specModeByStage[restoredStage ?? s.activeStage] === 'rail',
@@ -792,20 +850,25 @@ export function createProjectPersistenceSlice(
           emTapSweep: null,
           emCalData: null,
           emSmData: cached?.em_space_mapping ?? null,
+          emSmDataOriginSig: null,
           coaxAutoAsmSummary:
             (cached?.coax_auto_asm_summary as FilterWorkbenchState['coaxAutoAsmSummary']) ?? null,
           planarAsmConverged: (cached?.planar_asm_converged as FilterWorkbenchState['planarAsmConverged']) ?? null,
+          planarAsmConvergedOriginSig: null,
           isSynthesizing: false,
           emSceneData: null,
           emCncTolData: null,
           wave3FamilyData: sanitizeWave3FamilyData(cached?.wave3_family_data),
           catSessionData: null,
+          catSessionDataOriginSig: null,
           catSessionBadge: null,
           cmeS2pText: cached?.cme_s2p_text ?? '',
           cmeSourceLabel: cached?.cme_source_label ?? '未加载 .s2p',
           cmeResultData: null,
+          cmeResultDataOriginSig: null,
           currentProjectId: parsed.project_id ?? null,
           emLiveTuneOverrides: restoredOverrides,
+          emLiveTuneOverridesOriginSig: null,
           symTuneLock: parsed.sym_tune_lock ?? s.symTuneLock,
           hfssHalfSymmetry: parsed.hfss_half_symmetry ?? s.hfssHalfSymmetry,
           cmeAppliedIndices: restoredCmeApplied,
@@ -815,6 +878,8 @@ export function createProjectPersistenceSlice(
           activeTimelineId: restoredActiveTimelineId,
           coTuneSplitOpen: false,
           staleStages: { ...EMPTY_STALE_STAGES },
+          dismissedStaleStages: { ...EMPTY_DISMISSED_STALE_STAGES },
+          topologyMismatch: null,
           pendingHfssAction: null,
           pendingExportAction: null,
           specCollapsed: s.specModeByStage[restoredStage ?? s.activeStage] === 'rail',
@@ -844,8 +909,11 @@ export function createProjectPersistenceSlice(
               history: hist,
               historyIndex: hist.length - 1,
               emSmData: cached?.em_space_mapping ?? null,
+              emSmDataOriginSig: null,
               planarAsmConverged: restoredPlanarConv,
+              planarAsmConvergedOriginSig: null,
               emLiveTuneOverrides: restoredOverrides,
+              emLiveTuneOverridesOriginSig: null,
               cmeAppliedIndices: restoredCmeApplied,
               cmeRecommendedDepths: restoredCmeDepths,
               tuningTimeline: restoredTimeline,
@@ -857,8 +925,11 @@ export function createProjectPersistenceSlice(
         } else {
           set((s) => ({
             emSmData: cached?.em_space_mapping ?? null,
+            emSmDataOriginSig: null,
             planarAsmConverged: restoredPlanarConv,
+            planarAsmConvergedOriginSig: null,
             emLiveTuneOverrides: restoredOverrides,
+            emLiveTuneOverridesOriginSig: null,
             cmeAppliedIndices: restoredCmeApplied,
             cmeRecommendedDepths: restoredCmeDepths,
             tuningTimeline: restoredTimeline,

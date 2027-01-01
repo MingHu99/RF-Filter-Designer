@@ -200,7 +200,8 @@ export function PlanarTrimRevisionCard() {
           center_freq_mhz: spec.center_freq_mhz,
           bandwidth_mhz: spec.bandwidth_mhz,
           order: spec.order,
-          target_topology: spec.topology,
+          target_topology:
+            useFilterStore.getState().goldenResult?.topology ?? spec.topology,
           target_matrix: targetMat,
           allow_io_dispersion: allowIoDispersion,
         },

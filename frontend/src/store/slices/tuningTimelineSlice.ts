@@ -8,6 +8,7 @@ import {
   computeSingleCavityClearance,
 } from '../../lib/cavityTelemetry'
 import type { TuningRoundSnapshot } from '../cavityInvariants'
+import { computeDesignFingerprint } from '../filterStore/helpers'
 import { trimTimelineWithPins } from '../projectValidation'
 import type {
   ActivePlotTab,
@@ -30,6 +31,7 @@ export function createTuningTimelineSlice(
   | 'clearTuningTimeline'
   | 'markDownstreamStale'
   | 'clearStageStale'
+  | 'dismissStageStale'
   | 'setHfssDrawerOpen'
   | 'setHfssPillStatus'
   | 'clearPendingHfssAction'
@@ -169,11 +171,18 @@ export function createTuningTimelineSlice(
       }
       set({
         cavityConfig: nextCavityConfig,
+        emLiveTuneOverridesOriginSig: computeDesignFingerprint(s.spec, s.activeMatrix),
         staleStages: {
           ...s.staleStages,
           hfss: '已回退调谐轮次，请重新同步全波仿真',
           debug: '已回退调谐轮次，请重新核对实测诊断',
           analysis: '已回退调谐轮次，请重新核对可靠性分析',
+        },
+        dismissedStaleStages: {
+          ...s.dismissedStaleStages,
+          hfss: false,
+          debug: false,
+          analysis: false,
         },
         emLiveTuneOverrides: {
           perScrewDepths: [...found.screwDepths],
@@ -241,23 +250,48 @@ export function createTuningTimelineSlice(
     markDownstreamStale: (fromStage, reason) =>
       set((s) => {
         const next = { ...s.staleStages }
+        const nextDismissed = { ...s.dismissedStaleStages }
         if (fromStage === 'synth') {
           next.em = reason
           next.hfss = reason
           next.debug = reason
           next.analysis = reason
+          nextDismissed.em = false
+          nextDismissed.hfss = false
+          nextDismissed.debug = false
+          nextDismissed.analysis = false
         } else if (fromStage === 'em') {
           next.hfss = reason
           next.debug = reason
           next.analysis = reason
+          nextDismissed.hfss = false
+          nextDismissed.debug = false
+          nextDismissed.analysis = false
         } else if (fromStage === 'hfss') {
           next.debug = reason
+          nextDismissed.debug = false
         }
-        return { staleStages: next }
+        return { staleStages: next, dismissedStaleStages: nextDismissed }
       }),
 
     clearStageStale: (stage) =>
-      set((s) => (s.staleStages[stage] ? { staleStages: { ...s.staleStages, [stage]: null } } : {})),
+      set((s) =>
+        s.staleStages[stage] || s.dismissedStaleStages[stage]
+          ? {
+              staleStages: { ...s.staleStages, [stage]: null },
+              dismissedStaleStages: { ...s.dismissedStaleStages, [stage]: false },
+            }
+          : {},
+      ),
+
+    dismissStageStale: (stage) =>
+      set((s) =>
+        s.staleStages[stage]
+          ? {
+              dismissedStaleStages: { ...s.dismissedStaleStages, [stage]: true },
+            }
+          : {},
+      ),
 
     setHfssDrawerOpen: (open) => set({ hfssDrawerOpen: open }),
     setHfssPillStatus: (status) => set({ hfssPillStatus: status }),
@@ -362,6 +396,7 @@ export function createTuningTimelineSlice(
       if (!Number.isFinite(minClearanceMm)) minClearanceMm = 0
 
       set((prev) => ({
+        emLiveTuneOverridesOriginSig: computeDesignFingerprint(prev.spec, prev.activeMatrix),
         emLiveTuneOverrides: {
           ...prev.emLiveTuneOverrides,
           perScrewDepths: nextDepths,
@@ -379,6 +414,12 @@ export function createTuningTimelineSlice(
           em: null,
           hfss: opts.postAction === 'apply_only' ? '螺钉已更新，待同步 HFSS' : null,
           debug: '螺钉已更新，待重新求解 S2P',
+        },
+        dismissedStaleStages: {
+          ...prev.dismissedStaleStages,
+          em: false,
+          hfss: false,
+          debug: false,
         },
         pendingHfssAction:
           opts.postAction === 'sync_hfss'

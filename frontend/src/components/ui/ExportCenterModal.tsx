@@ -29,7 +29,12 @@ import {
 import { computeMatrixSignature, computePlanarConfigSignature, matchesPlanarConverged } from '../../lib/requestEpoch'
 import { computeLiveKpis } from '../../lib/rfMetrics'
 import { useDialogFocusTrap } from '../../lib/useDialogFocusTrap'
-import { type CavityMetalMaterial, currentExportMatrix, useFilterStore } from '../../store/useFilterStore'
+import {
+  type CavityMetalMaterial,
+  currentExportMatrix,
+  selectFreshDesignData,
+  useFilterStore,
+} from '../../store/useFilterStore'
 import { METAL_BY_ID, formatDualMaterialLabel } from '../em/MaterialDualSwatch'
 import type { SpaceMappingIter } from '../em/emTypes'
 import { computeCoaxSpecSig } from '../em/useEmHfssAndExportActions'
@@ -177,18 +182,24 @@ export function ExportCenterModal() {
     polynomials,
     masks,
     activeMatrix,
+    goldenTopology,
     cavityConfig,
     emSmData,
+    emSmDataOriginSig,
     planarAsmConverged,
+    planarAsmConvergedOriginSig,
     coaxAutoAsmSummary,
     wave3FamilyData,
     emLiveTuneOverrides,
+    emLiveTuneOverridesOriginSig,
     staleSynthReason,
     powerHandling,
     thermalDrift,
     monteCarlo,
     cmeResultData,
+    cmeResultDataOriginSig,
     catSessionData,
+    catSessionDataOriginSig,
     synthesize,
     exportTouchstone,
     exportProjectJson,
@@ -205,18 +216,24 @@ export function ExportCenterModal() {
       polynomials: s.polynomials,
       masks: s.masks,
       activeMatrix: currentExportMatrix(s),
+      goldenTopology: s.goldenResult?.topology ?? null,
       cavityConfig: s.cavityConfig,
-      emSmData: s.staleStages.em ? null : s.emSmData,
+      emSmData: s.emSmData,
+      emSmDataOriginSig: s.emSmDataOriginSig,
       planarAsmConverged: s.planarAsmConverged,
+      planarAsmConvergedOriginSig: s.planarAsmConvergedOriginSig,
       coaxAutoAsmSummary: s.coaxAutoAsmSummary,
       wave3FamilyData: s.wave3FamilyData,
       emLiveTuneOverrides: s.emLiveTuneOverrides,
+      emLiveTuneOverridesOriginSig: s.emLiveTuneOverridesOriginSig,
       staleSynthReason: s.staleStages.synth,
       powerHandling: s.powerHandling,
       thermalDrift: s.thermalDrift,
       monteCarlo: s.monteCarlo,
       cmeResultData: s.cmeResultData,
+      cmeResultDataOriginSig: s.cmeResultDataOriginSig,
       catSessionData: s.catSessionData,
+      catSessionDataOriginSig: s.catSessionDataOriginSig,
       synthesize: s.synthesize,
       exportTouchstone: s.exportTouchstone,
       exportProjectJson: s.exportProjectJson,
@@ -237,6 +254,44 @@ export function ExportCenterModal() {
   const [diagBusy, setDiagBusy] = useState(false)
   const [gerberBusy, setGerberBusy] = useState(false)
   const [touchstoneBusy, setTouchstoneBusy] = useState(false)
+  const [confirmDraftPack, setConfirmDraftPack] = useState(false)
+
+  const freshDesignData = useMemo(
+    () =>
+      selectFreshDesignData({
+        spec,
+        activeMatrix,
+        emSmData,
+        emSmDataOriginSig,
+        planarAsmConverged,
+        planarAsmConvergedOriginSig,
+        emLiveTuneOverrides,
+        emLiveTuneOverridesOriginSig,
+        cmeResultData,
+        cmeResultDataOriginSig,
+        catSessionData,
+        catSessionDataOriginSig,
+      }),
+    [
+      spec,
+      activeMatrix,
+      emSmData,
+      emSmDataOriginSig,
+      planarAsmConverged,
+      planarAsmConvergedOriginSig,
+      emLiveTuneOverrides,
+      emLiveTuneOverridesOriginSig,
+      cmeResultData,
+      cmeResultDataOriginSig,
+      catSessionData,
+      catSessionDataOriginSig,
+    ],
+  )
+  const freshEmSmData = freshDesignData.emSmData
+  const freshPlanarAsmConverged = freshDesignData.planarAsmConverged
+  const freshEmLiveTuneOverrides = freshDesignData.emLiveTuneOverrides
+  const freshCmeResultData = freshDesignData.cmeResultData
+  const freshCatSessionData = freshDesignData.catSessionData
 
   useEffect(() => {
     mountedRef.current = true
@@ -255,6 +310,7 @@ export function ExportCenterModal() {
       setDiagBusy(false)
       setGerberBusy(false)
       setTouchstoneBusy(false)
+      setConfirmDraftPack(false)
     }
   }, [open])
 
@@ -273,14 +329,23 @@ export function ExportCenterModal() {
         cavityConfig,
         spec,
         refMatrix: activeMatrix,
-        overrideDesign: emSmData?.final_design as SpaceMappingIter['design'] | undefined,
-        liveOverrides: emLiveTuneOverrides,
+        overrideDesign: freshEmSmData?.final_design as SpaceMappingIter['design'] | undefined,
+        liveOverrides: freshEmLiveTuneOverrides,
       })
     }
     return buildPlanarOrWaveguideExportPayload({
-      cavityConfig, spec, refMatrix: activeMatrix, planarAsmConverged,
+      cavityConfig, spec, refMatrix: activeMatrix, planarAsmConverged: freshPlanarAsmConverged,
     }).payload
-  }, [open, circular, cavityConfig, spec, activeMatrix, emSmData, emLiveTuneOverrides, planarAsmConverged])
+  }, [
+    open,
+    circular,
+    cavityConfig,
+    spec,
+    activeMatrix,
+    freshEmSmData,
+    freshEmLiveTuneOverrides,
+    freshPlanarAsmConverged,
+  ])
 
   const [preview, setPreview] = useState<{
     source: typeof geometry
@@ -320,7 +385,12 @@ export function ExportCenterModal() {
     const effPlanarFreqs = resolveEffectivePlanarFreqs(spec, cavityConfig.filterKind)
     const canonicalCoax = family === 'coaxial_cavity' ? geometry : null
 
-    const clrSummary = computeCavityClearances(cavityConfig, emSmData, emLiveTuneOverrides, order)
+    const clrSummary = computeCavityClearances(
+      cavityConfig,
+      freshEmSmData,
+      freshEmLiveTuneOverrides,
+      order,
+    )
     const cavW = Number(canonicalCoax?.cavity_width_mm ?? Math.max(4.0, cavityConfig.cavityWidthMm))
     const cavH = Number(canonicalCoax?.cavity_height_mm ?? clrSummary.cavH)
     const rodDia = Number(
@@ -340,7 +410,7 @@ export function ExportCenterModal() {
       cavityConfig.postCrossSection === 'circular'
     const clrOk = cavityConfig.postStyle === 'hollow_post' ? minClr >= 0.2 : minClr >= 0.7
     const maskOk = kpis.maskEval?.overall === 'pass'
-    const planarConvMatched = matchesPlanarConverged(planarAsmConverged, {
+    const planarConvMatched = matchesPlanarConverged(freshPlanarAsmConverged, {
       filterKind: cavityConfig.filterKind,
       order,
       centerFreqMhz: effPlanarFreqs.centerFreqMhz,
@@ -350,13 +420,16 @@ export function ExportCenterModal() {
       matrixSig: isLpfKind ? '' : computeMatrixSignature(activeMatrix),
     })
     const smConverged =
-      (family === 'coaxial_cavity' && Boolean((emSmData as { converged?: boolean } | null)?.converged)) ||
-      (planarConvMatched && (planarAsmConverged?.status === 'completed' || planarAsmConverged?.status === 'converged'))
+      (family === 'coaxial_cavity' &&
+        Boolean((freshEmSmData as { converged?: boolean } | null)?.converged)) ||
+      (planarConvMatched &&
+        (freshPlanarAsmConverged?.status === 'completed' ||
+          freshPlanarAsmConverged?.status === 'converged'))
 
     const wgSpecs = resolveWaveguideExportSpecs({
       centerFreqMhz: spec.center_freq_mhz,
       material: cavityConfig.material,
-      smConv: planarConvMatched ? planarAsmConverged?.bestPayload ?? null : null,
+      smConv: planarConvMatched ? freshPlanarAsmConverged?.bestPayload ?? null : null,
       emSceneData,
     })
 
@@ -471,7 +544,9 @@ export function ExportCenterModal() {
         : {
             label: '耦合矩阵已综合',
             ok: Boolean(activeMatrix),
-            detail: activeMatrix ? `N=${order} · ${spec.topology.toUpperCase()}` : '尚未综合',
+            detail: activeMatrix
+              ? `N=${order} · ${(goldenTopology ?? spec.topology).toUpperCase()}`
+              : '尚未综合',
           },
       {
         label: '目标指标校验',
@@ -488,9 +563,9 @@ export function ExportCenterModal() {
         ok: smConverged,
         detail: smConverged
           ? planarConvMatched
-            ? `ASM 已收敛 (RL ${planarAsmConverged?.bestRlDb?.toFixed(1) ?? '--'} dB)`
+            ? `ASM 已收敛 (RL ${freshPlanarAsmConverged?.bestRlDb?.toFixed(1) ?? '--'} dB)`
             : '已收敛'
-          : emSmData || planarConvMatched
+          : freshEmSmData || planarConvMatched
             ? '已保存最优尺寸（未完全达标）'
             : '尚未运行 ASM',
       })
@@ -513,12 +588,13 @@ export function ExportCenterModal() {
     activeMatrix,
     kpis,
     emSceneData,
-    emSmData,
-    planarAsmConverged,
+    freshEmSmData,
+    freshPlanarAsmConverged,
     geometry,
     circular,
     cavityConfig,
-    emLiveTuneOverrides,
+    freshEmLiveTuneOverrides,
+    goldenTopology,
   ])
 
   const reportReliabilitySummary = useMemo<Record<string, string> | undefined>(() => {
@@ -538,18 +614,20 @@ export function ExportCenterModal() {
 
   const reportBenchSummary = useMemo<Record<string, string> | undefined>(() => {
     const out: Record<string, string> = {}
-    if (cmeResultData && typeof cmeResultData.complex_rmse === 'number') {
-      out['CME 复数拟合 RMSE'] = `${Number(cmeResultData.complex_rmse).toFixed(4)}${cmeResultData.converged ? ' (已收敛)' : ''}`
+    if (freshCmeResultData && typeof freshCmeResultData.complex_rmse === 'number') {
+      out['CME 复数拟合 RMSE'] = `${Number(freshCmeResultData.complex_rmse).toFixed(4)}${freshCmeResultData.converged ? ' (已收敛)' : ''}`
     }
-    if (catSessionData && typeof catSessionData.current_passband_rl_db === 'number') {
-      out['CAT 调谐步数 / 当前 RL'] = `Step ${Number(catSessionData.step ?? 0)} · ${Number(catSessionData.current_passband_rl_db).toFixed(2)} dB`
+    if (freshCatSessionData && typeof freshCatSessionData.current_passband_rl_db === 'number') {
+      out['CAT 调谐步数 / 当前 RL'] = `Step ${Number(freshCatSessionData.step ?? 0)} · ${Number(freshCatSessionData.current_passband_rl_db).toFixed(2)} dB`
     }
     return Object.keys(out).length > 0 ? out : undefined
-  }, [cmeResultData, catSessionData])
+  }, [freshCmeResultData, freshCatSessionData])
 
   if (!open) return null
 
   const passCount = readiness.checks.filter((c) => c.ok).length
+  const hasFailedChecks = readiness.checks.some((c) => !c.ok)
+  const failedCheckLabels = readiness.checks.filter((c) => !c.ok).map((c) => c.label)
   const family = readiness.family
   const isCoax = family === 'coaxial_cavity'
   const isWaveguide = family === 'waveguide_iris'
@@ -598,6 +676,10 @@ export function ExportCenterModal() {
 
   const handleDownloadReleasePack = async () => {
     if (!hasExportSource || anyDirectBusy) return
+    if (hasFailedChecks && !confirmDraftPack) {
+      setPackErr('预检存在未通过项：请先勾选确认“生成带风险警示的草稿包”，或修复预检问题后再下载正式签核包。')
+      return
+    }
     const ctrl = beginActionController()
     setPackBusy(true)
     setPackErr(null)
@@ -928,10 +1010,15 @@ export function ExportCenterModal() {
                       : 'Gerber/Excellon/PCB BOM'}{' '}
                 + Touchstone .s2p + SHA-256 清单
               </div>
+              {hasFailedChecks && (
+                <div className="text-[10.5px] font-semibold" style={{ color: 'var(--er-tx)' }}>
+                  ⚠ 预检未通过项：{failedCheckLabels.join('、')} — 默认阻止生成正式签核包
+                </div>
+              )}
             </div>
             <button
               type="button"
-              disabled={!hasExportSource || anyDirectBusy}
+              disabled={!hasExportSource || anyDirectBusy || (hasFailedChecks && !confirmDraftPack)}
               onClick={() => void handleDownloadReleasePack()}
               className="rf-btn pri shrink-0"
               title={
@@ -939,13 +1026,44 @@ export function ExportCenterModal() {
                   ? '请先在阶段 ① 完成当前指标的耦合矩阵综合后再打包交付'
                   : anyDirectBusy
                     ? '已有导出任务正在执行中，请稍候…'
-                    : '一键打包评审报告、3D STEP/2D DXF、工艺单、Touchstone 与校验清单 (.zip)'
+                    : hasFailedChecks && !confirmDraftPack
+                      ? '预检存在未通过项：请先勾选下方风险确认，或修复预检项后再生成正式签核包'
+                      : hasFailedChecks
+                        ? '生成带“含未通过预检项（草稿/风险包）”警示的草稿交付包 (.zip)'
+                        : '一键打包评审报告、3D STEP/2D DXF、工艺单、Touchstone 与校验清单 (.zip)'
               }
             >
               {packBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
-              {packBusy ? '打包归档中...' : '一键打包 .ZIP'}
+              {packBusy
+                ? '打包归档中...'
+                : hasFailedChecks
+                  ? '生成草稿/风险包 .ZIP'
+                  : '一键打包 .ZIP'}
             </button>
           </div>
+          {hasFailedChecks && (
+            <label
+              className="flex items-start gap-2 rounded px-2.5 py-2 text-[10.5px] leading-snug cursor-pointer select-none"
+              style={{
+                background: 'var(--er-s)',
+                border: '1px solid var(--er-l)',
+                color: 'var(--er-tx)',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={confirmDraftPack}
+                onChange={(e) => setConfirmDraftPack(e.target.checked)}
+                className="mt-0.5 accent-red-500"
+              />
+              <span>
+                我已知晓存在未通过预检项，仍生成带风险警示的草稿包
+                <span style={{ color: 'var(--t2)' }}>
+                  （报告顶部与 manifest.json 将标注 failed_checks 与 gate_ok=false，不得作为正式签核放行）
+                </span>
+              </span>
+            </label>
+          )}
           {circular && (
             <div className="rf-banner info flex flex-wrap items-center justify-between gap-2">
               <span>

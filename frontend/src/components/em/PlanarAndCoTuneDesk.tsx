@@ -25,7 +25,11 @@ import {
   isPlanarLpfKind,
 } from '../../lib/payloads/planarAndWaveguidePayload'
 import { useDialogFocusTrap } from '../../lib/useDialogFocusTrap'
-import { useFilterStore } from '../../store/useFilterStore'
+import {
+  computeDesignFingerprint,
+  isOriginSigFresh,
+  useFilterStore,
+} from '../../store/useFilterStore'
 import { EChartBox } from '../EChartBox'
 import { NumericInput } from '../NumericInput'
 import { SplitResizer } from '../ui/SplitResizer'
@@ -154,7 +158,19 @@ export function PlanarAndCoTuneDesk() {
   const clearLinked3DFocus = useFilterStore((s) => s.clearLinked3DFocus)
   const spec = useFilterStore((s) => s.spec)
   const theme = useFilterStore((s) => s.theme)
-  const planarAsmConverged = useFilterStore((s) => s.planarAsmConverged)
+  const planarAsmConvergedRaw = useFilterStore((s) => s.planarAsmConverged)
+  const planarAsmConvergedOriginSig = useFilterStore((s) => s.planarAsmConvergedOriginSig)
+  const activeMatrixForFp = useFilterStore((s) => s.activeMatrix)
+  const planarAsmConverged = useMemo(
+    () =>
+      isOriginSigFresh(
+        planarAsmConvergedOriginSig,
+        computeDesignFingerprint(spec, activeMatrixForFp),
+      )
+        ? planarAsmConvergedRaw
+        : null,
+    [planarAsmConvergedRaw, planarAsmConvergedOriginSig, spec, activeMatrixForFp],
+  )
   const [planarViewTab, setPlanarViewTab] = useState<'3d' | '2d_blueprint' | 'schedule'>('3d')
   const [planarChartTab, setPlanarChartTab] = useState<'system' | 'unit_sim'>('system')
   const [goalDrawerOpen, setGoalDrawerOpen] = useState(false)

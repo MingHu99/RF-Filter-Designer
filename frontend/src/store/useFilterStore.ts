@@ -61,9 +61,15 @@ export type {
 } from './filterStore/types'
 export { STAGE_DEFAULT_TAB, TAB_TO_STAGE } from './filterStore/types'
 export {
+  EMPTY_DISMISSED_STALE_STAGES,
+  computeDesignFingerprint,
+  computeSynthRequestKey,
   currentExportMatrix,
+  getTopologyTzCapacity,
+  isOriginSigFresh,
   isValidTopologyKind,
   normalizeSpecPatch,
+  selectFreshDesignData,
   validateSynthSpecPreflight,
 } from './filterStore/helpers'
 

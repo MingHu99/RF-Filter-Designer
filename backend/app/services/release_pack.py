@@ -262,6 +262,53 @@ def _render_svg_s_plot(freq_mhz: list[float], s11_db: list[float], s21_db: list[
     )
 
 
+def evaluate_release_gate(checklist: list[dict[str, Any]]) -> dict[str, Any]:
+    """Classify checklist items into pass / failed / pending and derive the formal sign-off gate."""
+    failed_checks: list[str] = []
+    pending_checks: list[str] = []
+    for idx, item in enumerate(checklist or []):
+        if not isinstance(item, dict):
+            pending_checks.append(f"check_{idx + 1}")
+            continue
+        label = str(
+            item.get("label")
+            or item.get("name")
+            or item.get("id")
+            or f"check_{idx + 1}"
+        )
+        status = str(item.get("status") or "").strip().lower()
+        if status in {"fail", "failed", "error", "blocked", "prohibited"}:
+            failed_checks.append(label)
+            continue
+        if status in {
+            "pending",
+            "warn",
+            "warning",
+            "todo",
+            "skipped",
+            "skip",
+            "check",
+            "unknown",
+            "incomplete",
+        }:
+            pending_checks.append(label)
+            continue
+        if status in {"pass", "passed", "ok", "complete", "completed"}:
+            continue
+        ok_val = item.get("ok")
+        if ok_val is True:
+            continue
+        if ok_val is False:
+            failed_checks.append(label)
+            continue
+        pending_checks.append(label)
+    return {
+        "gate_ok": len(failed_checks) == 0 and len(pending_checks) == 0,
+        "failed_checks": failed_checks,
+        "pending_checks": pending_checks,
+    }
+
+
 def build_extended_family_bom(model: Any, payload: dict[str, Any]) -> dict[str, Any]:
     """Generate structured CNC/assembly BOM + CSV for DR, Coaxial Bandstop, and Diplexer filters."""
     kind = str(getattr(model, "filter_kind", payload.get("filter_kind") or "extended"))
@@ -427,6 +474,47 @@ def build_design_signoff_report_html(
     """Build a self-contained, XSS-safe HTML engineering sign-off report."""
     esc = html.escape
     svg_plot = _render_svg_s_plot(freq_mhz, s11_db, s21_db)
+    gate = evaluate_release_gate(checklist)
+    gate_alert_html = ""
+    if gate["failed_checks"]:
+        failed_items = "".join(f"<li>{esc(label)}</li>" for label in gate["failed_checks"])
+        pending_suffix = ""
+        if gate["pending_checks"]:
+            pending_items = "".join(
+                f"<li>{esc(label)}</li>" for label in gate["pending_checks"]
+            )
+            pending_suffix = (
+                "<div style='margin-top:6px;font-weight:700'>待确认预检项：</div>"
+                f"<ul style='margin:4px 0 0 18px'>{pending_items}</ul>"
+            )
+        gate_alert_html = (
+            "<div class='release-gate-alert' role='alert' "
+            "style='margin:12px 0 16px;padding:12px 14px;border:2px solid #dc2626;"
+            "border-radius:8px;background:#fef2f2;color:#991b1b'>"
+            "<div style='font-size:15px;font-weight:800'>"
+            "⚠ 含未通过预检项（草稿/风险包）"
+            "</div>"
+            "<div style='margin-top:4px;font-size:12.5px'>"
+            "本报告为风险草稿，未经正式签核放行；以下预检项未通过："
+            "</div>"
+            f"<ul style='margin:6px 0 0 18px'>{failed_items}</ul>"
+            f"{pending_suffix}"
+            "</div>"
+        )
+    elif gate["pending_checks"]:
+        pending_items = "".join(
+            f"<li>{esc(label)}</li>" for label in gate["pending_checks"]
+        )
+        gate_alert_html = (
+            "<div class='release-gate-alert' role='alert' "
+            "style='margin:12px 0 16px;padding:12px 14px;border:2px solid #d97706;"
+            "border-radius:8px;background:#fffbeb;color:#92400e'>"
+            "<div style='font-size:15px;font-weight:800'>"
+            "⚠ 含待确认预检项（草稿包）"
+            "</div>"
+            f"<ul style='margin:6px 0 0 18px'>{pending_items}</ul>"
+            "</div>"
+        )
 
     chk_rows = "".join(
         f"<tr><td>{esc(str(c.get('label', '')))}</td>"
@@ -480,6 +568,7 @@ def build_design_signoff_report_html(
 </style>
 </head>
 <body>
+  {gate_alert_html}
   <h1>射频滤波器工程签收评审报告 — {esc(project_name)}</h1>
   <div class="meta">
     工艺族: <b>{esc(filter_kind)}</b> · 阶数: <b>N={esc(str(spec.get('order', '-')))}</b> ·
@@ -917,6 +1006,7 @@ def build_release_pack_zip(
     ).encode("utf-8")
 
     # 3. Formal HTML Sign-Off Report
+    gate = evaluate_release_gate(checklist)
     report_html = build_design_signoff_report_html(
         project_name=project_name,
         filter_kind=filter_kind,
@@ -974,7 +1064,11 @@ def build_release_pack_zip(
             "cad_watertight": cad_watertight,
             "dfm_evaluated": dfm_manifest_status not in ("not_applicable", "error"),
             "all_checklist_ok": all(bool(item.get("ok")) for item in checklist),
+            "gate_ok": gate["gate_ok"],
         },
+        "gate_ok": gate["gate_ok"],
+        "failed_checks": gate["failed_checks"],
+        "pending_checks": gate["pending_checks"],
         "generated_at": now_iso,
         "file_count": len(checksums) + 1,
         "checklist": checklist,

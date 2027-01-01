@@ -8,7 +8,7 @@ Zero-IO pure-function module.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -88,25 +88,50 @@ def extended_box_mask(order: int) -> np.ndarray:
     return mask
 
 
-def dual_ct_mask(order: int) -> np.ndarray:
-    """Generate Cascaded Triplet (CT) chain mask for N >= 3."""
+def folded_mask(order: int) -> np.ndarray:
+    """Cameron folded backbone, anti-diagonals and optional direct port paths."""
+    mask = np.eye(order + 2, dtype=bool)
+    for i in range(order + 1):
+        mask[i, i + 1] = mask[i + 1, i] = True
+    for i in range(order // 2 + 1):
+        j = order + 1 - i
+        mask[i, j] = mask[j, i] = True
+        mask[i + 1, j] = mask[j, i + 1] = True
+    return mask
+
+
+def ct_candidate_masks(order: int, zero_count: int | None = None) -> list[np.ndarray]:
+    """Prefer disjoint triplets when space permits, then endpoint-sharing chains."""
     if order < 3:
         raise ValueError(f"CT topology requires order N >= 3, got {order}.")
-    n2 = order + 2
-    mask = np.zeros((n2, n2), dtype=bool)
-    for i in range(1, order + 1):
-        mask[i, i] = True
-    mask[0, 1] = mask[1, 0] = True
-    mask[order, order + 1] = mask[order + 1, order] = True
-    for i in range(1, order):
-        mask[i, i + 1] = mask[i + 1, i] = True
-    # Non-overlapping triplets: (1,3), (4,6), (7,9), ... (or (2,4) for N=4)
-    if order == 4:
-        mask[2, 4] = mask[4, 2] = True
-    else:
-        for i in range(1, order - 1, 3):
+    capacity = (order - 1) // 2
+    count = capacity if zero_count is None else min(capacity, max(1, zero_count))
+    chains: list[tuple[int, ...]] = []
+    for stride in (3, 2):
+        span = 3 + stride * (count - 1)
+        if span > order:
+            continue
+        left = tuple(1 + stride * k for k in range(count))
+        right = tuple(i + order - span for i in left)
+        chains.extend((right, left) if order == 4 else (left, right))
+
+    base = np.eye(order + 2, dtype=bool)
+    base[0, 0] = base[-1, -1] = False
+    for i in range(order + 1):
+        base[i, i + 1] = base[i + 1, i] = True
+
+    masks = []
+    for starts in dict.fromkeys(chains):
+        mask = base.copy()
+        for i in starts:
             mask[i, i + 2] = mask[i + 2, i] = True
-    return mask
+        masks.append(mask)
+    return masks
+
+
+def dual_ct_mask(order: int) -> np.ndarray:
+    """Preferred maximum-capacity CT mask, including the historic N=4 and N=6 layouts."""
+    return ct_candidate_masks(order)[0]
 
 
 def multi_cq_mask(order: int) -> np.ndarray:
@@ -204,7 +229,7 @@ def _build_probe_frequencies(poly: CharacteristicPolynomials) -> np.ndarray:
 
 
 def synthesize_arbitrary_topology(
-    poly: CharacteristicPolynomials,
+    poly: CharacteristicPolynomials | CouplingMatrix,
     mask: np.ndarray,
     *,
     topology_name: str = "custom",
@@ -227,19 +252,29 @@ def synthesize_arbitrary_topology(
     if n_free == 0:
         raise ValueError("Topology mask has zero free coupling variables.")
 
-    # Check if purely symmetric real-valued response (all TZs symmetric around real axis)
-    w_probe = _build_probe_frequencies(poly)
-    s_probe = 1j * w_probe
-    e_val = np.polyval(poly.e_coeffs, s_probe)
-    f_val = np.polyval(poly.f_coeffs, s_probe)
-    p_val = np.polyval(poly.p_coeffs, s_probe)
-    s11_target = -f_val / (poly.eps_r * e_val)
-    s21_target = p_val / (poly.eps * e_val)
+    if isinstance(poly, CouplingMatrix):
+        # Include the input resonances as well as passband and stopband anchors.
+        modes = -np.linalg.eigvalsh(poly.matrix[1:-1, 1:-1])
+        w_probe = np.unique(np.r_[np.linspace(-3, 3, 6 * n + 21), modes])
+        vs, vl = solve_port_columns_schur_eigh(poly.matrix, w_probe, sigma=0.0)
+        s11_target = 1.0 + 2j * vs[:, 0]
+        s21_target = -2j * vl[:, 0]
+        folded = transversal_to_folded(poly)
+        previous_flips = poly.provenance.count("port_l_flip")
+        zeros = ()
+    else:
+        w_probe = _build_probe_frequencies(poly)
+        s_probe = 1j * w_probe
+        e_val = np.polyval(poly.e_coeffs, s_probe)
+        s11_target = -np.polyval(poly.f_coeffs, s_probe) / (poly.eps_r * e_val)
+        s21_target = np.polyval(poly.p_coeffs, s_probe) / (poly.eps * e_val)
+        folded = transversal_to_folded(synthesize_transversal(poly))
+        previous_flips = 0
+        zeros = poly.transmission_zeros
 
-    # Weight TZs and passband edges slightly higher for crisp convergence
     weights = np.ones(len(w_probe), dtype=np.float64)
     weights[np.abs(w_probe) <= 1.01] = 1.5
-    for tz in poly.transmission_zeros:
+    for tz in zeros:
         if abs(tz.real) < 1e-6:
             weights[np.abs(w_probe - tz.imag) < 1e-3] = 3.0
 
@@ -296,9 +331,8 @@ def synthesize_arbitrary_topology(
 
     # Build intelligent deterministic starting guesses:
     # Start 0: projected folded matrix (already very close in scale!)
-    folded = transversal_to_folded(synthesize_transversal(poly))
     folded_mat = folded.matrix.copy()
-    port_l_flips = sum(1 for tag in folded.provenance if tag == "port_l_flip")
+    port_l_flips = folded.provenance.count("port_l_flip") - previous_flips
     port_l_sign = -1.0 if (port_l_flips % 2 == 1) else 1.0
     if port_l_sign < 0.0:
         # Match s21_target's exact Cameron polynomial S21 phase basin during LM optimization;
@@ -408,7 +442,8 @@ def synthesize_arbitrary_topology(
             best_mat,
             topology=topology_name,
             provenance=(f"amari_lm({topology_name},cost={best_cost:.2e})",),
-        )
+        ),
+        normalize_port_l=not isinstance(poly, CouplingMatrix),
     )
     return TopologyOptimizationResult(
         matrix=cm,
@@ -418,4 +453,40 @@ def synthesize_arbitrary_topology(
         iterations=total_iters,
         restarts_used=restarts_used,
         warnings=tuple(warnings),
+    )
+
+
+def fit_sparse_topology(
+    target: CharacteristicPolynomials | CouplingMatrix, topology: str, seed: int = 42
+) -> TopologyOptimizationResult:
+    """Try feasible patterns in physical preference order and account for every LM run."""
+    from app.core.synth import is_cq_topology, is_ct_topology
+
+    n = target.order
+    if topology == "ct":
+        count = None if isinstance(target, CouplingMatrix) else len(target.transmission_zeros)
+        masks = ct_candidate_masks(n, count)
+    else:
+        builder = {"cq": multi_cq_mask, "box": box_section_mask, "extended_box": extended_box_mask}
+        masks = [builder[topology](n)]
+
+    validate = {"ct": is_ct_topology, "cq": is_cq_topology}.get(topology)
+    results = []
+    for mask in masks:
+        result = synthesize_arbitrary_topology(target, mask, topology_name=topology, seed=seed)
+        if result.converged and (
+            result.max_s_error >= 1e-6 or (validate and not validate(result.matrix))
+        ):
+            result = replace(
+                result, converged=False,
+                warnings=(*result.warnings, f"Failed {topology} sparsity or complex S verification."),
+            )
+        results.append(result)
+        if result.converged:
+            break
+    best = result if result.converged else min(results, key=lambda r: r.max_s_error)
+    return replace(
+        best,
+        iterations=sum(r.iterations for r in results),
+        restarts_used=sum(r.restarts_used for r in results),
     )

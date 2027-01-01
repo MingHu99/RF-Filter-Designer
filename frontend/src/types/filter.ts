@@ -127,6 +127,10 @@ export interface SynthesizeResponseData {
   matrix: CouplingMatrixResult
   polynomials: PolynomialSummary
   response: FrequencyResponse
+  requested_topology?: string
+  realized_topology?: string
+  target_met?: boolean
+  max_s_error?: number
 }
 
 export interface SpecMaskRule {
@@ -279,8 +283,11 @@ export interface ProjectCachedResults {
   em_tap_sweep?: Record<string, unknown> | null
   em_calibration?: Record<string, unknown> | null
   em_space_mapping?: Record<string, unknown> | null
+  em_space_mapping_origin_sig?: string | null
   coax_auto_asm_summary?: Record<string, unknown> | null
   planar_asm_converged?: Record<string, unknown> | null
+  planar_asm_converged_origin_sig?: string | null
+  em_live_tune_overrides_origin_sig?: string | null
   em_scene_data?: Record<string, unknown> | null
   em_cnc_tol?: Record<string, unknown> | null
   wave3_family_data?: {
@@ -289,9 +296,11 @@ export interface ProjectCachedResults {
     bandstop?: Record<string, unknown> | null
   } | null
   cat_session?: Record<string, unknown> | null
+  cat_session_origin_sig?: string | null
   cme_s2p_text?: string | null
   cme_source_label?: string | null
   cme_result?: Record<string, unknown> | null
+  cme_result_origin_sig?: string | null
   cme_applied_indices?: number[] | null
   cme_recommended_depths?: Record<number, number> | null
 }

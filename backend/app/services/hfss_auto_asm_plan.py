@@ -61,6 +61,7 @@ def build_asm_variable_plan(
     rod_lengths: list[float],
     screw_depths: list[float],
     iris_widths: list[float],
+    iris_thickness_mm: float = 3.0,
     iris_screw_depths: list[float] | None = None,
     iris_heights: list[float] | None = None,
     tap_heights: tuple[float, float],
@@ -329,6 +330,19 @@ def build_asm_variable_plan(
         iris_lo = max(0.35, 0.15 * cavity_w) if cavity_w < 6.0 else max(2.0, 0.15 * cavity_w)
         iris_hi = max(iris_lo + 0.15, cavity_w - (0.20 if cavity_w < 6.0 else 1.2))
         iris_step = min(1.6, max(0.15, 0.25 * cavity_w))
+        ct_widths = None
+        if cross_pairs and all(abs(a - b) == 2 for a, b in cross_pairs):
+            from app.runtime_paths import ensure_bundle_root_on_sys_path
+
+            ensure_bundle_root_on_sys_path()
+            from bridge_em.coax_layouts_advanced_3d import resolve_ct_iris_widths
+            from bridge_em.coax_params import resolve_cascaded_triplet_layout
+
+            layout = resolve_cascaded_triplet_layout(
+                n, iris_widths, [(a, b, 1.0) for a, b in cross_pairs]
+            )
+            if layout is not None:
+                ct_widths = resolve_ct_iris_widths(cavity_w, iris_thickness_mm, iris_widths, layout[1])
         for i in range(n_iris):
             if float(iris_widths[i]) <= 1e-6:
                 continue
@@ -351,7 +365,13 @@ def build_asm_variable_plan(
                     )
                 )
             else:
-                w0_i = max(0.35, float(iris_widths[i]))
+                initial = float(iris_widths[i])
+                lower, upper = iris_lo, iris_hi
+                if ct_widths is not None:
+                    initial = ct_widths.effective[i]
+                    lower = max(ct_widths.minimum, min(iris_lo, initial))
+                    upper = ct_widths.upper[i] if ct_widths.upper[i] < iris_hi else max(initial, iris_hi)
+                w0_i = max(0.35, initial)
                 # Bethe iris scaling: dM/dw ≈ 2.6 * |M_nom| / w (~1.8 / w_mm for typical M≈0.7)
                 iris_sens = round(sgn_ir * float(np.clip(1.8 / w0_i, 0.08, 12.0)), 4)
                 vars_plan.append(
@@ -360,10 +380,10 @@ def build_asm_variable_plan(
                         hfss_vars=_pair_iris_vars("iris_w_", i),
                         kind="iris_w",
                         index=(i,),
-                        lo=iris_lo,
-                        hi=iris_hi,
+                        lo=lower,
+                        hi=upper,
                         max_step=iris_step,
-                        init_val=float(iris_widths[i]),
+                        init_val=initial,
                         init_diag_sens=iris_sens,
                     )
                 )

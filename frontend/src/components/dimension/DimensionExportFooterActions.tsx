@@ -6,6 +6,11 @@ import {
   buildCircularWaveguidePayload,
   buildPlanarOrWaveguideExportPayload,
 } from '../../lib/payloads/planarAndWaveguidePayload'
+import {
+  computeDesignFingerprint,
+  isOriginSigFresh,
+  useFilterStore,
+} from '../../store/useFilterStore'
 import type {
   CavityDesignConfig,
   FilterSpec,
@@ -68,6 +73,14 @@ export function DimensionExportFooterActions({
 }: DimensionExportFooterActionsProps) {
   const [quickExportBusy, setQuickExportBusy] = useState<string | null>(null)
   const quickExportAbortRef = useRef<AbortController | null>(null)
+  const planarAsmConvergedOriginSig = useFilterStore((s) => s.planarAsmConvergedOriginSig)
+  const activeMatrixForFp = useFilterStore((s) => s.activeMatrix)
+  const freshPlanarAsmConverged = isOriginSigFresh(
+    planarAsmConvergedOriginSig,
+    computeDesignFingerprint(spec, activeMatrixForFp),
+  )
+    ? planarAsmConverged
+    : null
 
   useEffect(() => {
     return () => {
@@ -209,7 +222,7 @@ export function DimensionExportFooterActions({
                         filterKindOverride: planarKind,
                         substrateErOverride: er,
                         substrateHeightOverride: heightMm,
-                        planarAsmConverged,
+                        planarAsmConverged: freshPlanarAsmConverged,
                         fmt,
                       })
                       const { data } = await postJsonEnvelope<{

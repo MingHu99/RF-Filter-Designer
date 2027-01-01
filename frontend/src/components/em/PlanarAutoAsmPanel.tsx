@@ -30,7 +30,11 @@ import {
   computePlanarConfigSignature,
   matchesPlanarConverged,
 } from '../../lib/requestEpoch'
-import { useFilterStore } from '../../store/useFilterStore'
+import {
+  computeDesignFingerprint,
+  isOriginSigFresh,
+  useFilterStore,
+} from '../../store/useFilterStore'
 import { EChartBox } from '../EChartBox'
 import { NumericInput } from '../NumericInput'
 import { SplitResizer, useResizablePane } from '../ui/SplitResizer'
@@ -200,7 +204,19 @@ export function PlanarAutoAsmPanel({
   const spec = useFilterStore((s) => s.spec)
   const cfg = useFilterStore((s) => s.cavityConfig)
   const currentProjectId = useFilterStore((s) => s.currentProjectId)
-  const planarAsmConverged = useFilterStore((s) => s.planarAsmConverged)
+  const planarAsmConvergedRaw = useFilterStore((s) => s.planarAsmConverged)
+  const planarAsmConvergedOriginSig = useFilterStore((s) => s.planarAsmConvergedOriginSig)
+  const activeMatrixForFp = useFilterStore((s) => s.activeMatrix)
+  const planarAsmConverged = useMemo(
+    () =>
+      isOriginSigFresh(
+        planarAsmConvergedOriginSig,
+        computeDesignFingerprint(spec, activeMatrixForFp),
+      )
+        ? planarAsmConvergedRaw
+        : null,
+    [planarAsmConvergedRaw, planarAsmConvergedOriginSig, spec, activeMatrixForFp],
+  )
   const setPlanarAsmConverged = useFilterStore((s) => s.setPlanarAsmConverged)
   const setCmeState = useFilterStore((s) => s.setCmeState)
   const setActiveTab = useFilterStore((s) => s.setActiveTab)
@@ -1040,7 +1056,7 @@ export function PlanarAutoAsmPanel({
           center_freq_mhz: effFreqMhz,
           bandwidth_mhz: effBwMhz,
           matrix: refMatrix,
-          topology: spec.topology,
+          topology: useFilterStore.getState().goldenResult?.topology ?? spec.topology,
         }),
       })
       const env = await parseResponseJsonSafe(res)

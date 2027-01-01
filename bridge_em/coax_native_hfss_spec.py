@@ -325,8 +325,12 @@ def extract_native_coax_hfss_spec(
         outer_x = max(outer_x_neg, outer_x_pos)
         outer_y = max(outer_y_neg, outer_y_pos)
     elif use_ct:
+        from bridge_em.coax_layouts_advanced_3d import resolve_ct_iris_widths
+
         ct_layout = resolve_cascaded_triplet_layout(n, iris_widths, cross_iris)
         base_order_ct, apex_entries_ct = ct_layout if ct_layout is not None else (list(range(n)), [])
+        ct_widths = resolve_ct_iris_widths(w, t_iris, iris_widths, apex_entries_ct)
+        iris_widths = list(ct_widths.effective)
         n_base_ct = len(base_order_ct)
         t_mid = t_iris
         inner_len_x = n_base_ct * w + (n_base_ct - 1) * t_iris
@@ -557,7 +561,8 @@ def extract_native_coax_hfss_spec(
                 and abs(cy1 - cy2) > 1e-3
             )
             if is_cds_stagger_y:
-                iw = max(iw_min, min(cds_ov_span, iw))
+                if use_cul_de_sac:
+                    iw = max(iw_min, min(cds_ov_span, iw))
                 eff_ir_screw_d = min(iris_screw_diams[i], max(0.44, 0.76 * iw))
                 xm = 0.5 * (cx1 + cx2)
                 ym = 0.5 * (cy1 + cy2)
@@ -1411,6 +1416,7 @@ def extract_native_coax_hfss_spec(
         "port_wall_thickness_mm": round(walls["t_port"], 4),
         "wall_thicknesses_mm": {k: round(v, 4) for k, v in walls.items()},
         "iris_thickness_mm": round(t_iris, 4),
+        **(ct_widths.metadata() if use_ct else {}),
         "iris_mid_thickness_mm": round(t_mid, 4),
         "iris_thicknesses_mm": [round(v, 4) for v in iris_thicknesses],
         "iris_heights_mm": [round(v, 4) for v in iris_heights],

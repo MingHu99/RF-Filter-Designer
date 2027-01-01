@@ -49,6 +49,7 @@ from app.core.topology_opt import (
     box_section_mask,
     dual_ct_mask,
     extended_box_mask,
+    folded_mask,
     multi_cq_mask,
 )
 
@@ -958,16 +959,9 @@ def _default_topology_mask(
         mask[i, i + 1] = mask[i + 1, i] = True
 
     if topology == "folded":
-        # Exact Cameron canonical folded sparsity pattern (matching transversal_to_folded):
-        # anti-diagonal (r, N+1-r), sub-anti-diagonal (r+1, N+1-r), plus (1, N+1) for n_fz == N-1.
-        for r in range(1, order - 1):
-            c = order + 1 - r
-            if c > r + 1:
-                mask[r, c] = mask[c, r] = True
-            if c > r + 2:
-                mask[r + 1, c] = mask[c, r + 1] = True
-        if order >= 3:
-            mask[1, order + 1] = mask[order + 1, 1] = True
+        mask = folded_mask(order)
+        mask[0, 0] = mask[-1, -1] = False
+        mask[0, -1] = mask[-1, 0] = False
     elif topology == "cq" and order >= 4:
         mask = multi_cq_mask(order)
     elif topology == "ct" and order >= 3:

@@ -741,7 +741,7 @@ def build_planar_asm_var_plan(
                     max(3.5 * w0, 0.25 * (len_end + float(payload.get("open_loop_gap_mm", 0.4))) + w0)
                 )
                 travel = max(0.0, 0.5 * side0 - 0.5 * feed_w - 0.15 * w0 - miter0)
-                return max(t0, max(0.25, (2.0 * travel) if is_folded_ol else travel))
+                return 2.0 * travel if is_folded_ol else max(t0, max(0.25, travel))
             if kind == "microstrip_interdigital":
                 return max(t0, min(0.92 * len_end, 1.80 * t0))
             if kind == "microstrip_stub_lc":
@@ -755,9 +755,19 @@ def build_planar_asm_var_plan(
                 return max(t0, max(0.25, l_ind_end - 0.5 * feed_w))
             return max(t0, min(0.45 * len_end, 2.20 * t0))
 
+        def _tap_step(initial: float, upper: float) -> float:
+            if kind == "microstrip_open_loop":
+                return min(upper, max(0.4, 0.12 * upper))
+            return max(0.06, 0.12 * initial)
+
+        tap_in_hi = _tap_upper(tap_in0, lengths[0])
+        tap_out_hi = _tap_upper(tap_out0, lengths[-1])
+        tap_in0 = min(tap_in0, tap_in_hi)
+        tap_out0 = min(tap_out0, tap_out_hi)
         if use_sym:
             tap0 = 0.5 * (tap_in0 + tap_out0)
-            tap_hi = _tap_upper(tap0, lengths[0])
+            tap_hi = min(tap_in_hi, tap_out_hi) if is_folded_ol else _tap_upper(tap0, lengths[0])
+            tap0 = min(tap0, tap_hi)
             plan.append(
                 PlanarAsmVarSpec(
                     name="tap_offset",
@@ -766,7 +776,7 @@ def build_planar_asm_var_plan(
                     init_val=tap0,
                     lo=0.0 if is_folded_ol else min(tap0, max(0.15, 0.35 * tap0)),
                     hi=tap_hi,
-                    max_step=max(0.06, 0.12 * tap0),
+                    max_step=_tap_step(tap0, tap_hi),
                     cm_pairs=((0, 1), (n, n + 1)),
                     expected_sign=+1.0,
                 )
@@ -779,8 +789,8 @@ def build_planar_asm_var_plan(
                     indices=(0,),
                     init_val=tap_in0,
                     lo=0.0 if is_folded_ol else min(tap_in0, max(0.15, 0.35 * tap_in0)),
-                    hi=_tap_upper(tap_in0, lengths[0]),
-                    max_step=max(0.06, 0.12 * tap_in0),
+                    hi=tap_in_hi,
+                    max_step=_tap_step(tap_in0, tap_in_hi),
                     cm_pairs=((0, 1),),
                     expected_sign=+1.0,
                 )
@@ -792,22 +802,27 @@ def build_planar_asm_var_plan(
                     indices=(1,),
                     init_val=tap_out0,
                     lo=0.0 if is_folded_ol else min(tap_out0, max(0.15, 0.35 * tap_out0)),
-                    hi=_tap_upper(tap_out0, lengths[-1]),
-                    max_step=max(0.06, 0.12 * tap_out0),
+                    hi=tap_out_hi,
+                    max_step=_tap_step(tap_out0, tap_out_hi),
                     cm_pairs=((n, n + 1),),
                     expected_sign=+1.0,
                 )
             )
 
-    if kind == "microstrip_open_loop" and payload.get("cross_coupling_gap_mm") is not None:
-        cg0 = float(payload["cross_coupling_gap_mm"])
-        best_cc = (1, n)
-        best_mag = 0.0
-        for r in range(1, n + 1):
-            for c in range(r + 2, n + 1):
-                if abs(mat[r, c]) > best_mag:
-                    best_mag = abs(mat[r, c])
-                    best_cc = (r, c)
+    cross_gaps = payload.get("cross_coupling_gaps") or []
+    if kind == "microstrip_open_loop" and (cross_gaps or payload.get("cross_coupling_gap_mm") is not None):
+        # The CAD builder gives explicit pair entries priority over the scalar.
+        gap_by_pair = {
+            (min(i, j), max(i, j)): float(gap)
+            for i, j, gap, _ in cross_gaps
+            if 1 <= min(i, j) and max(i, j) <= n and abs(i - j) >= 2 and gap > 0
+        }
+        if gap_by_pair:
+            best_cc = max(gap_by_pair, key=lambda pair: abs(mat[pair]))
+            cg0 = gap_by_pair[best_cc]
+        else:
+            best_cc = (1, n)
+            cg0 = float(payload["cross_coupling_gap_mm"])
         plan.append(
             PlanarAsmVarSpec(
                 name="cross_gap",
@@ -1112,6 +1127,7 @@ def apply_planar_asm_vector(
 
     lengths = [float(v) for v in (out.get("strip_lengths_mm") or [])]
     gaps = [float(v) for v in (out.get("gaps_mm") or [])]
+    tap_base_value = out.get("tap_offset_mm") or 0.0
     for spec, val in zip(plan, x):
         clamped = _snap_mm(float(np.clip(val, spec.lo, spec.hi)), snap_grid_mm)
         var_map[spec.name] = clamped
@@ -1128,11 +1144,13 @@ def apply_planar_asm_vector(
                 out["tap_offset_out_mm"] = clamped
             elif 0 in spec.indices:
                 out["tap_offset_in_mm"] = clamped
-                t_other = float(out.get("tap_offset_out_mm") or out.get("tap_offset_mm") or clamped)
+                other = out.get("tap_offset_out_mm")
+                t_other = float(other if other is not None else tap_base_value)
                 out["tap_offset_mm"] = round(0.5 * (clamped + t_other), 4)
             elif 1 in spec.indices:
                 out["tap_offset_out_mm"] = clamped
-                t_other = float(out.get("tap_offset_in_mm") or out.get("tap_offset_mm") or clamped)
+                other = out.get("tap_offset_in_mm")
+                t_other = float(other if other is not None else tap_base_value)
                 out["tap_offset_mm"] = round(0.5 * (t_other + clamped), 4)
             else:
                 out["tap_offset_mm"] = clamped
@@ -1140,6 +1158,11 @@ def apply_planar_asm_vector(
                 out["tap_offset_out_mm"] = clamped
         elif spec.kind == "cross_gap":
             out["cross_coupling_gap_mm"] = clamped
+            if out.get("cross_coupling_gaps"):
+                out["cross_coupling_gaps"] = [
+                    [i, j, clamped if (min(i, j), max(i, j)) in spec.cm_pairs else gap, electric]
+                    for i, j, gap, electric in out["cross_coupling_gaps"]
+                ]
 
     out["strip_lengths_mm"] = lengths
     # Keep per-stage structured metadata synchronized with updated strip_lengths_mm / gaps_mm

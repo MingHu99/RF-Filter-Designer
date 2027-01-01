@@ -6,7 +6,11 @@ import {
   buildPlanarOrWaveguideExportPayload,
   buildRectangularWaveguidePayload,
 } from '../lib/payloads/planarAndWaveguidePayload'
-import { useFilterStore } from '../store/useFilterStore'
+import {
+  computeDesignFingerprint,
+  isOriginSigFresh,
+  useFilterStore,
+} from '../store/useFilterStore'
 import type { Filter3DSceneData } from './Filter3DViewer'
 import type { ResonatorUnit3DSpec } from './ResonatorUnit3DViewer'
 import { DimensionInspectorSidebar } from './dimension/DimensionInspectorSidebar'
@@ -40,6 +44,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
     cavityConfig,
     dimensionFormat,
     planarAsmConverged,
+    planarAsmConvergedOriginSig,
     setSpec,
     synthesize,
     setCavityConfig,
@@ -56,6 +61,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
       cavityConfig: s.cavityConfig,
       dimensionFormat: s.dimensionFormat,
       planarAsmConverged: s.planarAsmConverged,
+      planarAsmConvergedOriginSig: s.planarAsmConvergedOriginSig,
       setSpec: s.setSpec,
       synthesize: s.synthesize,
       setCavityConfig: s.setCavityConfig,
@@ -168,6 +174,16 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
   const microstripKind = deriveMicrostripKind(cavityConfig.filterKind)
   const lpfKind = deriveLpfKind(cavityConfig.filterKind)
   const planarKind = mode === 'lpf' ? lpfKind : microstripKind
+  const freshPlanarAsmConverged = useMemo(
+    () =>
+      isOriginSigFresh(
+        planarAsmConvergedOriginSig,
+        computeDesignFingerprint(spec, activeMatrix),
+      )
+        ? planarAsmConverged
+        : null,
+    [planarAsmConverged, planarAsmConvergedOriginSig, spec, activeMatrix],
+  )
 
   const planarGeometry = useMemo(() => {
     if (!matrixReady || mode === 'waveguide') return null
@@ -178,7 +194,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
       filterKindOverride: planarKind,
       substrateErOverride: er,
       substrateHeightOverride: heightMm,
-      planarAsmConverged,
+      planarAsmConverged: freshPlanarAsmConverged,
     }).payload
   }, [
     matrixReady,
@@ -189,7 +205,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
     planarKind,
     er,
     heightMm,
-    planarAsmConverged,
+    freshPlanarAsmConverged,
   ])
 
   const supportsFullAssembly =
@@ -518,7 +534,7 @@ export function DimensionPanel({ isActiveVisible = true }: { isActiveVisible?: b
         substrateCatalog={substrateCatalog}
         activeSubstratePreset={activeSubstratePreset}
         customThicknessMode={customThicknessMode}
-        planarAsmConverged={planarAsmConverged}
+        planarAsmConverged={freshPlanarAsmConverged}
         err={err}
         onSpecEdit={handleSpecEdit}
         onLpfCutoffChange={handleLpfCutoffChange}

@@ -206,12 +206,14 @@ export function McInspectorSection({
             onClick={() => {
               const nextRl = Number(Math.min(26, specReturnLossDb + 2).toFixed(1))
               setSpec({ return_loss_db: nextRl })
-              void synthesize()
-              notify(
-                'success',
-                `已将目标 RL 提升至 ${nextRl} dB 并重新综合`,
-                '通过留出更高回损设计裕量改善公差量产直通率',
-              )
+              void synthesize().then((ok) => {
+                if (!ok) return
+                notify(
+                  'success',
+                  `已将目标 RL 提升至 ${nextRl} dB 并重新综合`,
+                  '通过留出更高回损设计裕量改善公差量产直通率',
+                )
+              })
             }}
             className="rf-btn sm acc w-full justify-center mt-2"
             title="提升目标回损设计裕量 +2 dB 并回写阶段 ① 重新综合"

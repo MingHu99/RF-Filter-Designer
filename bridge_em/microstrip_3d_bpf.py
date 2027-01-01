@@ -633,12 +633,15 @@ def _build_open_loop_microstrip(params: Microstrip3DParams) -> Filter3DModel:
         n_cols = n // 2
         g_default = float(params.cross_coupling_gap_mm or gaps[0])
         g_mid = gaps[n_cols - 1]
-        max_col_sides = [max(sides[c], sides[n - 1 - c]) for c in range(n_cols)]
-        cur_x = 0.0
-        col_xs = [0.0]
+        # Both feeds start at the left. Walk each row independently so each
+        # horizontal gap measures edge-to-edge distance even after detuning.
+        row_x = [0.0] * n
         for c in range(1, n_cols):
-            cur_x += 0.5 * (max_col_sides[c - 1] + max_col_sides[c]) + gaps[c - 1]
-            col_xs.append(cur_x)
+            bottom = n - 1 - c
+            row_x[c] = row_x[c - 1] + 0.5 * (sides[c - 1] + sides[c]) + gaps[c - 1]
+            row_x[bottom] = (
+                row_x[bottom + 1] + 0.5 * (sides[bottom + 1] + sides[bottom]) + gaps[bottom]
+            )
         # Honor each cross-coupled column's independent gap & electric/magnetic orientation!
         col_gaps: list[float] = []
         col_elec: list[bool] = []
@@ -659,12 +662,12 @@ def _build_open_loop_microstrip(params: Microstrip3DParams) -> Filter3DModel:
             si = sides[i]
             if i < n_cols:
                 c = i
-                cx = col_xs[c]
+                cx = row_x[i]
                 cy = 0.5 * (col_gaps[c] + si)
                 gdir = "bottom" if col_elec[c] else "top"
             else:
                 c = n - 1 - i
-                cx = col_xs[c]
+                cx = row_x[i]
                 cy = -0.5 * (col_gaps[c] + si)
                 gdir = "top" if col_elec[c] else "bottom"
             centers.append((cx, cy))

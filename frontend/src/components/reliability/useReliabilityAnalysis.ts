@@ -180,6 +180,7 @@ export function useReliabilityAnalysis(params: UseReliabilityAnalysisParams): Us
             timeDomain: data,
             isAnalyzing: false,
             staleStages: { ...s.staleStages, analysis: null },
+            dismissedStaleStages: { ...s.dismissedStaleStages, analysis: false },
           }
         })
         void loadRecentTasks()
@@ -265,6 +266,7 @@ export function useReliabilityAnalysis(params: UseReliabilityAnalysisParams): Us
             monteCarlo: data,
             isAnalyzing: false,
             staleStages: { ...s.staleStages, analysis: null },
+            dismissedStaleStages: { ...s.dismissedStaleStages, analysis: false },
           }
         })
         void loadRecentTasks()
@@ -380,6 +382,7 @@ export function useReliabilityAnalysis(params: UseReliabilityAnalysisParams): Us
             powerHandling: data,
             isAnalyzing: false,
             staleStages: { ...s.staleStages, analysis: null },
+            dismissedStaleStages: { ...s.dismissedStaleStages, analysis: false },
           }
         })
         void loadRecentTasks()
@@ -463,6 +466,7 @@ export function useReliabilityAnalysis(params: UseReliabilityAnalysisParams): Us
             thermalDrift: data,
             isAnalyzing: false,
             staleStages: { ...s.staleStages, analysis: null },
+            dismissedStaleStages: { ...s.dismissedStaleStages, analysis: false },
           }
         })
         void loadRecentTasks()

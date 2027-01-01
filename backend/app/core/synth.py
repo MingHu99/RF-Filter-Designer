@@ -38,6 +38,9 @@ class SynthesisOutput:
     transversal: CouplingMatrix
     matrix: CouplingMatrix
     warnings: tuple[str, ...] = ()
+    iterations: int = 0
+    max_s_error: float | None = None
+    target_met: bool = True
 
 
 def _mp_poly_deriv(coeffs: Sequence[mpmath.mpc]) -> list[mpmath.mpc]:
@@ -93,7 +96,9 @@ def is_ct_topology(cm: CouplingMatrix, tol: float = 1e-6) -> bool:
     cross = _nonzero_cross_edges(cm.matrix, tol)
     if not cross:
         return False
-    return all(j - i == 2 for i, j in cross)
+    return all(j - i == 2 for i, j in cross) and all(
+        end <= start for (_, end), (start, _) in zip(cross, cross[1:])
+    )
 
 
 def is_cq_topology(cm: CouplingMatrix, tol: float = 1e-6) -> bool:
@@ -347,43 +352,31 @@ def _try_folded_to_cul_de_sac(folded: CouplingMatrix) -> tuple[CouplingMatrix | 
     return None, "Could not realize cul-de-sac decoupling via analytic central rotation."
 
 
-def _try_folded_to_cq(folded: CouplingMatrix) -> tuple[CouplingMatrix | None, str | None]:
-    """Return verified CQ matrix if the folded form satisfies CQ sparsity (all cross span 3)."""
-    if is_cq_topology(folded):
-        return (
-            CouplingMatrix.from_array(
-                folded.matrix,
-                topology="cq",
-                provenance=(*folded.provenance, "cq"),
-            ),
-            None,
-        )
-    return (
-        None,
-        (
-            "Filter specs do not reduce analytically to pure Cascaded Quadruplet (CQ) sparsity "
-            "in Phase 1; retained canonical 'folded' matrix instead."
-        ),
-    )
+def _matches_topology(cm: CouplingMatrix, topo: str) -> bool:
+    from app.core.topology_opt import box_section_mask, folded_mask
+
+    checks = {
+        "ct": is_ct_topology, "cq": is_cq_topology,
+        "inline": is_inline_topology, "cul_de_sac": is_cul_de_sac_topology,
+    }
+    if topo in checks:
+        return checks[topo](cm)
+    if topo == "folded":
+        return not np.any(np.abs(cm.matrix[~folded_mask(cm.order)]) > 1e-10)
+    if topo in ("box", "extended_box"):
+        minimum = 4 if topo == "box" else 6
+        if cm.order < minimum or cm.order % 2 or not _has_single_io_ports(cm.matrix):
+            return False
+        return not np.any(np.abs(cm.matrix[~box_section_mask(cm.order)]) > 1e-10)
+    return False
 
 
-def _try_folded_to_ct(folded: CouplingMatrix) -> tuple[CouplingMatrix | None, str | None]:
-    """Return verified CT matrix if the folded form (or analytic rotation) has pure CT sparsity."""
-    if is_ct_topology(folded):
-        return (
-            CouplingMatrix.from_array(
-                folded.matrix,
-                topology="ct",
-                provenance=(*folded.provenance, "ct"),
-            ),
-            None,
-        )
+def _can_fit_sparse(order: int, topo: str) -> bool:
     return (
-        None,
-        (
-            "Filter specs do not reduce analytically to pure Cascaded Triplet (CT) sparsity "
-            "in Phase 1; retained canonical 'folded' matrix instead."
-        ),
+        (topo == "ct" and order >= 3)
+        or (topo == "cq" and order >= 4)
+        or (topo == "box" and order >= 4 and order % 2 == 0)
+        or (topo == "extended_box" and order >= 6 and order % 2 == 0)
     )
 
 
@@ -391,14 +384,34 @@ def transform_topology(
     transversal: CouplingMatrix,
     target_topology: str,
 ) -> tuple[CouplingMatrix, list[str]]:
-    """Transform a coupling matrix into the requested topology with structural verification.
+    """Preserve an existing realization or fit the input complex response."""
+    from app.core.topology_opt import fit_sparse_topology
 
-    Never mislabels a matrix: if a requested canonical topology cannot be realized
-    for the given specs, returns the exact equivalent `folded` matrix with its
-    honest `topology='folded'` label and an explanatory warning.
-    """
-    warnings: list[str] = []
     topo = target_topology.lower()
+    result, warnings = _analytic_transform(transversal, topo)
+    if result.topology != topo and _can_fit_sparse(transversal.order, topo):
+        opt = fit_sparse_topology(transversal, topo)
+        if opt.converged:
+            return opt.matrix, list(opt.warnings)
+        warnings = [*opt.warnings, "Returned canonical 'folded' matrix instead."]
+    # Only undo polarity changes introduced by this reduction.
+    flips = result.provenance.count("port_l_flip") - transversal.provenance.count("port_l_flip")
+    if flips % 2:
+        result = _flip_load(result)
+    return result, warnings
+
+
+def _analytic_transform(
+    transversal: CouplingMatrix,
+    topo: str,
+) -> tuple[CouplingMatrix, list[str]]:
+    warnings: list[str] = []
+    if _matches_topology(transversal, topo):
+        if transversal.topology == topo:
+            return transversal, warnings
+        return CouplingMatrix.from_array(
+            transversal.matrix, topology=topo, provenance=(*transversal.provenance, topo)
+        ), warnings
 
     if topo == "transversal":
         if transversal.topology == "transversal":
@@ -436,34 +449,12 @@ def transform_topology(
     if topo == "folded":
         return folded, warnings
 
-    if topo == "inline":
-        if is_inline_topology(folded):
-            return (
-                CouplingMatrix.from_array(
-                    folded.matrix, topology="inline", provenance=(*folded.provenance, "inline")
-                ),
-                warnings,
-            )
-        cross = _nonzero_cross_edges(folded.matrix)
-        warnings.append(
-            f"Requested 'inline' topology is infeasible with finite TZs "
-            f"({len(cross)} non-zero cross-coupling(s) required); returned canonical 'folded' matrix."
-        )
-        return folded, warnings
-
-    if topo == "cq":
-        cq, reason = _try_folded_to_cq(folded)
-        if cq is not None:
-            return cq, warnings
-        warnings.append(reason or "Could not realize CQ topology; returned 'folded' matrix.")
-        return folded, warnings
-
-    if topo == "ct":
-        ct, reason = _try_folded_to_ct(folded)
-        if ct is not None:
-            return ct, warnings
-        warnings.append(reason or "Could not realize CT topology; returned 'folded' matrix.")
-        return folded, warnings
+    if topo in ("inline", "ct", "cq", "box", "extended_box"):
+        if _matches_topology(folded, topo):
+            return CouplingMatrix.from_array(
+                folded.matrix, topology=topo, provenance=(*folded.provenance, topo)
+            ), warnings
+        return folded, [f"Requested '{topo}' topology is infeasible; returned 'folded' matrix."]
 
     if topo == "cul_de_sac":
         cds, reason = _try_folded_to_cul_de_sac(folded)
@@ -473,7 +464,7 @@ def transform_topology(
         return folded, warnings
 
     warnings.append(
-        f"Topology '{target_topology}' requires numerical synthesis via synthesize_coupling_matrix; "
+        f"Topology '{topo}' requires numerical synthesis via synthesize_coupling_matrix; "
         f"returned canonical 'folded' matrix."
     )
     return folded, warnings
@@ -487,6 +478,10 @@ def _align_transversal_port_l(
     n_flips = sum(1 for tag in canonical.provenance if tag == "port_l_flip")
     if n_flips % 2 == 0:
         return transversal
+    return _flip_load(transversal)
+
+
+def _flip_load(transversal: CouplingMatrix) -> CouplingMatrix:
     m = transversal.matrix.copy()
     idx_l = transversal.order + 1
     m[idx_l, :] *= -1.0
@@ -512,13 +507,7 @@ def synthesize_coupling_matrix(
     bandwidth_mhz: float = 100.0,
 ) -> SynthesisOutput:
     """End-to-end pure-function filter synthesis from electrical specs to CouplingMatrix."""
-    from app.core.topology_opt import (
-        box_section_mask,
-        dual_ct_mask,
-        extended_box_mask,
-        multi_cq_mask,
-        synthesize_arbitrary_topology,
-    )
+    from app.core.topology_opt import ct_candidate_masks, fit_sparse_topology, synthesize_arbitrary_topology
 
     poly = synthesize_polynomials(
         order=order,
@@ -547,84 +536,37 @@ def synthesize_coupling_matrix(
                 f"Custom topology synthesis did not converge (max |ΔS| = {opt.max_s_error:.3e}); "
                 f"topology lacks sufficient degrees of freedom to realize the prescribed TZs."
             )
-        cm = canonicalize_signs(opt.matrix)
-        return SynthesisOutput(
-            polynomials=poly,
-            transversal=_align_transversal_port_l(transversal, cm),
-            matrix=cm,
-            warnings=tuple([*pre_warnings, *opt.warnings]),
-        )
-
-    if topo == "box":
-        mask = box_section_mask(order)
-        opt = synthesize_arbitrary_topology(poly, mask, topology_name="box", seed=seed)
-        if opt.converged:
-            cm = canonicalize_signs(opt.matrix)
-            return SynthesisOutput(
-                polynomials=poly,
-                transversal=_align_transversal_port_l(transversal, cm),
-                matrix=cm,
-                warnings=tuple([*pre_warnings, *opt.warnings]),
-            )
-        folded = transversal_to_folded(transversal)
-        return SynthesisOutput(
-            polynomials=poly,
-            transversal=_align_transversal_port_l(transversal, folded),
-            matrix=folded,
-            warnings=(*pre_warnings, *opt.warnings, "Returned canonical 'folded' matrix instead."),
-        )
-
-    if topo == "extended_box":
-        mask = extended_box_mask(order)
-        opt = synthesize_arbitrary_topology(poly, mask, topology_name="extended_box", seed=seed)
-        if opt.converged:
-            cm = canonicalize_signs(opt.matrix)
-            return SynthesisOutput(
-                polynomials=poly,
-                transversal=_align_transversal_port_l(transversal, cm),
-                matrix=cm,
-                warnings=tuple([*pre_warnings, *opt.warnings]),
-            )
-        folded = transversal_to_folded(transversal)
-        return SynthesisOutput(
-            polynomials=poly,
-            transversal=_align_transversal_port_l(transversal, folded),
-            matrix=folded,
-            warnings=(*pre_warnings, *opt.warnings, "Returned canonical 'folded' matrix instead."),
-        )
-
-    target_cm, warnings = transform_topology(transversal, topo)
-
-    # Upgrade CQ: if analytic folded wasn't pure CQ (e.g., N>=5/multi-CQ with asymmetric or 4+ finite TZs),
-    # run analytical-Jacobian multi-CQ synthesis and verify strict span-3 CQ sparsity!
-    if topo == "cq" and target_cm.topology != "cq" and order >= 5:
-        mask = multi_cq_mask(order)
-        opt = synthesize_arbitrary_topology(poly, mask, topology_name="cq", seed=seed)
-        if opt.converged and is_cq_topology(opt.matrix):
-            cm = canonicalize_signs(opt.matrix)
-            return SynthesisOutput(
-                polynomials=poly,
-                transversal=_align_transversal_port_l(transversal, cm),
-                matrix=cm,
-                warnings=tuple(pre_warnings),
-            )
-
-    # Upgrade CT: if analytic folded wasn't pure CT (e.g., N=4 CT or 6-2 dual-CT), run numerical CT synthesis
-    if topo == "ct" and target_cm.topology != "ct" and order >= 4:
-        mask = dual_ct_mask(order)
-        opt = synthesize_arbitrary_topology(poly, mask, topology_name="ct", seed=seed)
-        if opt.converged and is_ct_topology(opt.matrix):
-            cm = canonicalize_signs(opt.matrix)
-            return SynthesisOutput(
-                polynomials=poly,
-                transversal=_align_transversal_port_l(transversal, cm),
-                matrix=cm,
-                warnings=tuple(pre_warnings),
-            )
+        target_cm = opt.matrix
+        warnings = list(opt.warnings)
+    else:
+        if topo in ("box", "extended_box") and not _can_fit_sparse(order, topo):
+            minimum = 4 if topo == "box" else 6
+            raise ValueError(f"{topo} topology requires even order N >= {minimum}, got {order}.")
+        target_cm, warnings = _analytic_transform(transversal, topo)
+        opt = None
+        # Synthesis prefers a chain starting at the input. A topology transform
+        # instead preserves any valid existing placement, including a middle triplet.
+        if topo == "ct" and target_cm.topology == "ct":
+            preferred = ct_candidate_masks(order, len(poly.transmission_zeros))[0]
+            if np.any(np.abs(target_cm.matrix[~preferred]) > 1e-6):
+                opt = fit_sparse_topology(poly, topo, seed)
+                if opt.converged:
+                    target_cm = opt.matrix
+                warnings.extend(opt.warnings)
+        elif target_cm.topology != topo and _can_fit_sparse(order, topo):
+            opt = fit_sparse_topology(poly, topo, seed)
+            warnings = list(opt.warnings)
+            if opt.converged:
+                target_cm = opt.matrix
+            else:
+                warnings.append("Returned canonical 'folded' matrix instead.")
 
     return SynthesisOutput(
         polynomials=poly,
         transversal=_align_transversal_port_l(transversal, target_cm),
         matrix=target_cm,
         warnings=tuple([*pre_warnings, *warnings]),
+        iterations=opt.iterations if opt else 0,
+        max_s_error=opt.max_s_error if opt else None,
+        target_met=target_cm.topology == topo,
     )

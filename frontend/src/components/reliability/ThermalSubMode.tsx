@@ -229,12 +229,14 @@ export function ThermalInspectorSection({
               const nextF0 = Number((specCenterFreqMhz - 0.5 * shift).toFixed(2))
               const nextBw = Number((specBandwidthMhz + Math.abs(shift)).toFixed(2))
               setSpec({ center_freq_mhz: nextF0, bandwidth_mhz: nextBw })
-              void synthesize()
-              notify(
-                'success',
-                `已按温漂 (${shift >= 0 ? '+' : ''}${shift.toFixed(2)} MHz) 预补偿阶段 ① 指标`,
-                `f₀ → ${nextF0} MHz，BW → ${nextBw} MHz 并已触发重新综合`,
-              )
+              void synthesize().then((ok) => {
+                if (!ok) return
+                notify(
+                  'success',
+                  `已按温漂 (${shift >= 0 ? '+' : ''}${shift.toFixed(2)} MHz) 预补偿阶段 ① 指标`,
+                  `f₀ → ${nextF0} MHz，BW → ${nextBw} MHz 并已触发重新综合`,
+                )
+              })
             }}
             className="rf-btn sm ghost w-full justify-center"
             title="将中心频率反偏 0.5·Δf 并将通带展宽 |Δf| 回写阶段 ①，确保高低温下通带仍覆盖指标"

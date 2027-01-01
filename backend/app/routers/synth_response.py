@@ -132,12 +132,16 @@ def api_synthesize_matrix(req: SynthesizeRequest) -> ApiEnvelope[SynthesizeRespo
     return ApiEnvelope(
         ok=True,
         data=SynthesizeResponseData(
+            requested_topology=spec.topology,
+            realized_topology=out.matrix.topology,
+            target_met=out.target_met,
+            max_s_error=out.max_s_error,
             matrix=_serialize_matrix(out.matrix),
             polynomials=poly_summary,
             response=_serialize_response(sim),
         ),
         diagnostics=Diagnostics(
-            iterations=0,
+            iterations=out.iterations,
             residual=unitarity_err,
             elapsed_ms=round(elapsed_ms, 3),
             warnings=list(out.warnings),
@@ -272,6 +276,10 @@ def api_synth_custom_topology(req: CustomTopologyRequest) -> ApiEnvelope[Synthes
     return ApiEnvelope(
         ok=True,
         data=SynthesizeResponseData(
+            requested_topology="custom",
+            realized_topology=out.matrix.topology,
+            target_met=out.target_met,
+            max_s_error=out.max_s_error,
             matrix=_serialize_matrix(out.matrix),
             polynomials=PolynomialSummary(
                 prototype=poly.prototype,
@@ -285,7 +293,9 @@ def api_synth_custom_topology(req: CustomTopologyRequest) -> ApiEnvelope[Synthes
             ),
             response=_serialize_response(sim),
         ),
-        diagnostics=Diagnostics(elapsed_ms=round(elapsed_ms, 3), warnings=list(out.warnings)),
+        diagnostics=Diagnostics(
+            iterations=out.iterations, elapsed_ms=round(elapsed_ms, 3), warnings=list(out.warnings)
+        ),
     )
 
 

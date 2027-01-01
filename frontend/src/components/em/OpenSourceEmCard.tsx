@@ -27,6 +27,13 @@ import { downloadBinaryBlob, downloadTextBlob } from '../../lib/download'
 import { getOpenEmsHighQAdvisory, parseOpenEmsProgress } from '../../lib/openemsProgress'
 import type { OpenEmsPhase } from '../../lib/openemsProgress'
 import { computeMatrixSignature, computePlanarConfigSignature } from '../../lib/requestEpoch'
+import {
+  type AsmCurrentDesign,
+  computeCurrentAsmSessionFingerprint,
+  computeRestoredAsmSessionFingerprint,
+  matchesAsmSessionParams,
+  matchesRestoredAsmSession,
+} from '../../lib/externalAsmRecovery'
 import { useFilterStore } from '../../store/useFilterStore'
 import { EChartBox } from '../EChartBox'
 
@@ -94,12 +101,15 @@ const FDTD_PHASE_LABELS: Record<OpenEmsPhase, string> = {
 interface ExternalAsmSessionState {
   session_id: string
   originSig?: string
+  restoredFromCheckpoint?: boolean
   filter_kind: string
   topology: string
   order: number
   center_freq_mhz: number
   bandwidth_mhz: number
   target_rl_db: number
+  matrix_hash?: string
+  design_signature?: string
   iteration_count: number
   converged: boolean
   convergence_reason?: string
@@ -177,6 +187,7 @@ export function OpenSourceEmCard({
     specReturnLossDb,
     activeMatrix,
     goldenMatrix,
+    goldenTopology,
     cavityConfig,
     emLiveTuneOverrides,
     diplexerConfig,
@@ -195,6 +206,7 @@ export function OpenSourceEmCard({
       specReturnLossDb: s.spec.return_loss_db,
       activeMatrix: s.activeMatrix,
       goldenMatrix: s.goldenResult?.matrix ?? null,
+      goldenTopology: s.goldenResult?.topology ?? null,
       cavityConfig: s.cavityConfig,
       emLiveTuneOverrides: s.emLiveTuneOverrides,
       diplexerConfig: s.diplexerConfig,
@@ -233,6 +245,9 @@ export function OpenSourceEmCard({
   const extAsmEpochRef = useRef<number>(0)
   const currentDesignSigRef = useRef<string>('')
 
+  const effectiveTopology = goldenTopology ?? specTopology
+  const targetRefMatrix = goldenMatrix ?? activeMatrix
+
   const currentDesignSig = useMemo(
     () =>
       JSON.stringify([
@@ -240,7 +255,8 @@ export function OpenSourceEmCard({
         Number(centerFreqMhz.toFixed(3)),
         Number(bandwidthMhz.toFixed(3)),
         specOrder,
-        specTopology,
+        specReturnLossDb,
+        effectiveTopology,
         computeMatrixSignature(activeMatrix),
         cavityConfig.filterKind,
         cavityConfig.waveguideMode,
@@ -263,7 +279,8 @@ export function OpenSourceEmCard({
       centerFreqMhz,
       bandwidthMhz,
       specOrder,
-      specTopology,
+      specReturnLossDb,
+      effectiveTopology,
       activeMatrix,
       cavityConfig,
       emLiveTuneOverrides,
@@ -271,8 +288,36 @@ export function OpenSourceEmCard({
     ],
   )
   currentDesignSigRef.current = currentDesignSig
+  const currentAsmDesign = useMemo<AsmCurrentDesign>(
+    () => ({
+      filterKind,
+      order: specOrder,
+      centerFreqMhz,
+      bandwidthMhz,
+      topology: effectiveTopology,
+      returnLossDb: specReturnLossDb,
+      matrix: targetRefMatrix,
+    }),
+    [
+      filterKind,
+      specOrder,
+      centerFreqMhz,
+      bandwidthMhz,
+      effectiveTopology,
+      specReturnLossDb,
+      targetRefMatrix,
+    ],
+  )
+  const currentAsmSessionSig = useMemo(
+    () => computeCurrentAsmSessionFingerprint(currentAsmDesign),
+    [currentAsmDesign],
+  )
+  const currentAsmSessionSigRef = useRef(currentAsmSessionSig)
+  currentAsmSessionSigRef.current = currentAsmSessionSig
   const isJobStale = Boolean(job?.originSig && job.originSig !== currentDesignSig)
-  const isExtAsmStale = Boolean(extAsmSession?.originSig && extAsmSession.originSig !== currentDesignSig)
+  const isExtAsmStale = Boolean(
+    extAsmSession?.originSig && extAsmSession.originSig !== currentAsmSessionSig,
+  )
 
   const extAsmSParamOption = useMemo<EChartsOption | null>(() => {
     const st = extAsmSession?.latest_step
@@ -443,7 +488,11 @@ export function OpenSourceEmCard({
             timerId = window.setTimeout(() => void pollOnce(), 2000)
           } else {
             setStopping(false)
-            if (data.status === 'completed') {
+            if (
+              data.status === 'completed' &&
+              job?.originSig &&
+              job.originSig === currentDesignSigRef.current
+            ) {
               clearStageStale('hfss')
             }
           }
@@ -653,10 +702,19 @@ export function OpenSourceEmCard({
     notify('success', '已送入 Stage ④ CME 诊断', `来源: ${job.solver.toUpperCase()} / ${job.s2p_filename}`)
   }
 
-  const targetRefMatrix = goldenMatrix ?? activeMatrix
   const supportsExternalAsm =
     EXTERNAL_ASM_SUPPORTED_KINDS.has(filterKind) &&
     !(filterKind === 'waveguide_iris' && cavityConfig.waveguideMode === 'circular')
+
+  const isAsmSessionFingerprintFresh = (session: ExternalAsmSessionState | null): boolean => {
+    if (!session?.originSig) return false
+    const currentSig = currentAsmSessionSigRef.current
+    if (session.originSig !== currentSig) return false
+    if (session.restoredFromCheckpoint) {
+      return computeRestoredAsmSessionFingerprint(session) === currentSig
+    }
+    return true
+  }
 
   const handleStartExtAsm = async () => {
     if (!supportsExternalAsm) return
@@ -669,7 +727,7 @@ export function OpenSourceEmCard({
     const ctrl = new AbortController()
     extAsmAbortRef.current = ctrl
     const myEpoch = ++extAsmEpochRef.current
-    const launchSig = currentDesignSig
+    const launchSig = currentAsmSessionSig
     setExtAsmBusy(true)
     setExtAsmErr(null)
     try {
@@ -678,7 +736,7 @@ export function OpenSourceEmCard({
         {
           filter_kind: filterKind,
           matrix: targetRefMatrix,
-          topology: specTopology,
+          topology: effectiveTopology,
           center_freq_mhz: centerFreqMhz,
           bandwidth_mhz: bandwidthMhz,
           base_payload: geom,
@@ -691,7 +749,7 @@ export function OpenSourceEmCard({
       )
       if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== extAsmEpochRef.current) return
       if (data) {
-        setExtAsmSession({ ...data, originSig: launchSig })
+        setExtAsmSession({ ...data, originSig: launchSig, restoredFromCheckpoint: false })
         setExtAsmOpen(true)
         notify('success', '已建立交互式外部 S2P ASM 闭环会话', `会话 ${data.session_id} · 共 ${Object.keys(data.current_vars_mm).length} 个优化变量`)
       }
@@ -713,43 +771,79 @@ export function OpenSourceEmCard({
     const ctrl = new AbortController()
     extAsmAbortRef.current = ctrl
     const myEpoch = ++extAsmEpochRef.current
-    const launchSig = currentDesignSigRef.current
+    const designNow = currentAsmDesign
     setExtAsmBusy(true)
     setExtAsmErr(null)
     try {
       const qs = new URLSearchParams({ filter_kind: filterKind, limit: '10' })
       const { data: listData } = await getJsonEnvelope<
-        Array<{ session_id: string; order: number; center_freq_mhz: number; bandwidth_mhz: number; iteration_count: number }>
+        Array<{
+          session_id: string
+          filter_kind?: string
+          topology?: string
+          order: number
+          center_freq_mhz: number
+          bandwidth_mhz: number
+          target_rl_db?: number
+          matrix_hash?: string
+          design_signature?: string
+          iteration_count: number
+        }>
       >(`/api/v1/em/asm/sessions?${qs.toString()}`, {
         signal: ctrl.signal,
         fallbackError: '查询历史外部 ASM 会话失败',
         timeoutMs: 12_000,
       })
       if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== extAsmEpochRef.current) return
-      const match =
-        (listData || []).find(
-          (item) =>
-            item.order === specOrder &&
-            Math.abs(item.center_freq_mhz - centerFreqMhz) <= Math.max(2, 0.01 * centerFreqMhz),
-        ) ?? (listData || [])[0]
-      if (!match) {
-        notify('info', '暂无可恢复的外部 ASM 持久化会话', `当前工艺族 (${filterKind}) 尚未保存过历史检查点`)
+      const candidates = (listData || []).filter((item) =>
+        matchesAsmSessionParams(item, designNow),
+      )
+      if (candidates.length === 0) {
+        const msg = '未找到与当前设计匹配的检查点'
+        setExtAsmErr(msg)
+        notify(
+          'warning',
+          msg,
+          `当前设计 (${filterKind} · N=${specOrder} · f0=${centerFreqMhz} MHz · BW=${bandwidthMhz} MHz · ${effectiveTopology.toUpperCase()}) 没有参数一致的持久化外部 ASM 会话，未载入任何旧设计。`,
+        )
         return
       }
-      const { data: restored } = await getJsonEnvelope<ExternalAsmSessionState>(
-        `/api/v1/em/asm/session/${encodeURIComponent(match.session_id)}`,
-        { signal: ctrl.signal, fallbackError: '恢复外部 ASM 会话失败', timeoutMs: 15_000 },
-      )
-      if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== extAsmEpochRef.current) return
-      if (restored) {
-        setExtAsmSession({ ...restored, originSig: launchSig })
+      for (const cand of candidates) {
+        let restored: ExternalAsmSessionState | null = null
+        try {
+          const { data } = await getJsonEnvelope<ExternalAsmSessionState>(
+            `/api/v1/em/asm/session/${encodeURIComponent(cand.session_id)}`,
+            { signal: ctrl.signal, fallbackError: '恢复外部 ASM 会话失败', timeoutMs: 15_000 },
+          )
+          restored = data ?? null
+        } catch (e) {
+          if (ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+          restored = null
+        }
+        if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== extAsmEpochRef.current) return
+        if (!restored || !matchesRestoredAsmSession(restored, designNow)) continue
+        // Rebuild originSig strictly from the restored session's own params/payload, never from launchSig.
+        const restoredOriginSig = computeRestoredAsmSessionFingerprint(restored)
+        setExtAsmSession({
+          ...restored,
+          originSig: restoredOriginSig,
+          restoredFromCheckpoint: true,
+        })
         setExtAsmOpen(true)
         notify(
           'success',
           `已从磁盘检查点恢复外部 ASM 会话 ${restored.session_id}`,
-          `已恢复 ${restored.iteration_count} 轮历史 · 几何签名 ${restored.current_geometry_hash ?? '--'}`,
+          `已恢复 ${restored.iteration_count} 轮历史 · 几何签名 ${restored.current_geometry_hash ?? '--'}${restored.design_signature ? ` · 设计签名 ${restored.design_signature}` : ''}`,
         )
+        return
       }
+      const msg = '未找到与当前设计匹配的检查点'
+      setExtAsmErr(msg)
+      notify(
+        'warning',
+        msg,
+        '历史外部 ASM 检查点的完整参数或矩阵指纹与当前设计不一致，已拒绝悄悄载入旧设计。',
+      )
     } catch (e) {
       if (!mountedRef.current || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
       setExtAsmErr(e instanceof Error ? e.message : String(e))
@@ -764,6 +858,14 @@ export function OpenSourceEmCard({
 
   const handleStepExtAsm = async (opts: { opensourceJobId?: string; s2pText?: string; label?: string }) => {
     if (!extAsmSession || extAsmBusy || isExtAsmStale) return
+    if (!isAsmSessionFingerprintFresh(extAsmSession)) {
+      notify(
+        'warning',
+        '当前设计与外部 ASM 会话指纹不一致，已禁止推进',
+        '请基于当前设计重新启动 ASM 会话后再导入 .s2p',
+      )
+      return
+    }
     extAsmAbortRef.current?.abort()
     const ctrl = new AbortController()
     extAsmAbortRef.current = ctrl
@@ -785,8 +887,13 @@ export function OpenSourceEmCard({
       )
       if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== extAsmEpochRef.current) return
       if (data) {
-        setExtAsmSession({ ...data, originSig: keptSig })
-        if (!keptSig || keptSig === currentDesignSigRef.current) {
+        const nextSession: ExternalAsmSessionState = {
+          ...data,
+          originSig: keptSig,
+          restoredFromCheckpoint: extAsmSession.restoredFromCheckpoint,
+        }
+        setExtAsmSession(nextSession)
+        if (isAsmSessionFingerprintFresh(nextSession)) {
           clearStageStale('hfss')
         }
         const step = data.latest_step
@@ -820,6 +927,14 @@ export function OpenSourceEmCard({
 
   const handleRollbackExtAsm = async () => {
     if (!extAsmSession || extAsmBusy || isExtAsmStale || extAsmSession.best_iter == null) return
+    if (!isAsmSessionFingerprintFresh(extAsmSession)) {
+      notify(
+        'warning',
+        '当前设计与外部 ASM 会话指纹不一致，已禁止回退写回',
+        '请基于当前设计重新启动 ASM 会话',
+      )
+      return
+    }
     extAsmAbortRef.current?.abort()
     const ctrl = new AbortController()
     extAsmAbortRef.current = ctrl
@@ -835,7 +950,11 @@ export function OpenSourceEmCard({
       )
       if (!mountedRef.current || ctrl.signal.aborted || myEpoch !== extAsmEpochRef.current) return
       if (data) {
-        setExtAsmSession({ ...data, originSig: keptSig })
+        setExtAsmSession({
+          ...data,
+          originSig: keptSig,
+          restoredFromCheckpoint: extAsmSession.restoredFromCheckpoint,
+        })
         notify('info', `已回退外部 ASM 至历史最优轮次 #${extAsmSession.best_iter}`)
       }
     } catch (e) {
@@ -851,7 +970,24 @@ export function OpenSourceEmCard({
   }
 
   const handleApplyExtAsmToStage2 = (useBest = false) => {
-    if (!extAsmSession || isExtAsmStale) return
+    if (!extAsmSession) return
+    const currentSig = currentAsmSessionSigRef.current
+    const restoredOwnSig = extAsmSession.restoredFromCheckpoint
+      ? computeRestoredAsmSessionFingerprint(extAsmSession)
+      : extAsmSession.originSig
+    if (
+      isExtAsmStale ||
+      !extAsmSession.originSig ||
+      extAsmSession.originSig !== currentSig ||
+      restoredOwnSig !== currentSig
+    ) {
+      notify(
+        'warning',
+        '当前设计与外部 ASM 会话指纹不一致，已禁止写回 Stage ②',
+        '恢复的检查点必须与当前规格、拓扑及矩阵指纹完全匹配，请重新启动或重建 ASM 会话',
+      )
+      return
+    }
     const payload = useBest && Object.keys(extAsmSession.best_payload || {}).length > 0
       ? extAsmSession.best_payload
       : extAsmSession.current_payload

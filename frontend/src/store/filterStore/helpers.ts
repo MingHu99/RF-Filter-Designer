@@ -3,6 +3,8 @@
  */
 
 import { deriveDefaultMasks } from '../../lib/rfMetrics'
+import { computeMatrixSignature } from '../../lib/requestEpoch'
+import { EMPTY_LIVE_TUNE_OVERRIDES } from '../cavityInvariants'
 import type {
   CatSessionBadge,
   FilterSpec,
@@ -12,6 +14,7 @@ import type {
   SnapshotCurve,
   SpecMaskRule,
   SpecPanelMode,
+  SynthFixAction,
   SynthTopologyConstraint,
   TopologyKind,
   WorkflowStage,
@@ -89,12 +92,172 @@ export function createDefaultAutoTzPair(): { real: number; imag: number }[] {
 }
 
 /**
+ * Maximum number of finite transmission zeros exactly realizable by each canonical topology.
+ * CT shares the backend CT endpoint triplets: capture floor((N-1)/2) TZs, so N=5 with ±j1.5 is exact.
+ */
+export function getTopologyTzCapacity(topology: TopologyKind | string, order: number): number {
+  const n = Number.isFinite(order) ? Math.max(0, Math.round(order)) : 0
+  switch (topology) {
+    case 'inline':
+      return 0
+    case 'ct':
+      return n >= 3 ? Math.floor((n - 1) / 2) : 0
+    case 'cq':
+      return n >= 4 ? 2 * Math.floor(n / 4) : 0
+    case 'box':
+      return n >= 4 && n % 2 === 0 ? n / 2 - 1 : 0
+    case 'extended_box':
+      return n >= 6 && n % 2 === 0 ? n / 2 - 1 : 0
+    case 'cul_de_sac':
+      return n >= 4 && n % 2 === 0 ? Math.max(0, n - 3) : 0
+    case 'folded':
+      return Math.max(0, n - 2)
+    case 'custom':
+      return n
+    default:
+      return 0
+  }
+}
+
+function pickSingleTzForCapacity(
+  tzs: FilterSpec['transmission_zeros'],
+): FilterSpec['transmission_zeros'] {
+  const preferred =
+    tzs.find((tz) => Math.abs(tz.real) < 1e-9 && Math.abs(tz.imag - 1.5) < 1e-9) ??
+    tzs.find((tz) => Math.abs(tz.real) < 1e-9 && tz.imag > 0) ??
+    tzs[0]
+  return [{ real: preferred.real, imag: preferred.imag }]
+}
+
+function makeTrimTzAction(
+  tzs: FilterSpec['transmission_zeros'],
+  capacity: number,
+): SynthFixAction | null {
+  if (tzs.length <= capacity) return null
+  if (capacity <= 0) {
+    return { id: 'clear_tz', label: '清空传输零点', patch: { transmission_zeros: [] } }
+  }
+  if (capacity === 1) {
+    const kept = pickSingleTzForCapacity(tzs)
+    const isPlusJ15 =
+      Math.abs(kept[0].real) < 1e-9 && Math.abs(kept[0].imag - 1.5) < 1e-9
+    return {
+      id: 'trim_tz_1',
+      label: isPlusJ15 ? '保留 1 个零点 (+j1.5)' : '保留 1 个零点',
+      patch: { transmission_zeros: kept },
+    }
+  }
+  return {
+    id: `trim_tz_${capacity}`,
+    label: `保留 ${capacity} 个零点`,
+    patch: { transmission_zeros: tzs.slice(0, capacity).map((tz) => ({ ...tz })) },
+  }
+}
+
+function findMinOrderForTzCapacity(
+  topology: TopologyKind,
+  currentOrder: number,
+  tzCount: number,
+): number | null {
+  const start = Math.max(1, Math.min(16, currentOrder))
+  for (let n = start; n <= 16; n += 1) {
+    if (getTopologyTzCapacity(topology, n) >= tzCount) return n
+  }
+  return null
+}
+
+function topologyLabel(topology: TopologyKind): string {
+  switch (topology) {
+    case 'ct':
+      return 'CT 三元组'
+    case 'cq':
+      return 'CQ 四元组'
+    case 'box':
+      return 'Box 盒型'
+    case 'extended_box':
+      return 'Ext. Box'
+    case 'cul_de_sac':
+      return 'Cul-de-Sac'
+    case 'inline':
+      return 'Inline 直连'
+    case 'folded':
+      return 'Folded'
+    default:
+      return topology
+  }
+}
+
+function buildCapacityConstraint(
+  spec: FilterSpec,
+  topology: TopologyKind,
+  capacity: number,
+): SynthTopologyConstraint {
+  const tzCount = spec.transmission_zeros.length
+  const label = topologyLabel(topology)
+  const actions: SynthFixAction[] = []
+
+  const trimAction = makeTrimTzAction(spec.transmission_zeros, capacity)
+  if (trimAction) actions.push(trimAction)
+
+  const raisedOrder = findMinOrderForTzCapacity(topology, Math.max(spec.order + 1, 1), tzCount)
+  if (raisedOrder !== null && raisedOrder <= 16) {
+    const isDualCt = topology === 'ct' && tzCount === 2
+    const raiseLabel = isDualCt
+      ? `升阶至 N=${raisedOrder}（双 CT）`
+      : `升阶至 N=${raisedOrder}（${label} 容量 ${getTopologyTzCapacity(topology, raisedOrder)}）`
+    actions.push({
+      id: `raise_order_${raisedOrder}`,
+      label: raiseLabel,
+      patch: { order: raisedOrder },
+    })
+  }
+
+  if (topology === 'ct' || topology === 'box' || topology === 'extended_box' || topology === 'cul_de_sac') {
+    const cqMinOrder = Math.max(4, spec.order)
+    const neededCqOrder = findMinOrderForTzCapacity('cq', cqMinOrder, tzCount)
+    if (neededCqOrder !== null) {
+      actions.push({
+        id: 'switch_to_cq',
+        label: '切换为 CQ 四元组',
+        patch:
+          neededCqOrder !== spec.order
+            ? { topology: 'cq', order: neededCqOrder }
+            : { topology: 'cq' },
+      })
+    }
+  }
+
+  if (actions.length < 3) {
+    actions.push({
+      id: 'switch_to_folded',
+      label: '切换为 Folded（保留零点）',
+      patch: { topology: 'folded' },
+    })
+  }
+
+  const capacityHint =
+    topology === 'ct'
+      ? `${label} 在 N=${spec.order} 时最大有限传输零点容量为 ${capacity}（CT 共享端点三元组）`
+      : `${label} 在 N=${spec.order} 时最大有限传输零点容量为 ${capacity}`
+  return {
+    code: `${topology}_tz_capacity` as SynthTopologyConstraint['code'],
+    label,
+    maxTz: capacity,
+    tzCount,
+    ...(raisedOrder !== null && raisedOrder <= 16 ? { suggestedOrder: raisedOrder } : {}),
+    message: `${capacityHint}，当前设置 ${tzCount} 个零点不可精确实现；请保留 ${capacity} 个零点、升阶或切换拓扑`,
+    actions,
+  }
+}
+
+/**
  * Normalize a partial spec update so order, topology, prototype, and transmission zeros
  * stay mutually consistent without forcing manual TZ deletion/addition:
  *  - Switching to zero-free `inline` automatically clears finite transmission zeros.
  *  - Switching from 0 TZs to any zero-capable cross-coupled topology automatically adds
- *    two symmetric TZs (±j1.5), switches prototype to generalized_chebyshev, and ensures
- *    order meets the topology minimum/parity constraint.
+ *    default TZs according to the exact topology capacity (1 × +j1.5 when capacity == 1,
+ *    symmetric ±j1.5 pair when capacity >= 2), switches prototype to generalized_chebyshev,
+ *    and ensures order meets the topology minimum/parity constraint.
  *  - Changing order trims excess TZs and adapts incompatible topologies cleanly.
  */
 export function normalizeSpecPatch(
@@ -131,8 +294,19 @@ export function normalizeSpecPatch(
         }
       }
       if (!explicitTzs && prevSpec.transmission_zeros.length === 0) {
-        next.transmission_zeros = createDefaultAutoTzPair()
-        if (!explicitProto && next.prototype !== 'generalized_chebyshev') {
+        const capacity = getTopologyTzCapacity(next.topology, next.order)
+        if (capacity === 1) {
+          next.transmission_zeros = [{ real: 0, imag: 1.5 }]
+        } else if (capacity >= 2) {
+          next.transmission_zeros = createDefaultAutoTzPair()
+        } else {
+          next.transmission_zeros = []
+        }
+        if (
+          next.transmission_zeros.length > 0 &&
+          !explicitProto &&
+          next.prototype !== 'generalized_chebyshev'
+        ) {
           next.prototype = 'generalized_chebyshev'
         }
       }
@@ -175,7 +349,63 @@ export function normalizeSpecPatch(
 }
 
 export function validateSynthSpecPreflight(spec: FilterSpec): SynthTopologyConstraint | null {
-  if (spec.topology === 'box' && (spec.order < 4 || spec.order % 2 !== 0)) {
+  const topo = spec.topology
+  const tzCount = spec.transmission_zeros.length
+
+  const raiseAction = (order: number, labelPrefix = '升至'): SynthFixAction => ({
+    id: `raise_order_${order}`,
+    label: `${labelPrefix} N=${order}`,
+    patch: { order },
+  })
+  const switchFoldedAction: SynthFixAction = {
+    id: 'switch_to_folded',
+    label: '切换 Folded',
+    patch: { topology: 'folded' },
+  }
+
+  if (topo === 'inline' && tzCount > 0) {
+    return {
+      code: 'inline_tz',
+      label: 'Inline 直连',
+      maxTz: 0,
+      tzCount,
+      message: `Inline 直连拓扑不支持传输零点（当前 ${tzCount} 个）；请清空零点或切换为可带零点拓扑`,
+      actions: [
+        {
+          id: 'clear_tz',
+          label: '清空传输零点',
+          patch: { transmission_zeros: [] },
+        },
+        {
+          id: 'switch_to_folded',
+          label: '切换为 Folded（保留零点）',
+          patch: { topology: 'folded' },
+        },
+      ],
+    }
+  }
+
+  if (topo === 'ct' && spec.order < 3) {
+    const suggestedOrder = 3
+    return {
+      code: 'ct_order',
+      label: 'CT 三元组',
+      minOrder: 3,
+      evenOnly: false,
+      suggestedOrder,
+      message: `CT 三元组拓扑要求阶数 N ≥ 3（当前 N=${spec.order} 不支持）`,
+      actions: [
+        raiseAction(suggestedOrder),
+        switchFoldedAction,
+        {
+          id: 'switch_to_inline',
+          label: '切换为 Inline',
+          patch: { topology: 'inline' },
+        },
+      ],
+    }
+  }
+  if (topo === 'box' && (spec.order < 4 || spec.order % 2 !== 0)) {
     const suggestedOrder = Math.min(
       16,
       Math.max(4, spec.order % 2 === 0 ? spec.order : spec.order + 1),
@@ -187,9 +417,18 @@ export function validateSynthSpecPreflight(spec: FilterSpec): SynthTopologyConst
       evenOnly: true,
       suggestedOrder,
       message: `Box 盒型拓扑要求偶数阶 N ≥ 4（当前 N=${spec.order} 不支持）`,
+      actions: [
+        raiseAction(suggestedOrder),
+        {
+          id: 'switch_to_cq',
+          label: '切换为 CQ 四元组',
+          patch: { topology: 'cq', order: Math.max(4, spec.order) },
+        },
+        switchFoldedAction,
+      ],
     }
   }
-  if (spec.topology === 'extended_box' && (spec.order < 6 || spec.order % 2 !== 0)) {
+  if (topo === 'extended_box' && (spec.order < 6 || spec.order % 2 !== 0)) {
     const suggestedOrder = Math.min(
       16,
       Math.max(6, spec.order % 2 === 0 ? spec.order : spec.order + 1),
@@ -201,19 +440,30 @@ export function validateSynthSpecPreflight(spec: FilterSpec): SynthTopologyConst
       evenOnly: true,
       suggestedOrder,
       message: `Ext. Box 拓扑要求偶数阶 N ≥ 6（当前 N=${spec.order} 不支持）`,
+      actions: [raiseAction(suggestedOrder), switchFoldedAction],
     }
   }
-  if (spec.topology === 'cq' && spec.order < 4) {
+  if (topo === 'cq' && spec.order < 4) {
+    const suggestedOrder = 4
     return {
       code: 'cq_order',
       label: 'CQ 四元组',
       minOrder: 4,
       evenOnly: false,
-      suggestedOrder: 4,
+      suggestedOrder,
       message: `CQ 四元组拓扑要求阶数 N ≥ 4（当前 N=${spec.order} 不支持）`,
+      actions: [
+        raiseAction(suggestedOrder),
+        switchFoldedAction,
+        {
+          id: 'switch_to_ct',
+          label: '切换为 CT 三元组',
+          patch: { topology: 'ct', order: Math.max(3, spec.order) },
+        },
+      ],
     }
   }
-  if (spec.topology === 'cul_de_sac' && (spec.order < 4 || spec.order % 2 !== 0)) {
+  if (topo === 'cul_de_sac' && (spec.order < 4 || spec.order % 2 !== 0)) {
     const suggestedOrder = Math.min(
       16,
       Math.max(4, spec.order % 2 === 0 ? spec.order : spec.order + 1),
@@ -225,13 +475,39 @@ export function validateSynthSpecPreflight(spec: FilterSpec): SynthTopologyConst
       evenOnly: true,
       suggestedOrder,
       message: `Cul-de-Sac 拓扑要求偶数阶 N ≥ 4（当前 N=${spec.order} 不支持）`,
+      actions: [
+        raiseAction(suggestedOrder),
+        {
+          id: 'switch_to_cq',
+          label: '切换为 CQ 四元组',
+          patch: { topology: 'cq', order: Math.max(4, spec.order) },
+        },
+        switchFoldedAction,
+      ],
     }
   }
-  if (spec.transmission_zeros.length > spec.order) {
+
+  if (topo === 'ct' || topo === 'cq' || topo === 'box' || topo === 'extended_box' || topo === 'cul_de_sac') {
+    const capacity = getTopologyTzCapacity(topo, spec.order)
+    if (tzCount > capacity) {
+      return buildCapacityConstraint(spec, topo, capacity)
+    }
+  }
+
+  if (tzCount > spec.order) {
     return {
       code: 'tz_exceeds_order',
       label: '传输零点超限',
-      message: `传输零点数 (${spec.transmission_zeros.length}) 超过滤波器阶数 N=${spec.order}，请移除多余零点或提高阶数`,
+      maxTz: spec.order,
+      tzCount,
+      message: `传输零点数 (${tzCount}) 超过滤波器阶数 N=${spec.order}，请移除多余零点或提高阶数`,
+      actions: [
+        makeTrimTzAction(spec.transmission_zeros, spec.order) ?? {
+          id: 'clear_tz',
+          label: '清空传输零点',
+          patch: { transmission_zeros: [] },
+        },
+      ],
     }
   }
   return null
@@ -245,12 +521,143 @@ export const EMPTY_STALE_STAGES: Record<WorkflowStage, string | null> = {
   analysis: null,
 }
 
+export const EMPTY_DISMISSED_STALE_STAGES: Record<WorkflowStage, boolean> = {
+  synth: false,
+  em: false,
+  hfss: false,
+  debug: false,
+  analysis: false,
+}
+
 export const DEFAULT_SPEC_MODE_BY_STAGE: Record<WorkflowStage, SpecPanelMode> = {
   synth: 'pinned',
   em: 'rail',
   hfss: 'rail',
   debug: 'rail',
   analysis: 'rail',
+}
+
+function fingerprintNumber(v: number): number | null {
+  return Number.isFinite(v) ? Number(v.toFixed(6)) : null
+}
+
+/**
+ * Stable design fingerprint covering electrical spec + coupling matrix so cached
+ * EM/ASM/live-tune/CME/CAT results from an old design can never silently mix into
+ * a new design's geometry export or formal sign-off pack.
+ */
+export function computeDesignFingerprint(
+  spec: FilterSpec,
+  matrix: number[][] | null | undefined,
+): string {
+  const unloadedQ = Array.isArray(spec.unloaded_q)
+    ? spec.unloaded_q.map((v) => fingerprintNumber(v))
+    : typeof spec.unloaded_q === 'number'
+      ? fingerprintNumber(spec.unloaded_q)
+      : null
+  return JSON.stringify([
+    spec.filter_type,
+    spec.prototype,
+    spec.order,
+    fingerprintNumber(spec.return_loss_db),
+    fingerprintNumber(spec.stopband_attenuation_db),
+    fingerprintNumber(spec.center_freq_mhz),
+    fingerprintNumber(spec.bandwidth_mhz),
+    unloadedQ,
+    spec.topology,
+    spec.transmission_zeros.map((tz) => [fingerprintNumber(tz.real), fingerprintNumber(tz.imag)]),
+    computeMatrixSignature(matrix ?? null),
+  ])
+}
+
+/** True iff a cached result was produced for the exact current design fingerprint. */
+export function isOriginSigFresh(
+  originSig: string | null | undefined,
+  currentFingerprint: string,
+): boolean {
+  return typeof originSig === 'string' && originSig.length > 0 && originSig === currentFingerprint
+}
+
+export interface FreshDesignDataSnapshot {
+  emSmData: Record<string, unknown> | null
+  planarAsmConverged: FilterWorkbenchState['planarAsmConverged']
+  emLiveTuneOverrides: FilterWorkbenchState['emLiveTuneOverrides']
+  cmeResultData: Record<string, unknown> | null
+  catSessionData: Record<string, unknown> | null
+}
+
+/**
+ * Select ONLY the cached EM/ASM/live-tune/CME/CAT results whose origin fingerprint matches the
+ * current electrical spec + matrix. Stale results are returned as null/empty and can never leak
+ * silently into geometry exports or formal sign-off packs, even after dismissing a stale banner.
+ */
+export function selectFreshDesignData(
+  state: Pick<
+    FilterWorkbenchState,
+    | 'spec'
+    | 'activeMatrix'
+    | 'emSmData'
+    | 'emSmDataOriginSig'
+    | 'planarAsmConverged'
+    | 'planarAsmConvergedOriginSig'
+    | 'emLiveTuneOverrides'
+    | 'emLiveTuneOverridesOriginSig'
+    | 'cmeResultData'
+    | 'cmeResultDataOriginSig'
+    | 'catSessionData'
+    | 'catSessionDataOriginSig'
+  >,
+): FreshDesignDataSnapshot {
+  const currentFingerprint = computeDesignFingerprint(state.spec, state.activeMatrix)
+  return {
+    emSmData: isOriginSigFresh(state.emSmDataOriginSig, currentFingerprint)
+      ? state.emSmData
+      : null,
+    planarAsmConverged: isOriginSigFresh(
+      state.planarAsmConvergedOriginSig,
+      currentFingerprint,
+    )
+      ? state.planarAsmConverged
+      : null,
+    emLiveTuneOverrides: isOriginSigFresh(
+      state.emLiveTuneOverridesOriginSig,
+      currentFingerprint,
+    )
+      ? state.emLiveTuneOverrides
+      : { ...EMPTY_LIVE_TUNE_OVERRIDES },
+    cmeResultData: isOriginSigFresh(state.cmeResultDataOriginSig, currentFingerprint)
+      ? state.cmeResultData
+      : null,
+    catSessionData: isOriginSigFresh(state.catSessionDataOriginSig, currentFingerprint)
+      ? state.catSessionData
+      : null,
+  }
+}
+
+/** Canonical request fingerprint for single-flight synthesis coalescing. */
+export function computeSynthRequestKey(
+  spec: FilterSpec,
+  predistortQu: number | null,
+  numPoints: number,
+  spanFactor: number,
+): string {
+  return JSON.stringify({
+    spec: {
+      filter_type: spec.filter_type,
+      prototype: spec.prototype,
+      order: spec.order,
+      return_loss_db: spec.return_loss_db,
+      stopband_attenuation_db: spec.stopband_attenuation_db,
+      center_freq_mhz: spec.center_freq_mhz,
+      bandwidth_mhz: spec.bandwidth_mhz,
+      unloaded_q: spec.unloaded_q,
+      transmission_zeros: spec.transmission_zeros,
+      topology: spec.topology,
+    },
+    predistortQu,
+    numPoints,
+    spanFactor,
+  })
 }
 
 export function currentExportMatrix(state: FilterWorkbenchState) {

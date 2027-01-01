@@ -131,6 +131,62 @@ def build_initial_jacobian(
     return B
 
 
+@dataclass(frozen=True)
+class BpfMetrics:
+    covered: bool
+    rl_db: float
+    il_db: float
+    output_rl_db: float
+    detuned: bool
+
+    def meets_target(self, target_rl_db: float) -> bool:
+        # Allow 1 dB of port imbalance. A matched attenuator or active gain is
+        # not a valid passive passband, even if both reflections are small.
+        return (
+            self.covered and not self.detuned
+            and self.rl_db >= target_rl_db
+            and self.output_rl_db >= target_rl_db - 1.0
+            and -0.5 <= self.il_db <= 3.0
+        )
+
+
+def evaluate_bpf_metrics(
+    freq_mhz: np.ndarray,
+    s11: np.ndarray,
+    s21: np.ndarray,
+    s22: np.ndarray,
+    *,
+    center_freq_mhz: float,
+    bandwidth_mhz: float,
+    detuned: bool = False,
+) -> BpfMetrics:
+    """Require the requested sweep span and use the common RF passband convention."""
+    from app.core.band_metrics import bandpass_edges_mhz, passband_mask
+
+    freq = np.asarray(freq_mhz, dtype=float)
+    f_lo, f_hi = bandpass_edges_mhz(center_freq_mhz, bandwidth_mhz)
+    tol = max(1e-6, 1e-9 * max(abs(f_hi), 1.0))
+    mask = passband_mask(freq, center_freq_mhz, bandwidth_mhz)
+    if (
+        np.count_nonzero(mask) < 2
+        or not np.all(np.isfinite(freq))
+        or np.min(freq) > f_lo + tol
+        or np.max(freq) < f_hi - tol
+        or any(np.shape(s) != freq.shape or not np.all(np.isfinite(s)) for s in (s11, s21, s22))
+    ):
+        # Finite sentinels keep the legacy (RL, IL) interface JSON-safe.
+        return BpfMetrics(False, 0.0, 99.0, 0.0, detuned)
+
+    def loss_db(samples: np.ndarray) -> np.ndarray:
+        return -20.0 * np.log10(np.maximum(np.abs(np.asarray(samples)[mask]), 1e-12))
+
+    insertion_loss = loss_db(s21)
+    return BpfMetrics(
+        True, float(np.min(loss_db(s11))), float(np.max(insertion_loss)),
+        float(np.min(loss_db(s22))), detuned or bool(np.min(insertion_loss) < -0.5),
+    )
+
+
 def evaluate_passband_metrics(
     freq_mhz: np.ndarray,
     s11: np.ndarray,
@@ -140,13 +196,14 @@ def evaluate_passband_metrics(
     bandwidth_mhz: float,
     is_lowpass: bool = False,
 ) -> tuple[float, float]:
-    """Compute worst in-band return loss (dB, positive) and worst in-band insertion loss (dB, positive)."""
-    if is_lowpass:
-        mask = (freq_mhz >= 0.05 * center_freq_mhz) & (freq_mhz <= 0.92 * center_freq_mhz)
-    else:
-        from app.core.band_metrics import passband_mask
-
-        mask = passband_mask(freq_mhz, center_freq_mhz, bandwidth_mhz, edge_omega=1.0)
+    """Worst input RL and IL. An uncovered bandpass returns (0, 99) dB."""
+    if not is_lowpass:
+        metrics = evaluate_bpf_metrics(
+            freq_mhz, s11, s21, s11,
+            center_freq_mhz=center_freq_mhz, bandwidth_mhz=bandwidth_mhz,
+        )
+        return metrics.rl_db, metrics.il_db
+    mask = (freq_mhz >= 0.05 * center_freq_mhz) & (freq_mhz <= 0.92 * center_freq_mhz)
     if not np.any(mask):
         mask = np.ones_like(freq_mhz, dtype=bool)
     s11_mag = np.maximum(np.abs(s11[mask]), 1e-12)

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { BookOpen, ChevronDown, Grid3x3, Loader2, Minus, Pin, PinOff, Plus, RotateCcw, Sparkles } from 'lucide-react'
+import { AlertTriangle, BookOpen, ChevronDown, Grid3x3, Loader2, Minus, Pin, PinOff, Plus, RotateCcw, Sparkles } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { getJsonEnvelope } from '../lib/apiClient'
 import { isMatrixModified, sameCell } from '../lib/rfMetrics'
@@ -112,6 +112,7 @@ export function MatrixTuner() {
     selectedCell,
     hoveredCell,
     pinnedCells,
+    topologyMismatch,
     setSelectedCell,
     setHoveredCell,
     togglePinCell,
@@ -131,6 +132,7 @@ export function MatrixTuner() {
       selectedCell: s.selectedCell,
       hoveredCell: s.hoveredCell,
       pinnedCells: s.pinnedCells,
+      topologyMismatch: s.topologyMismatch,
       setSelectedCell: s.setSelectedCell,
       setHoveredCell: s.setHoveredCell,
       togglePinCell: s.togglePinCell,
@@ -266,7 +268,6 @@ export function MatrixTuner() {
       ...spec,
       order: n,
       topology: target,
-      transmission_zeros: [],
     })
     if (violation) return
     if (matrixDirty && target !== goldenResult.topology) {
@@ -423,7 +424,6 @@ export function MatrixTuner() {
                     ...spec,
                     order: n,
                     topology: t.id,
-                    transmission_zeros: [],
                   })
                   const disabled = isSynthesizing || violation !== null
                   return (
@@ -446,6 +446,22 @@ export function MatrixTuner() {
                   )
                 })}
               </div>
+              {topologyMismatch && topologyMismatch.source === 'transform' && (
+                <div className="rf-banner warn text-[10.5px] flex-col items-start gap-1">
+                  <div className="flex items-start gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      目标 {topologyMismatch.requestedTopology.toUpperCase()} 拓扑未实现，已回退{' '}
+                      {topologyMismatch.realizedTopology.toUpperCase()}（实际矩阵拓扑以返回结果为准）
+                    </span>
+                  </div>
+                  {topologyMismatch.warnings.map((w, idx) => (
+                    <div key={idx} className="text-[10px]" style={{ color: 'var(--t2)' }}>
+                      • {w}
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div className="pt-1.5 space-y-1" style={{ borderTop: '1px solid var(--ln)' }}>
                 <div className="flex items-center justify-between text-[10px]" style={{ color: 'var(--t3)' }}>
@@ -471,7 +487,7 @@ export function MatrixTuner() {
                     </button>
                   )}
                 </div>
-                <div className="flex flex-wrap gap-1">
+              <div className="flex flex-wrap gap-1">
                   {Array.from({ length: n }, (_, k) => k + 1).map((node) => (
                     <button
                       key={node}
@@ -639,8 +655,8 @@ export function MatrixTuner() {
                                 {isDiag ? '·' : enabled ? '1' : '0'}
                               </button>
                             )
-                          })}
-                        </div>
+                })}
+              </div>
                       ))}
                     </div>
                   </div>

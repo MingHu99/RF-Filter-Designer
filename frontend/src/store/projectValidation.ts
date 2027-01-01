@@ -275,6 +275,11 @@ function validateCachedSpaceMapping(raw: unknown): Record<string, unknown> | nul
 export function sanitizeCachedResults(raw: unknown, order: number): ProjectCachedResults | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const c = raw as Record<string, unknown>
+  const readOriginSig = (key: string): string | null | undefined => {
+    if (!Object.prototype.hasOwnProperty.call(c, key)) return undefined
+    const val = c[key]
+    return typeof val === 'string' && val.length > 0 ? val : null
+  }
   const validatedResp = validateCachedResponse(c.response)
   const validatedGolden = validateCachedMatrixResult(c.golden_result, order)
   const validatedBase = validateCachedMatrixResult(c.synthesized_baseline, order)
@@ -303,6 +308,7 @@ export function sanitizeCachedResults(raw: unknown, order: number): ProjectCache
     em_tap_sweep: validateCachedTapSweep(c.em_tap_sweep),
     em_calibration: validateCachedCalibration(c.em_calibration),
     em_space_mapping: validateCachedSpaceMapping(c.em_space_mapping),
+    em_space_mapping_origin_sig: readOriginSig('em_space_mapping_origin_sig'),
     coax_auto_asm_summary:
       c.coax_auto_asm_summary &&
       typeof c.coax_auto_asm_summary === 'object' &&
@@ -342,6 +348,8 @@ export function sanitizeCachedResults(raw: unknown, order: number): ProjectCache
         updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : Date.now(),
       }
     })(),
+    planar_asm_converged_origin_sig: readOriginSig('planar_asm_converged_origin_sig'),
+    em_live_tune_overrides_origin_sig: readOriginSig('em_live_tune_overrides_origin_sig'),
     em_scene_data: validateCachedSceneData(c.em_scene_data),
     em_cnc_tol:
       c.em_cnc_tol && typeof c.em_cnc_tol === 'object' && !Array.isArray(c.em_cnc_tol)
@@ -352,12 +360,14 @@ export function sanitizeCachedResults(raw: unknown, order: number): ProjectCache
       c.cat_session && typeof c.cat_session === 'object' && !Array.isArray(c.cat_session)
         ? (c.cat_session as Record<string, unknown>)
         : null,
+    cat_session_origin_sig: readOriginSig('cat_session_origin_sig'),
     cme_s2p_text: typeof c.cme_s2p_text === 'string' ? c.cme_s2p_text : null,
     cme_source_label: typeof c.cme_source_label === 'string' ? c.cme_source_label : null,
     cme_result:
       c.cme_result && typeof c.cme_result === 'object' && !Array.isArray(c.cme_result)
         ? (c.cme_result as Record<string, unknown>)
         : null,
+    cme_result_origin_sig: readOriginSig('cme_result_origin_sig'),
     cme_applied_indices: Array.isArray(c.cme_applied_indices)
       ? c.cme_applied_indices.filter((n): n is number => typeof n === 'number' && Number.isInteger(n))
       : null,

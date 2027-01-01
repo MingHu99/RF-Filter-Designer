@@ -181,12 +181,43 @@ export interface MatrixHistoryEntry {
 }
 
 export interface SynthTopologyConstraint {
-  code: 'tz_exceeds_order' | 'box_order' | 'extended_box_order' | 'cq_order' | 'cul_de_sac_order'
+  code:
+    | 'tz_exceeds_order'
+    | 'inline_tz'
+    | 'ct_order'
+    | 'cq_order'
+    | 'box_order'
+    | 'extended_box_order'
+    | 'cul_de_sac_order'
+    | 'ct_tz_capacity'
+    | 'cq_tz_capacity'
+    | 'box_tz_capacity'
+    | 'extended_box_tz_capacity'
+    | 'cul_de_sac_tz_capacity'
   label: string
   minOrder?: number
   evenOnly?: boolean
   suggestedOrder?: number
+  maxTz?: number
+  tzCount?: number
   message: string
+  /** One-click structured remediation patches applied via setSpec(action.patch). */
+  actions?: SynthFixAction[]
+}
+
+export interface SynthFixAction {
+  id: string
+  label: string
+  patch: Partial<FilterSpec>
+}
+
+export interface TopologyMismatchState {
+  requestedTopology: string
+  realizedTopology: string
+  targetMet: boolean | null
+  warnings: string[]
+  maxSError?: number | null
+  source: 'synthesis' | 'transform'
 }
 
 export interface FilterWorkbenchState {
@@ -208,6 +239,8 @@ export interface FilterWorkbenchState {
   polynomials: PolynomialSummary | null
   response: FrequencyResponse | null
   diagnostics: Diagnostics | null
+  /** Set when the requested topology was not realized exactly (silent backend fallback detection). */
+  topologyMismatch: TopologyMismatchState | null
 
   selectedCell: [number, number] | null
   hoveredCell: [number, number] | null
@@ -235,17 +268,22 @@ export interface FilterWorkbenchState {
   emTapSweep: Record<string, unknown> | null
   emCalData: Record<string, unknown> | null
   emSmData: Record<string, unknown> | null
+  emSmDataOriginSig: string | null
   planarAsmConverged: PlanarAsmConvergedState | null
+  planarAsmConvergedOriginSig: string | null
   emSceneData: Record<string, unknown> | null
   emCncTolData: Record<string, unknown> | null
   wave3FamilyData: Wave3FamilyData
   catSessionData: Record<string, unknown> | null
+  catSessionDataOriginSig: string | null
   cmeS2pText: string
   cmeSourceLabel: string
   cmeResultData: Record<string, unknown> | null
+  cmeResultDataOriginSig: string | null
   currentProjectId: string | null
   managedProjects: ManagedProjectSummary[]
   emLiveTuneOverrides: EmLiveTuneOverrides
+  emLiveTuneOverridesOriginSig: string | null
   symTuneLock: boolean
   hfssHalfSymmetry: boolean
   cmeAppliedIndices: number[]
@@ -265,6 +303,8 @@ export interface FilterWorkbenchState {
   tuningTimeline: TuningRoundSnapshot[]
   activeTimelineId: string | null
   staleStages: Record<WorkflowStage, string | null>
+  /** UI-only dismissal flags: hiding the banner NEVER clears staleStages truth. */
+  dismissedStaleStages: Record<WorkflowStage, boolean>
   hfssDrawerOpen: boolean
   hfssPillStatus: { stage: string; version: string; label: string } | null
   pendingHfssAction: { mode: 'sync' | 'solve'; nonce: number } | null
@@ -332,6 +372,8 @@ export interface FilterWorkbenchState {
   clearTuningTimeline: () => void
   markDownstreamStale: (fromStage: WorkflowStage, reason: string) => void
   clearStageStale: (stage: WorkflowStage) => void
+  dismissStageStale: (stage: WorkflowStage) => void
+  clearTopologyMismatch: () => void
   setHfssDrawerOpen: (open: boolean) => void
   setHfssPillStatus: (status: { stage: string; version: string; label: string } | null) => void
   clearPendingHfssAction: () => void

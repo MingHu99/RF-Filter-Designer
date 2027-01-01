@@ -16,9 +16,11 @@ import { EMPTY_LIVE_TUNE_OVERRIDES } from '../cavityInvariants'
 import {
   DEFAULT_MASKS,
   DEFAULT_SPEC,
+  EMPTY_DISMISSED_STALE_STAGES,
   EMPTY_STALE_STAGES,
   appendHistoryEntry,
   cloneMatrix,
+  computeSynthRequestKey,
   isValidTopologyKind,
   normalizeSpecPatch,
   validateSynthSpecPreflight,
@@ -38,6 +40,7 @@ import type {
   PhysViewportMode,
   PolynomialSummary,
   SynthesizeResponseData,
+  TopologyMismatchState,
   WorkflowStage,
 } from './types'
 
@@ -59,6 +62,7 @@ export function createSynthSlice(
   | 'polynomials'
   | 'response'
   | 'diagnostics'
+  | 'topologyMismatch'
   | 'selectedCell'
   | 'hoveredCell'
   | 'pinnedCells'
@@ -78,6 +82,7 @@ export function createSynthSlice(
   | 'isSynthesizing'
   | 'predistortQu'
   | 'setSpec'
+  | 'clearTopologyMismatch'
   | 'setPredistortQu'
   | 'setSpanFactor'
   | 'setSelectedCell'
@@ -107,6 +112,12 @@ export function createSynthSlice(
   | 'undo'
   | 'redo'
 > {
+  let inFlightSynth: {
+    key: string
+    epoch: number
+    promise: Promise<boolean>
+  } | null = null
+
   return {
     spec: DEFAULT_SPEC,
     numPoints: 401,
@@ -121,6 +132,7 @@ export function createSynthSlice(
     polynomials: null,
     response: null,
     diagnostics: null,
+    topologyMismatch: null,
 
     selectedCell: [1, 4],
     hoveredCell: null,
@@ -150,6 +162,7 @@ export function createSynthSlice(
         return {
           isSynthesizing: false,
           spec: nextSpec,
+          topologyMismatch: null,
           staleStages: {
             ...s.staleStages,
             synth: '设计指标已变更，请重新综合',
@@ -158,9 +171,11 @@ export function createSynthSlice(
             debug: '设计指标已更新',
             analysis: '设计指标已更新',
           },
+          dismissedStaleStages: { ...EMPTY_DISMISSED_STALE_STAGES },
           ...(orderChanged
             ? {
                 emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+                emLiveTuneOverridesOriginSig: null,
                 cmeAppliedIndices: [],
                 cmeRecommendedDepths: {},
                 tuningTimeline: [],
@@ -176,10 +191,12 @@ export function createSynthSlice(
         }
       })
     },
+    clearTopologyMismatch: () => set({ topologyMismatch: null }),
     setPredistortQu: (qu) => {
       runtime.synthEpoch.invalidate()
       set((s) => ({
         isSynthesizing: false,
+        topologyMismatch: null,
         predistortQu:
           typeof qu === 'number' && Number.isFinite(qu) && qu > 50
             ? Math.min(1e7, Math.round(qu))
@@ -192,6 +209,7 @@ export function createSynthSlice(
           debug: '有损预失真配置已变更',
           analysis: '有损预失真配置已变更',
         },
+        dismissedStaleStages: { ...EMPTY_DISMISSED_STALE_STAGES },
       }))
     },
     setSpanFactor: (sf) => {
@@ -202,6 +220,7 @@ export function createSynthSlice(
       } else {
         set((s) => ({
           staleStages: { ...s.staleStages, synth: '扫频倍数 Span 已调整' },
+          dismissedStaleStages: { ...s.dismissedStaleStages, synth: false },
         }))
       }
     },
@@ -421,11 +440,18 @@ export function createSynthSlice(
         wave3FamilyData: { ...EMPTY_WAVE3_FAMILY_DATA },
         hydratedCaches: { unitSim: false, tapSweep: false, sceneData: false },
         staleStages: { ...EMPTY_STALE_STAGES },
+        dismissedStaleStages: { ...EMPTY_DISMISSED_STALE_STAGES },
+        topologyMismatch: null,
+        emSmDataOriginSig: null,
+        planarAsmConvergedOriginSig: null,
+        emLiveTuneOverridesOriginSig: null,
+        cmeResultDataOriginSig: null,
+        catSessionDataOriginSig: null,
       })
       await get().synthesize()
     },
 
-    synthesize: async () => {
+    synthesize: () => {
       const st0 = get()
       if (st0.spec.topology === 'custom') {
         const expectedDim = st0.spec.order + 2
@@ -435,13 +461,26 @@ export function createSynthSlice(
         const msg = '当前为自定义稀疏拓扑，请先在右侧「自定义稀疏掩码」按新阶数生成掩码，或切换标准拓扑后再重新综合。'
         set({ error: msg, isSynthesizing: false })
         st0.notify('warning', '无法执行综合：缺少匹配阶数的自定义掩码', msg)
-        return false
+        return Promise.resolve(false)
       }
       const preflight = validateSynthSpecPreflight(st0.spec)
       if (preflight) {
         set({ error: preflight.message, isSynthesizing: false })
         get().notify('error', '无法执行综合：指标与拓扑约束冲突', preflight.message)
-        return false
+        return Promise.resolve(false)
+      }
+      const requestKey = computeSynthRequestKey(
+        st0.spec,
+        st0.predistortQu,
+        st0.numPoints,
+        st0.spanFactor,
+      )
+      if (
+        inFlightSynth &&
+        inFlightSynth.key === requestKey &&
+        runtime.synthEpoch.isCurrent(inFlightSynth.epoch)
+      ) {
+        return inFlightSynth.promise
       }
       const reqEpoch = runtime.synthEpoch.next()
       runtime.simEpoch.invalidate()
@@ -455,93 +494,133 @@ export function createSynthSlice(
         pinnedCells,
         selectedCell,
         goldenResult,
-      } = get()
-      set({ isSynthesizing: true, error: null })
-      try {
-        const { data, envelope } = await postJsonEnvelope<SynthesizeResponseData>(
-          '/api/v1/synth/matrix',
-          {
-            spec,
-            num_points: numPoints,
-            span_factor: spanFactor,
-            ...(predistortQu !== null ? { predistort_qu: predistortQu } : {}),
-          },
-          { timeoutMs: 30_000, fallbackError: '耦合矩阵综合失败' },
-        )
-        if (!runtime.synthEpoch.isCurrent(reqEpoch)) return false
-        if (!data) throw new Error(envelope.error ?? 'Synthesis failed')
+      } = st0
+      set({ isSynthesizing: true, error: null, topologyMismatch: null })
+      let entry: { key: string; epoch: number; promise: Promise<boolean> } | null = null
+      const run = async (): Promise<boolean> => {
+        try {
+          const { data, envelope } = await postJsonEnvelope<SynthesizeResponseData>(
+            '/api/v1/synth/matrix',
+            {
+              spec,
+              num_points: numPoints,
+              span_factor: spanFactor,
+              ...(predistortQu !== null ? { predistort_qu: predistortQu } : {}),
+            },
+            { timeoutMs: 30_000, fallbackError: '耦合矩阵综合失败' },
+          )
+          if (!runtime.synthEpoch.isCurrent(reqEpoch)) return false
+          if (!data) throw new Error(envelope.error ?? 'Synthesis failed')
 
-        const envDiag: Diagnostics = {
-          iterations: envelope.diagnostics?.iterations ?? 0,
-          residual: envelope.diagnostics?.residual ?? 0,
-          elapsed_ms: envelope.diagnostics?.elapsed_ms ?? 0,
-          warnings: envelope.diagnostics?.warnings ?? [],
+          const envDiag: Diagnostics = {
+            iterations: envelope.diagnostics?.iterations ?? 0,
+            residual: envelope.diagnostics?.residual ?? 0,
+            elapsed_ms: envelope.diagnostics?.elapsed_ms ?? 0,
+            warnings: envelope.diagnostics?.warnings ?? [],
+          }
+          const realizedTopology =
+            data.realized_topology ?? data.matrix?.topology ?? spec.topology
+          const targetMet =
+            typeof data.target_met === 'boolean' ? data.target_met : null
+          const rawGolden = data.matrix
+          const golden: CouplingMatrixResult =
+            data.realized_topology && rawGolden.topology !== data.realized_topology
+              ? { ...rawGolden, topology: data.realized_topology }
+              : rawGolden
+          const mat = cloneMatrix(golden.matrix)
+          const sameShape =
+            goldenResult !== null &&
+            goldenResult.order === golden.order &&
+            goldenResult.topology === golden.topology
+          const topologyMismatch: TopologyMismatchState | null =
+            spec.topology !== 'custom' &&
+            (realizedTopology !== spec.topology || targetMet === false)
+              ? {
+                  requestedTopology: spec.topology,
+                  realizedTopology,
+                  targetMet,
+                  warnings: [...envDiag.warnings],
+                  maxSError:
+                    typeof data.max_s_error === 'number' ? data.max_s_error : null,
+                  source: 'synthesis',
+                }
+              : null
+
+          const reconciled = reconcilePinsAndSelection(
+            mat,
+            golden.order,
+            pinnedCells,
+            selectedCell,
+            sameShape ? 'preserve_user' : 'topology_change',
+          )
+
+          runtime.bumpTimeDomainInvalidation()
+          runtime.simEpoch.invalidate()
+          set((s) => ({
+            synthesizedBaseline: golden,
+            goldenResult: golden,
+            activeMatrix: mat,
+            polynomials: data.polynomials,
+            response: data.response,
+            timeDomain: null,
+            monteCarlo: null,
+            powerHandling: null,
+            thermalDrift: null,
+            emCncTolData: null,
+            diagnostics: envDiag,
+            topologyMismatch,
+            lastSimMs: envDiag.elapsed_ms,
+            history: [{ matrix: cloneMatrix(mat), golden }],
+            historyIndex: 0,
+            selectedCell: reconciled.selectedCell,
+            pinnedCells: reconciled.pinnedCells,
+            ...(masksCustomized ? {} : { masks: deriveDefaultMasks(spec) }),
+            planarAsmConverged: null,
+            planarAsmConvergedOriginSig: null,
+            ...(!sameShape
+              ? {
+                  emSmData: null,
+                  emSmDataOriginSig: null,
+                  emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+                  emLiveTuneOverridesOriginSig: null,
+                  catSessionBadge: null,
+                  cmeAppliedIndices: [],
+                  cmeRecommendedDepths: {},
+                  hoveredResonatorIdx: null,
+                  tuningTimeline: [],
+                  activeTimelineId: null,
+                }
+              : {}),
+            hydratedCaches: { unitSim: false, tapSweep: false, sceneData: false },
+            ...(s.staleStages.synth
+              ? {
+                  staleStages: { ...s.staleStages, synth: null },
+                  dismissedStaleStages: { ...s.dismissedStaleStages, synth: false },
+                }
+              : {}),
+            toasts: s.toasts.filter((t) => t.message !== '耦合矩阵综合失败'),
+            error: null,
+            isSynthesizing: false,
+          }))
+          return true
+        } catch (err) {
+          if (!runtime.synthEpoch.isCurrent(reqEpoch)) return false
+          const msg = err instanceof Error ? err.message : '综合失败'
+          set({
+            isSynthesizing: false,
+            error: msg,
+          })
+          get().notify('error', '耦合矩阵综合失败', msg)
+          return false
         }
-        const golden = data.matrix
-        const mat = cloneMatrix(golden.matrix)
-        const sameShape =
-          goldenResult !== null &&
-          goldenResult.order === golden.order &&
-          goldenResult.topology === golden.topology
-
-        const reconciled = reconcilePinsAndSelection(
-          mat,
-          golden.order,
-          pinnedCells,
-          selectedCell,
-          sameShape ? 'preserve_user' : 'topology_change',
-        )
-
-        runtime.bumpTimeDomainInvalidation()
-        runtime.simEpoch.invalidate()
-        set((s) => ({
-          synthesizedBaseline: golden,
-          goldenResult: golden,
-          activeMatrix: mat,
-          polynomials: data.polynomials,
-          response: data.response,
-          timeDomain: null,
-          monteCarlo: null,
-          powerHandling: null,
-          thermalDrift: null,
-          emCncTolData: null,
-          diagnostics: envDiag,
-          lastSimMs: envDiag.elapsed_ms,
-          history: [{ matrix: cloneMatrix(mat), golden }],
-          historyIndex: 0,
-          selectedCell: reconciled.selectedCell,
-          pinnedCells: reconciled.pinnedCells,
-          ...(masksCustomized ? {} : { masks: deriveDefaultMasks(spec) }),
-          planarAsmConverged: null,
-          ...(!sameShape
-            ? {
-                emSmData: null,
-                emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
-                catSessionBadge: null,
-                cmeAppliedIndices: [],
-                cmeRecommendedDepths: {},
-                hoveredResonatorIdx: null,
-                tuningTimeline: [],
-                activeTimelineId: null,
-              }
-            : {}),
-          hydratedCaches: { unitSim: false, tapSweep: false, sceneData: false },
-          staleStages: s.staleStages.synth ? { ...s.staleStages, synth: null } : s.staleStages,
-          toasts: s.toasts.filter((t) => t.message !== '耦合矩阵综合失败'),
-          error: null,
-          isSynthesizing: false,
-        }))
-        return true
-      } catch (err) {
-        if (!runtime.synthEpoch.isCurrent(reqEpoch)) return false
-        const msg = err instanceof Error ? err.message : '综合失败'
-        set({
-          isSynthesizing: false,
-          error: msg,
-        })
-        get().notify('error', '耦合矩阵综合失败', msg)
-        return false
       }
+      const promise = run()
+      entry = { key: requestKey, epoch: reqEpoch, promise }
+      inFlightSynth = entry
+      void promise.finally(() => {
+        if (inFlightSynth === entry) inFlightSynth = null
+      })
+      return promise
     },
 
     synthesizeCustomTopology: async (mask) => {
@@ -596,6 +675,7 @@ export function createSynthSlice(
           polynomials: data.polynomials,
           response: data.response,
           diagnostics: diag,
+          topologyMismatch: null,
           selectedCell: reconciled.selectedCell,
           pinnedCells: reconciled.pinnedCells,
           history: [{ matrix: cloneMatrix(mat), golden: data.matrix }],
@@ -611,8 +691,11 @@ export function createSynthSlice(
           emSceneData: null,
           emCncTolData: null,
           planarAsmConverged: null,
+          planarAsmConvergedOriginSig: null,
           coaxAutoAsmSummary: null,
           emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+          emLiveTuneOverridesOriginSig: null,
+          emSmDataOriginSig: null,
           cmeAppliedIndices: [],
           cmeRecommendedDepths: {},
           hoveredResonatorIdx: null,
@@ -625,6 +708,9 @@ export function createSynthSlice(
             hfss: '已按自定义稀疏掩码重新综合，请重新求解',
             debug: '已按自定义稀疏掩码重新综合，请重新核对诊断',
             analysis: '已按自定义稀疏掩码重新综合，请重新评估可靠性',
+          },
+          dismissedStaleStages: {
+            ...EMPTY_DISMISSED_STALE_STAGES,
           },
           error: null,
           isSynthesizing: false,
@@ -689,6 +775,24 @@ export function createSynthSlice(
 
         const nextGolden = goldenEnv.data!
         const nextActiveMat = cloneMatrix((activeEnv?.data ?? nextGolden).matrix)
+        const mergedWarnings = Array.from(
+          new Set([
+            ...(activeEnv?.diagnostics.warnings ?? []),
+            ...(goldenEnv.diagnostics?.warnings ?? []),
+          ]),
+        )
+        const activeDiag = (activeEnv ?? goldenEnv).diagnostics
+        const mergedDiag = { ...activeDiag, warnings: mergedWarnings }
+        const fallbackTopology = nextGolden.topology !== target
+        const mismatchState: TopologyMismatchState | null = fallbackTopology
+          ? {
+              requestedTopology: target,
+              realizedTopology: nextGolden.topology,
+              targetMet: false,
+              warnings: mergedWarnings,
+              source: 'transform',
+            }
+          : null
         const reconciled = reconcilePinsAndSelection(
           nextActiveMat,
           nextGolden.order,
@@ -715,7 +819,8 @@ export function createSynthSlice(
             powerHandling: null,
             thermalDrift: null,
             emCncTolData: null,
-            diagnostics: (activeEnv ?? goldenEnv).diagnostics,
+            diagnostics: mergedDiag,
+            topologyMismatch: mismatchState,
             selectedCell: reconciled.selectedCell,
             pinnedCells: reconciled.pinnedCells,
             ...histPatch,
@@ -736,12 +841,33 @@ export function createSynthSlice(
                     debug: '滤波器拓扑已变换',
                     analysis: '滤波器拓扑已变换',
                   },
+                  dismissedStaleStages: {
+                    ...s.dismissedStaleStages,
+                    em: false,
+                    hfss: false,
+                    debug: false,
+                    analysis: false,
+                  },
                 }
               : {}),
             hydratedCaches: { ...s.hydratedCaches, tapSweep: false, sceneData: false },
             isSynthesizing: false,
           }
         })
+        if (fallbackTopology) {
+          const warningText = mergedWarnings.join('；')
+          get().notify(
+            'warning',
+            `目标 ${target.toUpperCase()} 拓扑未实现，已回退 ${nextGolden.topology.toUpperCase()}`,
+            warningText || '后端返回了等响应 Folded 矩阵，请检查零点数量或阶数约束',
+          )
+        } else if (mergedWarnings.length > 0) {
+          get().notify(
+            'info',
+            `拓扑已变换为 ${nextGolden.topology.toUpperCase()}`,
+            mergedWarnings.join('；'),
+          )
+        }
         runtime.triggerLiveSim(nextActiveMat)
       } catch (err) {
         if (!runtime.synthEpoch.isCurrent(reqEpoch)) return
@@ -781,6 +907,13 @@ export function createSynthSlice(
             planarAsmConverged: null,
             hydratedCaches: nextHydrated,
             staleStages: nextStale,
+            dismissedStaleStages: {
+              ...s.dismissedStaleStages,
+              em: false,
+              hfss: false,
+              debug: false,
+              analysis: false,
+            },
           }
         }
         const lastEntry = s.history[s.historyIndex]
@@ -795,6 +928,13 @@ export function createSynthSlice(
             planarAsmConverged: null,
             hydratedCaches: nextHydrated,
             staleStages: nextStale,
+            dismissedStaleStages: {
+              ...s.dismissedStaleStages,
+              em: false,
+              hfss: false,
+              debug: false,
+              analysis: false,
+            },
           }
         }
         const histPatch = appendHistoryEntry(s.history, s.historyIndex, {
@@ -812,6 +952,13 @@ export function createSynthSlice(
           ...histPatch,
           hydratedCaches: nextHydrated,
           staleStages: nextStale,
+          dismissedStaleStages: {
+            ...s.dismissedStaleStages,
+            em: false,
+            hfss: false,
+            debug: false,
+            analysis: false,
+          },
         }
       })
       runtime.triggerLiveSim(next)
@@ -865,6 +1012,13 @@ export function createSynthSlice(
             planarAsmConverged: null,
             hydratedCaches: nextHydrated,
             staleStages: nextStale,
+            dismissedStaleStages: {
+              ...s.dismissedStaleStages,
+              em: false,
+              hfss: false,
+              debug: false,
+              analysis: false,
+            },
           }
         }
         const histPatch = appendHistoryEntry(s.history, s.historyIndex, {
@@ -882,6 +1036,13 @@ export function createSynthSlice(
           ...histPatch,
           hydratedCaches: nextHydrated,
           staleStages: nextStale,
+          dismissedStaleStages: {
+            ...s.dismissedStaleStages,
+            em: false,
+            hfss: false,
+            debug: false,
+            analysis: false,
+          },
         }
       })
       runtime.triggerLiveSim(next)
@@ -928,6 +1089,13 @@ export function createSynthSlice(
             hfss: '耦合矩阵已变更',
             debug: '耦合矩阵已变更',
             analysis: '耦合矩阵已变更',
+          },
+          dismissedStaleStages: {
+            ...s.dismissedStaleStages,
+            em: false,
+            hfss: false,
+            debug: false,
+            analysis: false,
           },
         }
       })
@@ -988,7 +1156,9 @@ export function createSynthSlice(
           ...(topoChanged
             ? {
                 emSmData: null,
+                emSmDataOriginSig: null,
                 emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+                emLiveTuneOverridesOriginSig: null,
                 cmeAppliedIndices: [],
                 cmeRecommendedDepths: {},
                 hoveredResonatorIdx: null,
@@ -996,12 +1166,20 @@ export function createSynthSlice(
                 activeTimelineId: null,
               }
             : {}),
+          topologyMismatch: null,
           staleStages: {
             ...s.staleStages,
             em: '耦合矩阵已变更',
             hfss: '耦合矩阵已变更',
             debug: '耦合矩阵已变更',
             analysis: '耦合矩阵已变更',
+          },
+          dismissedStaleStages: {
+            ...s.dismissedStaleStages,
+            em: false,
+            hfss: false,
+            debug: false,
+            analysis: false,
           },
           ...pinPatch,
         }
@@ -1063,7 +1241,9 @@ export function createSynthSlice(
           ...(topoChanged
             ? {
                 emSmData: null,
+                emSmDataOriginSig: null,
                 emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+                emLiveTuneOverridesOriginSig: null,
                 cmeAppliedIndices: [],
                 cmeRecommendedDepths: {},
                 hoveredResonatorIdx: null,
@@ -1071,12 +1251,20 @@ export function createSynthSlice(
                 activeTimelineId: null,
               }
             : {}),
+          topologyMismatch: null,
           staleStages: {
             ...s.staleStages,
             em: '耦合矩阵已变更',
             hfss: '耦合矩阵已变更',
             debug: '耦合矩阵已变更',
             analysis: '耦合矩阵已变更',
+          },
+          dismissedStaleStages: {
+            ...s.dismissedStaleStages,
+            em: false,
+            hfss: false,
+            debug: false,
+            analysis: false,
           },
           ...pinPatch,
         }

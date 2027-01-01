@@ -610,7 +610,9 @@ def test_bandpass_fidelity_transition_skips_broyden_and_uses_medium_profile(tmp_
         mgr.shutdown()
 
     assert st["status"] == "converged", st
-    assert len(records) == 3, records
+    # A medium-profile hit now requires one fine-mesh verification.
+    assert len(records) == 4, records
+    assert (records[3]["sweep_type"], records[3]["max_delta_s"]) == ("Interpolating", 0.01)
     assert (records[0]["sweep_type"], records[0]["max_delta_s"]) == ("Fast", 0.02)
     assert (records[1]["sweep_type"], records[1]["max_delta_s"]) == ("Fast", 0.02)
     assert (records[2]["sweep_type"], records[2]["max_delta_s"], records[2]["max_passes"]) == (
@@ -623,7 +625,7 @@ def test_bandpass_fidelity_transition_skips_broyden_and_uses_medium_profile(tmp_
     iter2 = next(h for h in st["history"] if h["iteration"] == 2)
     assert "跳过割线更新" in iter2["note"]
     assert "Fast→Interpolating" in iter2["note"]
-    assert "0.02→0.015" in iter2["note"]
+    assert "0.02→0.01" in iter2["note"]
     assert st["best_rl_db"] == pytest.approx(20.1, abs=0.6)
 
 

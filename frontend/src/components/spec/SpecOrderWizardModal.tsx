@@ -254,6 +254,17 @@ export function SpecOrderWizardModal({ open, onClose }: SpecOrderWizardModalProp
         setErr(storeErr || '综合应用失败，请检查后端引擎连接或参数范围')
         return
       }
+      const mismatch = useFilterStore.getState().topologyMismatch
+      if (mismatch) {
+        const realized = mismatch.realizedTopology.toUpperCase()
+        notify(
+          'warning',
+          `已综合但目标 ${mismatch.requestedTopology.toUpperCase()} 未实现，已回退 ${realized}`,
+          mismatch.warnings.join('；') || '请检查零点数量/阶数约束或采用回退拓扑',
+        )
+        onClose()
+        return
+      }
       notify(
         'success',
         `已应用推荐方案：N=${cand.order} ${topo.toUpperCase()} (${cand.transmission_zeros.length} TZs)`,

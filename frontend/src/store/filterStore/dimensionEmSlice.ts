@@ -4,6 +4,7 @@
  */
 
 import { EMPTY_WAVE3_FAMILY_DATA } from '../../lib/wave3FamilyPersistence'
+import { computeDesignFingerprint } from './helpers'
 import {
   DEFAULT_CAVITY_CONFIG,
   EMPTY_LIVE_TUNE_OVERRIDES,
@@ -36,11 +37,14 @@ export function createDimensionEmSlice(
   | 'emTapSweep'
   | 'emCalData'
   | 'emSmData'
+  | 'emSmDataOriginSig'
   | 'planarAsmConverged'
+  | 'planarAsmConvergedOriginSig'
   | 'emSceneData'
   | 'emCncTolData'
   | 'wave3FamilyData'
   | 'emLiveTuneOverrides'
+  | 'emLiveTuneOverridesOriginSig'
   | 'symTuneLock'
   | 'hfssHalfSymmetry'
   | 'coaxAutoAsmSummary'
@@ -87,11 +91,14 @@ export function createDimensionEmSlice(
     emTapSweep: null,
     emCalData: null,
     emSmData: null,
+    emSmDataOriginSig: null,
     planarAsmConverged: null,
+    planarAsmConvergedOriginSig: null,
     emSceneData: null,
     emCncTolData: null,
     wave3FamilyData: { ...EMPTY_WAVE3_FAMILY_DATA },
     emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+    emLiveTuneOverridesOriginSig: null,
     symTuneLock: true,
     hfssHalfSymmetry: false,
     coaxAutoAsmSummary: null,
@@ -117,11 +124,14 @@ export function createDimensionEmSlice(
             ? {
                 emCalData: null,
                 emSmData: null,
+                emSmDataOriginSig: null,
                 monteCarlo: null,
                 powerHandling: null,
                 thermalDrift: null,
                 planarAsmConverged: null,
+                planarAsmConvergedOriginSig: null,
                 emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+                emLiveTuneOverridesOriginSig: null,
                 cmeAppliedIndices: [],
                 cmeRecommendedDepths: {},
                 tuningTimeline: [],
@@ -133,12 +143,23 @@ export function createDimensionEmSlice(
                   debug: '腔体几何/材料已修改',
                   analysis: '腔体几何/材料已修改',
                 },
+                dismissedStaleStages: {
+                  ...s.dismissedStaleStages,
+                  em: false,
+                  hfss: false,
+                  debug: false,
+                  analysis: false,
+                },
               }
             : changed && !opts?.preserveEmState
               ? {
                   staleStages: {
                     ...s.staleStages,
                     hfss: '螺钉规格/窗口微调/去嵌入设置已修改',
+                  },
+                  dismissedStaleStages: {
+                    ...s.dismissedStaleStages,
+                    hfss: false,
                   },
                 }
               : {}),
@@ -162,13 +183,16 @@ export function createDimensionEmSlice(
         cavityConfig: buildResetCavityConfigFromSpec(s.cavityConfig, s.spec),
         emCalData: null,
         emSmData: null,
+        emSmDataOriginSig: null,
         emCncTolData: null,
         monteCarlo: null,
         powerHandling: null,
         thermalDrift: null,
         planarAsmConverged: null,
+        planarAsmConvergedOriginSig: null,
         coaxAutoAsmSummary: null,
         emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+        emLiveTuneOverridesOriginSig: null,
         cmeAppliedIndices: [],
         cmeRecommendedDepths: {},
         tuningTimeline: [],
@@ -213,6 +237,7 @@ export function createDimensionEmSlice(
             ? {
                 cavityConfig: clamped.next,
                 planarAsmConverged: null,
+                planarAsmConvergedOriginSig: null,
                 emSceneData: null,
                 hydratedCaches: { ...s.hydratedCaches, sceneData: false },
                 staleStages: {
@@ -220,6 +245,12 @@ export function createDimensionEmSlice(
                   em: '工艺结构族已切换',
                   hfss: '工艺结构族已切换',
                   analysis: '工艺结构族已切换',
+                },
+                dismissedStaleStages: {
+                  ...s.dismissedStaleStages,
+                  em: false,
+                  hfss: false,
+                  analysis: false,
                 },
               }
             : {}),
@@ -241,16 +272,26 @@ export function createDimensionEmSlice(
     setEmSmData: (data) =>
       set((s) => ({
         emSmData: data,
+        emSmDataOriginSig: data ? computeDesignFingerprint(s.spec, s.activeMatrix) : null,
         hydratedCaches: data ? { ...s.hydratedCaches, sceneData: false } : s.hydratedCaches,
-        ...(data ? { staleStages: { ...s.staleStages, em: null } } : {}),
+        ...(data
+          ? {
+              staleStages: { ...s.staleStages, em: null },
+              dismissedStaleStages: { ...s.dismissedStaleStages, em: false },
+            }
+          : {}),
       })),
     setPlanarAsmConverged: (data) =>
       set((s) => ({
         planarAsmConverged: data,
+        planarAsmConvergedOriginSig: data
+          ? computeDesignFingerprint(s.spec, s.activeMatrix)
+          : null,
         hydratedCaches: data ? { ...s.hydratedCaches, sceneData: false } : s.hydratedCaches,
         ...(data
           ? {
               staleStages: { ...s.staleStages, em: null, hfss: null },
+              dismissedStaleStages: { ...s.dismissedStaleStages, em: false, hfss: false },
             }
           : {}),
       })),
@@ -258,26 +299,43 @@ export function createDimensionEmSlice(
     setEmSceneData: (data) =>
       set((s) => ({
         emSceneData: data,
-        ...(data ? { staleStages: { ...s.staleStages, em: null } } : {}),
+        ...(data
+          ? {
+              staleStages: { ...s.staleStages, em: null },
+              dismissedStaleStages: { ...s.dismissedStaleStages, em: false },
+            }
+          : {}),
       })),
     setEmLiveTuneOverrides: (patch) =>
       set((s) => ({
         emLiveTuneOverrides: { ...s.emLiveTuneOverrides, ...patch },
+        emLiveTuneOverridesOriginSig: computeDesignFingerprint(s.spec, s.activeMatrix),
         staleStages: {
           ...s.staleStages,
           hfss: '活调参数已修改，待同步 HFSS',
           debug: '活调参数已修改，待重新求解 S2P',
         },
+        dismissedStaleStages: {
+          ...s.dismissedStaleStages,
+          hfss: false,
+          debug: false,
+        },
       })),
     clearEmLiveTuneOverrides: () =>
       set((s) => ({
         emLiveTuneOverrides: { ...EMPTY_LIVE_TUNE_OVERRIDES },
+        emLiveTuneOverridesOriginSig: null,
         cmeAppliedIndices: [],
         cmeRecommendedDepths: {},
         staleStages: {
           ...s.staleStages,
           hfss: '活调覆盖已重置，待同步 HFSS',
           debug: '活调覆盖已重置，待重新求解 S2P',
+        },
+        dismissedStaleStages: {
+          ...s.dismissedStaleStages,
+          hfss: false,
+          debug: false,
         },
       })),
     consumeHydratedCache: (key) =>

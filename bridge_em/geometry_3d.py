@@ -161,6 +161,7 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
             _build_box_grid_coaxial_parts,
             _build_cascaded_triplet_coaxial_parts,
             _build_cul_de_sac_coaxial_parts,
+            resolve_ct_iris_widths,
         )
 
         if use_cul_de_sac:
@@ -224,7 +225,9 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
         inner_len_y = 3.0 * w + 2.0 * t_cds
     elif use_ct:
         ct_layout = resolve_cascaded_triplet_layout(n, params.iris_widths_mm, params.cross_iris)
-        n_base_ct = len(ct_layout[0]) if ct_layout is not None else n
+        assert ct_layout is not None
+        n_base_ct = len(ct_layout[0])
+        ct_widths = resolve_ct_iris_widths(w, params.iris_thickness_mm, params.iris_widths_mm, ct_layout[1])
         t_ct = float(params.iris_thickness_mm)
         inner_len_x = n_base_ct * w + (n_base_ct - 1) * t_ct
         inner_len_y = 2.0 * w + t_ct
@@ -380,7 +383,7 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
             "cavity_height_mm": params.cavity_height_mm,
             "rod_diameter_mm": params.rod_diameter_mm,
             "rod_lengths_mm": params.rod_lengths_mm,
-            "iris_widths_mm": params.iris_widths_mm,
+            **(ct_widths.metadata() if use_ct else {"iris_widths_mm": params.iris_widths_mm}),
             "iris_heights_mm": iris_hs,
             "iris_thickness_mm": params.iris_thickness_mm,
             "iris_thicknesses_mm": iris_ts,

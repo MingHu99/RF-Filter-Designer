@@ -140,7 +140,8 @@ export default function App() {
     coTuneSplitOpen,
     zenFocusMode,
     staleStages,
-    clearStageStale,
+    dismissedStaleStages,
+    dismissStageStale,
     catSessionBadge,
     hasAnalysisResult,
     hasEmResult,
@@ -200,7 +201,8 @@ export default function App() {
       coTuneSplitOpen: s.coTuneSplitOpen,
       zenFocusMode: s.zenFocusMode,
       staleStages: s.staleStages,
-      clearStageStale: s.clearStageStale,
+      dismissedStaleStages: s.dismissedStaleStages,
+      dismissStageStale: s.dismissStageStale,
       catSessionBadge: s.catSessionBadge,
       hasAnalysisResult: Boolean(s.timeDomain || s.monteCarlo || s.powerHandling || s.thermalDrift),
       hasEmResult: Boolean(
@@ -1644,6 +1646,7 @@ export default function App() {
       {!zenFocusMode &&
         !coTuneSplitOpen &&
         staleStages[activeStage] &&
+        !dismissedStaleStages[activeStage] &&
         !(
           activeStage === 'synth' &&
           spec.topology !== 'custom' &&
@@ -1730,9 +1733,9 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={() => clearStageStale(activeStage)}
+              onClick={() => dismissStageStale(activeStage)}
               className="rf-btn sm ghost"
-              title="清除此阶段的待同步提醒"
+              title="隐藏此阶段的待同步提示条（不会清除数据失效状态或放行旧数据导出）"
             >
               <X className="w-3 h-3" /> 忽略
             </button>

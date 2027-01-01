@@ -97,6 +97,7 @@ export function createReliabilitySlice(
         set((s) => ({
           timeDomain: data,
           staleStages: { ...s.staleStages, analysis: null },
+          dismissedStaleStages: { ...s.dismissedStaleStages, analysis: false },
         }))
         void get().loadRecentTasks()
       } catch (err) {
@@ -167,6 +168,7 @@ export function createReliabilitySlice(
         set((s) => ({
           monteCarlo: data,
           staleStages: { ...s.staleStages, analysis: null },
+          dismissedStaleStages: { ...s.dismissedStaleStages, analysis: false },
         }))
         void get().loadRecentTasks()
       } catch (err) {
@@ -243,6 +245,7 @@ export function createReliabilitySlice(
         set((s) => ({
           powerHandling: data,
           staleStages: { ...s.staleStages, analysis: null },
+          dismissedStaleStages: { ...s.dismissedStaleStages, analysis: false },
         }))
         void get().loadRecentTasks()
       } catch (err) {
@@ -301,6 +304,7 @@ export function createReliabilitySlice(
         set((s) => ({
           thermalDrift: data,
           staleStages: { ...s.staleStages, analysis: null },
+          dismissedStaleStages: { ...s.dismissedStaleStages, analysis: false },
         }))
         void get().loadRecentTasks()
       } catch (err) {
