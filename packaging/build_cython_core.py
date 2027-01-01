@@ -415,11 +415,15 @@ def build_cython_stage(
         ]
         os.chdir(stage_dir)
         try:
+            # On Windows, multiprocessing uses 'spawn', so child workers do not inherit
+            # the module-level CythonOptions.docstrings = False flag (causing module
+            # docstrings to leak into compiled .pyd binaries). Run Cython codegen
+            # in-process on Windows (~25s total) while keeping full --parallel=jobs
+            # multi-process MSVC compilation in setup(build_ext) below.
+            cython_nthreads = 0 if os.name == "nt" else max(1, int(jobs))
             ext_modules = cythonize(
                 extensions,
-                # 0 means "use all CPUs" in Cython, which can oversubscribe; use the explicit
-                # jobs budget to enable true multi-process C code generation.
-                nthreads=max(1, int(jobs)),
+                nthreads=cython_nthreads,
                 quiet=True,
                 compiler_directives=dict(CYTHON_COMPILER_DIRECTIVES),
             )
