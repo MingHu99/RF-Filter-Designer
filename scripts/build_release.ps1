@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     RF Filter Designer - One-Click Release Builder (Cython Native Core + Portable Offline EXE + Tauri v2 Desktop Installer)
 .DESCRIPTION
@@ -472,7 +472,8 @@ if ($Target -eq "tauri" -or $Target -eq "all") {
     [System.IO.File]::WriteAllText($tauriOverrideConfig, $tauriOverrideJson, (New-Object System.Text.UTF8Encoding($false)))
     Push-Location $FrontendDir
     try {
-        pnpm run tauri:build -- --config $tauriOverrideConfig
+        # Invoke Tauri CLI directly so pnpm 10 never forwards a literal `--` separator to Cargo.
+        pnpm dlx @tauri-apps/cli@2 build --config $tauriOverrideConfig
         if ($LASTEXITCODE -ne 0) { throw "Tauri build failed (exit $LASTEXITCODE)." }
     } finally {
         Pop-Location

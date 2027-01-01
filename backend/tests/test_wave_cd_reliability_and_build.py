@@ -1176,7 +1176,8 @@ def test_build_release_ps1_parses_and_uses_safe_tauri_config_override() -> None:
     assert "-ReuseCythonStage" in script_text or "$ReuseCythonStage" in script_text
     assert "tauri_build_override.json" in script_text
     assert '{"build":{"beforeBuildCommand":""}}' in script_text
-    assert "pnpm run tauri:build -- --config $tauriOverrideConfig" in script_text
+    assert "pnpm dlx @tauri-apps/cli@2 build --config $tauriOverrideConfig" in script_text
+    assert "pnpm run tauri:build -- --config" not in script_text
     assert "UTF8Encoding($false)" in script_text
     assert "Complete-StageTimer" in script_text and "Write-TimingSummary" in script_text
 
