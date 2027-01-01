@@ -59,7 +59,7 @@ jobs:
         run: |
           uv python install 3.12
           uv sync --frozen --no-dev
-          uv pip install --python .venv/Scripts/python.exe pyinstaller cython setuptools
+          uv pip install --python .venv/Scripts/python.exe pyinstaller cython setuptools httpx
 
       - name: Install frontend dependencies
         working-directory: frontend
