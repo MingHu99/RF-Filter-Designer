@@ -1121,6 +1121,9 @@ class CircularWaveguide3DParams:
     port_stub_length_mm: float = 7.0
     dual_mode: bool = False
     housing_material: str = "silver"
+    requested_radius_mm: float | None = None
+    radius_auto_corrected: bool = False
+    warnings: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.order < 2 or self.order > 16:
@@ -1131,10 +1134,13 @@ class CircularWaveguide3DParams:
             raise ValueError("len(iris_diameters_mm) must equal order + 1.")
         if self.radius_mm <= 0.5 or self.iris_thickness_mm <= 0.05 or self.wall_thickness_mm <= 0.2:
             raise ValueError("Circular waveguide radius, iris thickness, and wall thickness must be positive.")
+        d_lo = 0.08 * self.radius_mm
+        d_hi = 2.0 * self.radius_mm - 0.10
         for idx, d_ap in enumerate(self.iris_diameters_mm):
-            if not (0.08 * self.radius_mm <= d_ap < 2.0 * self.radius_mm - 0.10):
+            if not (d_lo <= d_ap < d_hi):
                 raise ValueError(
-                    f"iris_diameters_mm[{idx}] ({d_ap}) must lie strictly inside [0.08*R, 2*R - 0.10]."
+                    f"iris_diameters_mm[{idx}] ({d_ap}) must lie strictly inside "
+                    f"[0.08*R, 2*R - 0.10] = [{d_lo:.3f}, {d_hi:.3f}) for radius_mm={self.radius_mm:.3f}."
                 )
 
 
@@ -1610,6 +1616,16 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
     bbox = _compute_model_bbox(parts)
     x_port1 = round(x0 - flange_t, 5)
     x_port2 = round(x1 + flange_t, 5)
+    fc_te11_mhz = round((1.8411837813406593 * 299792.458) / (2.0 * math.pi * r_in), 2)
+    req_r = round(float(params.requested_radius_mm), 4) if params.requested_radius_mm is not None else None
+    auto_corr = bool(params.radius_auto_corrected or (req_r is not None and abs(req_r - r_in) > 1e-4))
+    warn_list = [str(w) for w in params.warnings if str(w).strip()]
+    if auto_corr and not warn_list and req_r is not None:
+        fc_req_mhz = (1.8411837813406593 * 299792.458) / (2.0 * math.pi * max(req_r, 1e-3))
+        warn_list.append(
+            f"输入圆波导半径 {req_r:.3f} mm (fc_TE11={fc_req_mhz:.2f} MHz) 触发 TE11 截止保护，"
+            f"已修正为 {r_in:.3f} mm (fc_TE11={fc_te11_mhz:.2f} MHz)。"
+        )
     return Filter3DModel(
         filter_kind="waveguide_circular",
         order=n,
@@ -1626,6 +1642,11 @@ def build_circular_waveguide_model(params: CircularWaveguide3DParams) -> Filter3
             "housing_material": params.housing_material,
             "radius_mm": r_in,
             "diameter_mm": round(2.0 * r_in, 4),
+            "cutoff_te11_mhz": fc_te11_mhz,
+            "requested_radius_mm": req_r,
+            "radius_auto_corrected": auto_corr,
+            "radius_correction_warning": warn_list[0] if (auto_corr and warn_list) else None,
+            "warnings": warn_list,
             "wall_thickness_mm": tw,
             "iris_thickness_mm": ti,
             "port_stub_length_mm": l_stub,

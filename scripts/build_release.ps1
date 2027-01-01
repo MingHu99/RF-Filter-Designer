@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     RF Filter Designer - One-Click Release Builder (Cython Native Core + Portable Offline EXE + Tauri v2 Desktop Installer)
 .DESCRIPTION
@@ -39,6 +39,35 @@ $TauriSidecarDst = Join-Path $FrontendDir "src-tauri\resources\rf-filter-backend
 
 function Write-Step([string]$Msg) {
     Write-Host "`n==> $Msg" -ForegroundColor Cyan
+}
+
+$TotalStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+$StageTimings = New-Object System.Collections.ArrayList
+
+function Start-StageTimer {
+    return [System.Diagnostics.Stopwatch]::StartNew()
+}
+
+function Complete-StageTimer {
+    param(
+        [string]$Label,
+        [System.Diagnostics.Stopwatch]$Timer
+    )
+    if ($null -eq $Timer) { return }
+    $Timer.Stop()
+    $Seconds = [math]::Round($Timer.Elapsed.TotalSeconds, 2)
+    [void]$StageTimings.Add([pscustomobject]@{ Stage = $Label; Seconds = $Seconds })
+    Write-Host ("[TIMING] {0}: {1:N2}s" -f $Label, $Seconds) -ForegroundColor DarkGray
+}
+
+function Write-TimingSummary {
+    Write-Host "`n================ Build Stage Timing Summary ================" -ForegroundColor Cyan
+    foreach ($Row in $StageTimings) {
+        Write-Host ("  {0,-42} {1,9:N2}s" -f $Row.Stage, $Row.Seconds)
+    }
+    $TotalStopwatch.Stop()
+    Write-Host ("  {0,-42} {1,9:N2}s" -f "TOTAL", $TotalStopwatch.Elapsed.TotalSeconds) -ForegroundColor Cyan
+    Write-Host "===========================================================`n" -ForegroundColor Cyan
 }
 
 function Initialize-MsvcToolchain {
@@ -90,14 +119,17 @@ if (-not (Test-Path $VersionFile)) {
     throw "Root VERSION file missing at $VersionFile."
 }
 $AppVersion = (Get-Content $VersionFile -Raw).Trim()
+$swVersion = Start-StageTimer
 Write-Step "Verifying unified version alignment across all manifests (v$AppVersion)"
 & $VenvPython (Join-Path $Root "scripts\sync_version.py") --check
 if ($LASTEXITCODE -ne 0) {
     throw "Version alignment check failed. Run 'python scripts\sync_version.py --write' to align manifests."
 }
+Complete-StageTimer "Version alignment check" $swVersion
 
 # 1. Build frontend/dist
 if (-not $SkipFrontend) {
+    $swFrontend = Start-StageTimer
     Write-Step "Building static frontend bundle (frontend/dist)"
     $pkgCmd = Get-Command pnpm -ErrorAction SilentlyContinue
     if (-not $pkgCmd) { $pkgCmd = Get-Command npm -ErrorAction SilentlyContinue }
@@ -109,6 +141,7 @@ if (-not $SkipFrontend) {
     } finally {
         Pop-Location
     }
+    Complete-StageTimer "Frontend build (frontend/dist)" $swFrontend
 }
 if (-not (Test-Path (Join-Path $FrontendDir "dist\index.html"))) {
     throw "frontend/dist/index.html is missing. Re-run without -SkipFrontend."
@@ -127,27 +160,22 @@ if ($needBackendBuild -and (-not $SkipCython)) {
     if ($hasCython.Trim() -ne "1") {
         throw "Cython/setuptools not installed in backend/.venv. Install via: uv pip install --python backend\.venv\Scripts\python.exe cython setuptools (or pass -SkipCython)."
     }
-    if ($ReuseCythonStage -and (Test-Path $CythonManifest)) {
-        Write-Step "Verifying existing Cython native .pyd stage freshness at $CythonStageDir"
-        & $VenvPython $CythonScript --stage-dir $CythonStageDir --verify-stage
-        if ($LASTEXITCODE -eq 0) {
-            Write-Step "Reusing verified Cython native .pyd stage at $CythonStageDir"
-        } else {
-            Write-Host "[WARN] Existing Cython stage is stale or missing modules; rebuilding cleanly..." -ForegroundColor Yellow
-            Initialize-MsvcToolchain
-            & $VenvPython $CythonScript --stage-dir $CythonStageDir
-            if ($LASTEXITCODE -ne 0) {
-                throw "Cython core compilation failed (exit $LASTEXITCODE)."
-            }
+    $swCython = Start-StageTimer
+    Initialize-MsvcToolchain
+    if ($ReuseCythonStage) {
+        Write-Step "Incrementally updating Cython native .pyd stage (reusing unchanged modules) at $CythonStageDir"
+        & $VenvPython $CythonScript --stage-dir $CythonStageDir --incremental
+        if ($LASTEXITCODE -ne 0) {
+            throw "Cython core incremental compilation failed (exit $LASTEXITCODE)."
         }
     } else {
-        Initialize-MsvcToolchain
         Write-Step "Compiling core RF/EM algorithms to native x64 .pyd binaries (Cython)"
         & $VenvPython $CythonScript --stage-dir $CythonStageDir
         if ($LASTEXITCODE -ne 0) {
             throw "Cython core compilation failed (exit $LASTEXITCODE)."
         }
     }
+    Complete-StageTimer "Cython native core (.pyd + smoke)" $swCython
     $useCythonStage = $true
 }
 
@@ -162,6 +190,7 @@ function Invoke-PyInstallerFlavor {
     New-Item -ItemType Directory -Force -Path $outWork | Out-Null
 
     Write-Step "Building PyInstaller bundle (flavor=$Flavor, cython=$useCythonStage)"
+    $swPyInstaller = Start-StageTimer
     $prevFlavor = $env:RF_BUILD_FLAVOR
     $prevStage = $env:RF_CYTHON_STAGE
     $env:RF_BUILD_FLAVOR = $Flavor
@@ -187,16 +216,19 @@ function Invoke-PyInstallerFlavor {
             $env:RF_CYTHON_STAGE = $prevStage
         }
     }
+    Complete-StageTimer "PyInstaller bundle ($Flavor)" $swPyInstaller
 }
 
 function Invoke-AntiReAudit {
     param([string]$ExePath)
     if (-not $useCythonStage) { return }
+    $swAudit = Start-StageTimer
     Write-Step "Auditing frozen bundle against .pyc/.py leaks: $ExePath"
     & $VenvPython $CythonScript --audit-bundle $ExePath --manifest $CythonManifest
     if ($LASTEXITCODE -ne 0) {
         throw "Anti-RE PYZ audit failed for $ExePath (exit $LASTEXITCODE)."
     }
+    Complete-StageTimer "Anti-RE bundle audit ($(Split-Path -Leaf $ExePath))" $swAudit
 }
 
 function Test-HttpStatus {
@@ -218,6 +250,7 @@ function Test-HttpStatus {
 
 function Test-FrozenExecutable {
     param([string]$ExePath, [switch]$ExpectStaticUi, [switch]$TestTokenAuth)
+    $swSmoke = Start-StageTimer
     Write-Step "Smoke-testing frozen executable: $ExePath (tokenAuth=$TestTokenAuth)"
     $smokePort = 18765
     $smokeDataDir = Join-Path ([System.IO.Path]::GetTempPath()) ("rf_filter_smoke_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -337,6 +370,7 @@ function Test-FrozenExecutable {
             Start-Sleep -Milliseconds 300
         }
         Remove-Item -Recurse -Force $smokeDataDir -ErrorAction SilentlyContinue
+        Complete-StageTimer "Frozen EXE smoke test ($(Split-Path -Leaf $ExePath))" $swSmoke
     }
 }
 
@@ -365,12 +399,14 @@ RF Filter Designer - 离线便携版 (Windows x64)
     }
 
     if (-not $SkipZip) {
+        $swZip = Start-StageTimer
         Write-Step "Compressing Portable Offline ZIP archive (v$AppVersion)"
         $zipPath = Join-Path $DistPkgRoot "RF_Filter_Designer_v${AppVersion}_Portable_win64.zip"
         if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
         Compress-Archive -Path $portableDir -DestinationPath $zipPath -CompressionLevel Optimal
         $zipMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
         Write-Host "[OK] Portable ZIP ready: $zipPath ($zipMb MB)" -ForegroundColor Green
+        Complete-StageTimer "Portable ZIP archive" $swZip
     }
 }
 
@@ -423,13 +459,25 @@ if ($Target -eq "tauri" -or $Target -eq "all") {
         throw "Sidecar not staged at $TauriSidecarDst. Re-run without -SkipSidecar."
     }
 
-    Write-Step "Building Tauri v2 Windows NSIS & MSI installers"
+    Write-Step "Building Tauri v2 Windows NSIS & MSI installers (skipping duplicate frontend build)"
+    $swTauri = Start-StageTimer
+    if (-not (Test-Path $WorkPkgRoot)) {
+        New-Item -ItemType Directory -Force -Path $WorkPkgRoot | Out-Null
+    }
+    # Use a file-based Tauri v2 --config override (UTF-8 without BOM) to avoid PowerShell
+    # quoting pitfalls around inline JSON. Step 1 already built the latest frontend/dist,
+    # so clear build.beforeBuildCommand to skip Tauri's redundant second frontend compile.
+    $tauriOverrideConfig = Join-Path $WorkPkgRoot "tauri_build_override.json"
+    $tauriOverrideJson = '{"build":{"beforeBuildCommand":""}}'
+    [System.IO.File]::WriteAllText($tauriOverrideConfig, $tauriOverrideJson, (New-Object System.Text.UTF8Encoding($false)))
     Push-Location $FrontendDir
     try {
-        pnpm run tauri:build
+        pnpm run tauri:build -- --config $tauriOverrideConfig
         if ($LASTEXITCODE -ne 0) { throw "Tauri build failed (exit $LASTEXITCODE)." }
     } finally {
         Pop-Location
+        Remove-Item -Path $tauriOverrideConfig -Force -ErrorAction SilentlyContinue
+        Complete-StageTimer "Tauri v2 build (NSIS+MSI)" $swTauri
     }
     $bundleDir = Join-Path $FrontendDir "src-tauri\target\release\bundle"
     $versionedInstallers = @(
@@ -441,3 +489,5 @@ if ($Target -eq "tauri" -or $Target -eq "all") {
     }
     Write-Host "[OK] Tauri v2 installers ready under: $bundleDir ($($versionedInstallers.Name -join ', '))" -ForegroundColor Green
 }
+
+Write-TimingSummary

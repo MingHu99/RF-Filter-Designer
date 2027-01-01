@@ -22,7 +22,10 @@ import {
   cloneMatrix,
   computeSynthRequestKey,
   isValidTopologyKind,
-  normalizeSpecPatch,
+  mergeDismissedStaleStages,
+  mergeStaleStages,
+  normalizeSpecPatchWithOrderMemory,
+  reuseEqualStaleStages,
   validateSynthSpecPreflight,
 } from './helpers'
 import type {
@@ -51,6 +54,7 @@ export function createSynthSlice(
 ): Pick<
   FilterWorkbenchState,
   | 'spec'
+  | 'orderExcursionMemory'
   | 'numPoints'
   | 'spanFactor'
   | 'masks'
@@ -117,9 +121,18 @@ export function createSynthSlice(
     epoch: number
     promise: Promise<boolean>
   } | null = null
+  let sensitivityAbort: AbortController | null = null
+  let sensitivityReqSeq = 0
+
+  const invalidateLocalSensitivity = () => {
+    sensitivityAbort?.abort()
+    sensitivityAbort = null
+    sensitivityReqSeq += 1
+  }
 
   return {
     spec: DEFAULT_SPEC,
+    orderExcursionMemory: null,
     numPoints: 401,
     spanFactor: 3.0,
     masks: DEFAULT_MASKS,
@@ -156,21 +169,25 @@ export function createSynthSlice(
     setSpec: (patch) => {
       runtime.synthEpoch.invalidate()
       runtime.invalidateReliabilityAnalyses()
+      invalidateLocalSensitivity()
       set((s) => {
-        const nextSpec = normalizeSpecPatch(s.spec, patch)
+        const { spec: nextSpec, memory: nextOrderExcursionMemory } =
+          normalizeSpecPatchWithOrderMemory(s.spec, patch, s.orderExcursionMemory)
         const orderChanged = nextSpec.order !== s.spec.order
         return {
           isSynthesizing: false,
           spec: nextSpec,
+          orderExcursionMemory: nextOrderExcursionMemory,
           topologyMismatch: null,
-          staleStages: {
-            ...s.staleStages,
+          localSensitivity: null,
+          localSensitivityLoading: false,
+          staleStages: mergeStaleStages(s.staleStages, {
             synth: '设计指标已变更，请重新综合',
             em: '设计指标已更新',
             hfss: '设计指标已更新',
             debug: '设计指标已更新',
             analysis: '设计指标已更新',
-          },
+          }),
           dismissedStaleStages: { ...EMPTY_DISMISSED_STALE_STAGES },
           ...(orderChanged
             ? {
@@ -194,21 +211,23 @@ export function createSynthSlice(
     clearTopologyMismatch: () => set({ topologyMismatch: null }),
     setPredistortQu: (qu) => {
       runtime.synthEpoch.invalidate()
+      invalidateLocalSensitivity()
       set((s) => ({
         isSynthesizing: false,
         topologyMismatch: null,
+        localSensitivity: null,
+        localSensitivityLoading: false,
         predistortQu:
           typeof qu === 'number' && Number.isFinite(qu) && qu > 50
             ? Math.min(1e7, Math.round(qu))
             : null,
-        staleStages: {
-          ...s.staleStages,
+        staleStages: mergeStaleStages(s.staleStages, {
           synth: '有损预失真配置已变更',
           em: '有损预失真配置已变更',
           hfss: '有损预失真配置已变更',
           debug: '有损预失真配置已变更',
           analysis: '有损预失真配置已变更',
-        },
+        }),
         dismissedStaleStages: { ...EMPTY_DISMISSED_STALE_STAGES },
       }))
     },
@@ -219,7 +238,7 @@ export function createSynthSlice(
         runtime.triggerLiveSim(st.activeMatrix)
       } else {
         set((s) => ({
-          staleStages: { ...s.staleStages, synth: '扫频倍数 Span 已调整' },
+          staleStages: mergeStaleStages(s.staleStages, { synth: '扫频倍数 Span 已调整' }),
           dismissedStaleStages: { ...s.dismissedStaleStages, synth: false },
         }))
       }
@@ -327,6 +346,10 @@ export function createSynthSlice(
       const mat = s.activeMatrix ?? s.goldenResult?.matrix
       if (!mat || !Number.isFinite(freqMhz)) return
       const param = targetParam ?? s.localSensitivity?.target_param ?? 's11'
+      sensitivityAbort?.abort()
+      const controller = new AbortController()
+      sensitivityAbort = controller
+      const reqSeq = ++sensitivityReqSeq
       set({ localSensitivityLoading: true })
       try {
         const { data } = await postJsonEnvelope<LocalSensitivityData>(
@@ -340,23 +363,40 @@ export function createSynthSlice(
             unloaded_q: s.spec.unloaded_q,
             target_param: param,
           },
-          { fallbackError: '局部频点灵敏度计算失败', timeoutMs: 12_000 },
+          {
+            signal: controller.signal,
+            fallbackError: '局部频点灵敏度计算失败',
+            timeoutMs: 12_000,
+          },
         )
+        if (controller.signal.aborted || reqSeq !== sensitivityReqSeq) return
         set({ localSensitivity: data, localSensitivityLoading: false })
         const top = data.items?.[0]
         if (top) {
           set({ selectedCell: [top.row, top.col] })
         }
       } catch (err) {
+        if (
+          controller.signal.aborted ||
+          reqSeq !== sensitivityReqSeq ||
+          (err instanceof DOMException && err.name === 'AbortError')
+        ) {
+          return
+        }
         set({ localSensitivityLoading: false })
         get().notify(
           'warning',
           '局部频点灵敏度计算失败',
           err instanceof Error ? err.message : String(err),
         )
+      } finally {
+        if (sensitivityAbort === controller) sensitivityAbort = null
       }
     },
-    clearLocalSensitivity: () => set({ localSensitivity: null, localSensitivityLoading: false }),
+    clearLocalSensitivity: () => {
+      invalidateLocalSensitivity()
+      set({ localSensitivity: null, localSensitivityLoading: false })
+    },
 
     addMask: (rule) => {
       runtime.invalidateReliabilityAnalyses()
@@ -394,16 +434,18 @@ export function createSynthSlice(
       const found = get().benchmarks.find((b) => b.id === id)
       if (!found) return
       runtime.invalidateReliabilityAnalyses()
+      invalidateLocalSensitivity()
       const nextSpec: FilterSpec = {
         ...DEFAULT_SPEC,
         ...found.spec,
         prototype: found.spec.prototype ?? 'generalized_chebyshev',
         stopband_attenuation_db: found.spec.stopband_attenuation_db ?? 60.0,
       }
-      set({
+      set((s) => ({
         currentProjectId: null,
         customTopologyMask: null,
         spec: nextSpec,
+        orderExcursionMemory: null,
         masks: deriveDefaultMasks(nextSpec),
         masksCustomized: false,
         emCalData: null,
@@ -437,9 +479,10 @@ export function createSynthSlice(
         powerHandling: null,
         thermalDrift: null,
         plotMarkers: [],
+        snapshots: [],
         wave3FamilyData: { ...EMPTY_WAVE3_FAMILY_DATA },
         hydratedCaches: { unitSim: false, tapSweep: false, sceneData: false },
-        staleStages: { ...EMPTY_STALE_STAGES },
+        staleStages: reuseEqualStaleStages(s.staleStages, EMPTY_STALE_STAGES),
         dismissedStaleStages: { ...EMPTY_DISMISSED_STALE_STAGES },
         topologyMismatch: null,
         emSmDataOriginSig: null,
@@ -447,7 +490,7 @@ export function createSynthSlice(
         emLiveTuneOverridesOriginSig: null,
         cmeResultDataOriginSig: null,
         catSessionDataOriginSig: null,
-      })
+      }))
       await get().synthesize()
     },
 
@@ -485,6 +528,7 @@ export function createSynthSlice(
       const reqEpoch = runtime.synthEpoch.next()
       runtime.simEpoch.invalidate()
       runtime.clearPendingHttpSim()
+      invalidateLocalSensitivity()
       const {
         spec,
         predistortQu,
@@ -495,7 +539,13 @@ export function createSynthSlice(
         selectedCell,
         goldenResult,
       } = st0
-      set({ isSynthesizing: true, error: null, topologyMismatch: null })
+      set({
+        isSynthesizing: true,
+        error: null,
+        topologyMismatch: null,
+        localSensitivity: null,
+        localSensitivityLoading: false,
+      })
       let entry: { key: string; epoch: number; promise: Promise<boolean> } | null = null
       const run = async (): Promise<boolean> => {
         try {
@@ -594,10 +644,12 @@ export function createSynthSlice(
             hydratedCaches: { unitSim: false, tapSweep: false, sceneData: false },
             ...(s.staleStages.synth
               ? {
-                  staleStages: { ...s.staleStages, synth: null },
+                  staleStages: mergeStaleStages(s.staleStages, { synth: null }),
                   dismissedStaleStages: { ...s.dismissedStaleStages, synth: false },
                 }
               : {}),
+            localSensitivity: null,
+            localSensitivityLoading: false,
             toasts: s.toasts.filter((t) => t.message !== '耦合矩阵综合失败'),
             error: null,
             isSynthesizing: false,
@@ -634,7 +686,8 @@ export function createSynthSlice(
       const reqEpoch = runtime.synthEpoch.next()
       runtime.simEpoch.invalidate()
       runtime.clearPendingHttpSim()
-      set({ isSynthesizing: true, error: null })
+      invalidateLocalSensitivity()
+      set({ isSynthesizing: true, error: null, localSensitivity: null, localSensitivityLoading: false })
       try {
         const { data, envelope } = await postJsonEnvelope<{
           matrix: CouplingMatrixResult
@@ -702,13 +755,15 @@ export function createSynthSlice(
           tuningTimeline: [],
           activeTimelineId: null,
           hydratedCaches: { unitSim: false, tapSweep: false, sceneData: false },
-          staleStages: {
+          localSensitivity: null,
+          localSensitivityLoading: false,
+          staleStages: reuseEqualStaleStages(s.staleStages, {
             synth: null,
             em: '已按自定义稀疏掩码重新综合，请刷新 3D 装配',
             hfss: '已按自定义稀疏掩码重新综合，请重新求解',
             debug: '已按自定义稀疏掩码重新综合，请重新核对诊断',
             analysis: '已按自定义稀疏掩码重新综合，请重新评估可靠性',
-          },
+          }),
           dismissedStaleStages: {
             ...EMPTY_DISMISSED_STALE_STAGES,
           },
@@ -736,7 +791,8 @@ export function createSynthSlice(
       const reqEpoch = runtime.synthEpoch.next()
       runtime.simEpoch.invalidate()
       runtime.clearPendingHttpSim()
-      set({ isSynthesizing: true, error: null })
+      invalidateLocalSensitivity()
+      set({ isSynthesizing: true, error: null, localSensitivity: null, localSensitivityLoading: false })
       try {
         const currentTopo = goldenResult.topology ?? 'folded'
         const isDirty = isMatrixModified(activeMatrix, goldenResult.matrix)
@@ -809,11 +865,12 @@ export function createSynthSlice(
           const nextSpecTopology = isValidTopologyKind(nextGolden.topology)
             ? nextGolden.topology
             : null
-          return {
-            ...(nextSpecTopology && s.spec.topology !== nextSpecTopology
-              ? { spec: { ...s.spec, topology: nextSpecTopology } }
-              : {}),
-            goldenResult: nextGolden,
+        return {
+          ...(nextSpecTopology && s.spec.topology !== nextSpecTopology
+            ? { spec: { ...s.spec, topology: nextSpecTopology } }
+            : {}),
+          orderExcursionMemory: null,
+          goldenResult: nextGolden,
             activeMatrix: nextActiveMat,
             monteCarlo: null,
             powerHandling: null,
@@ -834,13 +891,12 @@ export function createSynthSlice(
                   hoveredResonatorIdx: null,
                   tuningTimeline: [],
                   activeTimelineId: null,
-                  staleStages: {
-                    ...s.staleStages,
+                  staleStages: mergeStaleStages(s.staleStages, {
                     em: '滤波器拓扑已变换',
                     hfss: '滤波器拓扑已变换',
                     debug: '滤波器拓扑已变换',
                     analysis: '滤波器拓扑已变换',
-                  },
+                  }),
                   dismissedStaleStages: {
                     ...s.dismissedStaleStages,
                     em: false,
@@ -884,22 +940,30 @@ export function createSynthSlice(
       const { activeMatrix, goldenResult } = get()
       if (!activeMatrix || !goldenResult || !Number.isFinite(value)) return
       runtime.synthEpoch.invalidate()
+      invalidateLocalSensitivity()
       const next = cloneMatrix(activeMatrix)
       next[row][col] = value
       next[col][row] = value
       set((s) => {
         const nextHydrated = { ...s.hydratedCaches, tapSweep: false, sceneData: false }
-        const nextStale = {
-          ...s.staleStages,
+        const nextStale = mergeStaleStages(s.staleStages, {
           em: '耦合矩阵已微调',
           hfss: '耦合矩阵已微调',
           debug: '耦合矩阵已微调',
           analysis: '耦合矩阵已微调',
-        }
+        })
+        const nextDismissed = mergeDismissedStaleStages(s.dismissedStaleStages, {
+          em: false,
+          hfss: false,
+          debug: false,
+          analysis: false,
+        })
         if (!pushHistory) {
           return {
             activeMatrix: next,
             isSynthesizing: false,
+            localSensitivity: null,
+            localSensitivityLoading: false,
             monteCarlo: null,
             powerHandling: null,
             thermalDrift: null,
@@ -907,13 +971,7 @@ export function createSynthSlice(
             planarAsmConverged: null,
             hydratedCaches: nextHydrated,
             staleStages: nextStale,
-            dismissedStaleStages: {
-              ...s.dismissedStaleStages,
-              em: false,
-              hfss: false,
-              debug: false,
-              analysis: false,
-            },
+            dismissedStaleStages: nextDismissed,
           }
         }
         const lastEntry = s.history[s.historyIndex]
@@ -921,6 +979,8 @@ export function createSynthSlice(
           return {
             activeMatrix: next,
             isSynthesizing: false,
+            localSensitivity: null,
+            localSensitivityLoading: false,
             monteCarlo: null,
             powerHandling: null,
             thermalDrift: null,
@@ -928,13 +988,7 @@ export function createSynthSlice(
             planarAsmConverged: null,
             hydratedCaches: nextHydrated,
             staleStages: nextStale,
-            dismissedStaleStages: {
-              ...s.dismissedStaleStages,
-              em: false,
-              hfss: false,
-              debug: false,
-              analysis: false,
-            },
+            dismissedStaleStages: nextDismissed,
           }
         }
         const histPatch = appendHistoryEntry(s.history, s.historyIndex, {
@@ -944,6 +998,8 @@ export function createSynthSlice(
         return {
           activeMatrix: next,
           isSynthesizing: false,
+          localSensitivity: null,
+          localSensitivityLoading: false,
           monteCarlo: null,
           powerHandling: null,
           thermalDrift: null,
@@ -952,13 +1008,7 @@ export function createSynthSlice(
           ...histPatch,
           hydratedCaches: nextHydrated,
           staleStages: nextStale,
-          dismissedStaleStages: {
-            ...s.dismissedStaleStages,
-            em: false,
-            hfss: false,
-            debug: false,
-            analysis: false,
-          },
+          dismissedStaleStages: nextDismissed,
         }
       })
       runtime.triggerLiveSim(next)
@@ -991,20 +1041,28 @@ export function createSynthSlice(
         }
       }
       runtime.synthEpoch.invalidate()
+      invalidateLocalSensitivity()
       set((s) => {
         const nextHydrated = { ...s.hydratedCaches, tapSweep: false, sceneData: false }
-        const nextStale = {
-          ...s.staleStages,
+        const nextStale = mergeStaleStages(s.staleStages, {
           em: '耦合矩阵已变更',
           hfss: '耦合矩阵已变更',
           debug: '耦合矩阵已变更',
           analysis: '耦合矩阵已变更',
-        }
+        })
+        const nextDismissed = mergeDismissedStaleStages(s.dismissedStaleStages, {
+          em: false,
+          hfss: false,
+          debug: false,
+          analysis: false,
+        })
         const lastEntry = s.history[s.historyIndex]
         if (lastEntry && !isMatrixModified(next, lastEntry.matrix)) {
           return {
             activeMatrix: next,
             isSynthesizing: false,
+            localSensitivity: null,
+            localSensitivityLoading: false,
             monteCarlo: null,
             powerHandling: null,
             thermalDrift: null,
@@ -1012,13 +1070,7 @@ export function createSynthSlice(
             planarAsmConverged: null,
             hydratedCaches: nextHydrated,
             staleStages: nextStale,
-            dismissedStaleStages: {
-              ...s.dismissedStaleStages,
-              em: false,
-              hfss: false,
-              debug: false,
-              analysis: false,
-            },
+            dismissedStaleStages: nextDismissed,
           }
         }
         const histPatch = appendHistoryEntry(s.history, s.historyIndex, {
@@ -1028,6 +1080,8 @@ export function createSynthSlice(
         return {
           activeMatrix: next,
           isSynthesizing: false,
+          localSensitivity: null,
+          localSensitivityLoading: false,
           monteCarlo: null,
           powerHandling: null,
           thermalDrift: null,
@@ -1036,13 +1090,7 @@ export function createSynthSlice(
           ...histPatch,
           hydratedCaches: nextHydrated,
           staleStages: nextStale,
-          dismissedStaleStages: {
-            ...s.dismissedStaleStages,
-            em: false,
-            hfss: false,
-            debug: false,
-            analysis: false,
-          },
+          dismissedStaleStages: nextDismissed,
         }
       })
       runtime.triggerLiveSim(next)
@@ -1068,6 +1116,7 @@ export function createSynthSlice(
       const mat = cloneMatrix(goldenResult.matrix)
       if (activeMatrix && !isMatrixModified(activeMatrix, mat)) return
       runtime.synthEpoch.invalidate()
+      invalidateLocalSensitivity()
       set((s) => {
         const histPatch = appendHistoryEntry(s.history, s.historyIndex, {
           matrix: cloneMatrix(mat),
@@ -1076,6 +1125,8 @@ export function createSynthSlice(
         return {
           activeMatrix: mat,
           isSynthesizing: false,
+          localSensitivity: null,
+          localSensitivityLoading: false,
           monteCarlo: null,
           powerHandling: null,
           thermalDrift: null,
@@ -1083,13 +1134,12 @@ export function createSynthSlice(
           planarAsmConverged: null,
           ...histPatch,
           hydratedCaches: { ...s.hydratedCaches, tapSweep: false, sceneData: false },
-          staleStages: {
-            ...s.staleStages,
+          staleStages: mergeStaleStages(s.staleStages, {
             em: '耦合矩阵已变更',
             hfss: '耦合矩阵已变更',
             debug: '耦合矩阵已变更',
             analysis: '耦合矩阵已变更',
-          },
+          }),
           dismissedStaleStages: {
             ...s.dismissedStaleStages,
             em: false,
@@ -1106,6 +1156,7 @@ export function createSynthSlice(
       const { history, historyIndex, goldenResult, pinnedCells, selectedCell } = get()
       if (historyIndex <= 0) return
       runtime.synthEpoch.invalidate()
+      invalidateLocalSensitivity()
       const nextIdx = historyIndex - 1
       const entry = history[nextIdx]
       const mat = cloneMatrix(entry.matrix)
@@ -1138,8 +1189,11 @@ export function createSynthSlice(
         runtime.invalidateReliabilityAnalyses()
         return {
           ...(Object.keys(nextSpecPatch).length > 0 ? { spec: { ...s.spec, ...nextSpecPatch } } : {}),
+          orderExcursionMemory: null,
           activeMatrix: mat,
           isSynthesizing: false,
+          localSensitivity: null,
+          localSensitivityLoading: false,
           monteCarlo: null,
           powerHandling: null,
           thermalDrift: null,
@@ -1167,13 +1221,12 @@ export function createSynthSlice(
               }
             : {}),
           topologyMismatch: null,
-          staleStages: {
-            ...s.staleStages,
+          staleStages: mergeStaleStages(s.staleStages, {
             em: '耦合矩阵已变更',
             hfss: '耦合矩阵已变更',
             debug: '耦合矩阵已变更',
             analysis: '耦合矩阵已变更',
-          },
+          }),
           dismissedStaleStages: {
             ...s.dismissedStaleStages,
             em: false,
@@ -1191,6 +1244,7 @@ export function createSynthSlice(
       const { history, historyIndex, goldenResult, pinnedCells, selectedCell } = get()
       if (historyIndex >= history.length - 1) return
       runtime.synthEpoch.invalidate()
+      invalidateLocalSensitivity()
       const nextIdx = historyIndex + 1
       const entry = history[nextIdx]
       const mat = cloneMatrix(entry.matrix)
@@ -1223,8 +1277,11 @@ export function createSynthSlice(
         runtime.invalidateReliabilityAnalyses()
         return {
           ...(Object.keys(nextSpecPatch).length > 0 ? { spec: { ...s.spec, ...nextSpecPatch } } : {}),
+          orderExcursionMemory: null,
           activeMatrix: mat,
           isSynthesizing: false,
+          localSensitivity: null,
+          localSensitivityLoading: false,
           monteCarlo: null,
           powerHandling: null,
           thermalDrift: null,
@@ -1252,13 +1309,12 @@ export function createSynthSlice(
               }
             : {}),
           topologyMismatch: null,
-          staleStages: {
-            ...s.staleStages,
+          staleStages: mergeStaleStages(s.staleStages, {
             em: '耦合矩阵已变更',
             hfss: '耦合矩阵已变更',
             debug: '耦合矩阵已变更',
             analysis: '耦合矩阵已变更',
-          },
+          }),
           dismissedStaleStages: {
             ...s.dismissedStaleStages,
             em: false,

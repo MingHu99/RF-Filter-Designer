@@ -13,6 +13,7 @@ import csv
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -986,14 +987,212 @@ def _write_ascii_stl(parts: list[Any], out_path: Path, solid_name: str) -> int:
     return tri_count
 
 
+_PALACE_S_COL_RE = re.compile(r"(?:\|s\[(\d+)\]\[(\d+)\]\||arg\(s\[(\d+)\]\[(\d+)\]\))", re.IGNORECASE)
+_TOUCHSTONE_EXT_RE = re.compile(r"\.s(\d+)p$", re.IGNORECASE)
+
+
+def _default_dual_mode_4port_map() -> dict[str, Any]:
+    """Return canonical 4-port modal Touchstone port-mode mapping for dual-mode circular waveguides."""
+    return {
+        "port_count": 4,
+        "dual_mode": True,
+        "touchstone_ext": ".s4p",
+        "ports": [
+            {
+                "touchstone_port": 1,
+                "physical_port": 1,
+                "direction": "input",
+                "mode": 1,
+                "label": "Port1_TE11_Mode1",
+            },
+            {
+                "touchstone_port": 2,
+                "physical_port": 1,
+                "direction": "input",
+                "mode": 2,
+                "label": "Port1_TE11_Mode2",
+            },
+            {
+                "touchstone_port": 3,
+                "physical_port": 2,
+                "direction": "output",
+                "mode": 1,
+                "label": "Port2_TE11_Mode1",
+            },
+            {
+                "touchstone_port": 4,
+                "physical_port": 2,
+                "direction": "output",
+                "mode": 2,
+                "label": "Port2_TE11_Mode2",
+            },
+        ],
+        "co_polar_transmission": ["S31", "S42"],
+        "cross_polar_transmission": ["S41", "S32"],
+        "cross_polar_leakage": ["S21", "S43"],
+        "modal_reflection": ["S11", "S22", "S33", "S44"],
+    }
+
+
+def _audit_nport_touchstone_text(
+    text: str,
+    *,
+    n_ports: int,
+    solver: str = "palace",
+    inferred_entries: list[str] | tuple[str, ...] | None = None,
+    port_mode_map: dict[str, Any] | None = None,
+    passivity_tol: float = 0.015,
+    severe_passivity_tol: float = 0.15,
+    reciprocity_tol: float = 0.03,
+) -> dict[str, Any]:
+    """Audit general N-port (N >= 4) Touchstone v1.0 text with full N x N SVD passivity & reciprocity checks."""
+    inferred = [str(x) for x in (inferred_entries or ()) if str(x).strip()]
+    warnings: list[str] = []
+    errors: list[str] = []
+    freq_scale = 1e3
+    fmt = "ma"
+    z0 = 50.0
+    tokens: list[float] = []
+    has_non_finite = False
+
+    for raw_line in (text or "").splitlines():
+        line = raw_line.split("!", 1)[0].strip()
+        if not line or line.startswith("["):
+            continue
+        if line.startswith("#"):
+            parts = line[1:].strip().lower().split()
+            idx = 0
+            while idx < len(parts):
+                tok = parts[idx]
+                if tok in ("hz", "khz", "mhz", "ghz"):
+                    freq_scale = {"hz": 1e-6, "khz": 1e-3, "mhz": 1.0, "ghz": 1e3}[tok]
+                elif tok in ("ri", "ma", "db"):
+                    fmt = tok
+                elif tok == "r" and idx + 1 < len(parts):
+                    try:
+                        z0 = float(parts[idx + 1])
+                    except ValueError:
+                        pass
+                    idx += 1
+                idx += 1
+            continue
+        for tok in line.split():
+            try:
+                val = float(tok)
+            except ValueError:
+                val = float("nan")
+                has_non_finite = True
+            if not math.isfinite(val):
+                has_non_finite = True
+            tokens.append(val)
+
+    stride = 1 + 2 * n_ports * n_ports
+    n_rows = len(tokens) // stride if stride > 1 else 0
+    if len(tokens) % stride != 0:
+        warnings.append(f"Touchstone 数值总数 ({len(tokens)}) 不是 {n_ports} 端口单频点步长 ({stride}) 的整数倍。")
+
+    freqs = np.zeros(n_rows, dtype=np.float64)
+    s_mat = np.zeros((n_rows, n_ports, n_ports), dtype=np.complex128)
+    if n_rows > 0:
+        arr = np.asarray(tokens[: n_rows * stride], dtype=np.float64).reshape(n_rows, stride)
+        if not np.all(np.isfinite(arr)):
+            has_non_finite = True
+        freqs = arr[:, 0] * freq_scale
+        for k in range(n_rows):
+            col = 1
+            for r in range(n_ports):
+                for c in range(n_ports):
+                    a_v, b_v = float(arr[k, col]), float(arr[k, col + 1])
+                    if not (math.isfinite(a_v) and math.isfinite(b_v)):
+                        s_mat[k, r, c] = complex(float("nan"), float("nan"))
+                    elif fmt == "ri":
+                        s_mat[k, r, c] = complex(a_v, b_v)
+                    elif fmt == "ma":
+                        rad = math.radians(b_v)
+                        s_mat[k, r, c] = complex(a_v * math.cos(rad), a_v * math.sin(rad))
+                    else:
+                        mag = 10.0 ** (a_v / 20.0)
+                        rad = math.radians(b_v)
+                        s_mat[k, r, c] = complex(mag * math.cos(rad), mag * math.sin(rad))
+                    col += 2
+
+    monotonic_freq = bool(n_rows >= 2 and np.all(np.diff(freqs) > 0.0))
+    if n_rows < 2:
+        errors.append(f"有效频点不足（仅 {n_rows} 点，至少需要 2 点）。")
+    if has_non_finite:
+        errors.append("Touchstone 数据包含 NaN 或 Inf 非有限数值。")
+    if n_rows >= 2 and not monotonic_freq:
+        errors.append("频率轴未严格单调递增（存在重复或乱序频点）。")
+
+    max_recip_err = 0.0
+    max_sv = 0.0
+    passivity_viol = 0.0
+    if n_rows > 0 and not has_non_finite:
+        for r in range(n_ports):
+            for c in range(r + 1, n_ports):
+                err_rc = float(np.max(np.abs(s_mat[:, r, c] - s_mat[:, c, r])))
+                if err_rc > max_recip_err:
+                    max_recip_err = err_rc
+        svs = np.linalg.svd(s_mat, compute_uv=False)
+        max_sv = float(np.max(svs)) if svs.size else 0.0
+        passivity_viol = max(0.0, max_sv - 1.0)
+
+    if passivity_viol > severe_passivity_tol:
+        errors.append(
+            f"严重违背无源性：最大奇异值 σ_max(S) = {max_sv:.4f}（超出 1.0 达 {passivity_viol:.4f}）。"
+        )
+    elif passivity_viol > passivity_tol:
+        warnings.append(f"轻微无源性越界：σ_max(S) = {max_sv:.4f}。")
+    if max_recip_err > reciprocity_tol:
+        warnings.append(f"互易性残差偏大（max|S_ij - S_ji| = {max_recip_err:.4f} > {reciprocity_tol:g}）。")
+    if inferred:
+        warnings.append(f"包含非直接求解的推断/回退分量：{'; '.join(inferred)}。")
+
+    if errors:
+        status = "anomalous"
+    elif inferred:
+        status = "incomplete"
+    elif warnings:
+        status = "warning"
+    else:
+        status = "complete"
+
+    out: dict[str, Any] = {
+        "solver": solver,
+        "status": status,
+        "usable_for_optimization": status in ("complete", "warning"),
+        "port_count": n_ports,
+        "expected_ports": n_ports,
+        "num_points": n_rows,
+        "freq_min_mhz": round(float(np.min(freqs)), 6) if n_rows > 0 and not has_non_finite else None,
+        "freq_max_mhz": round(float(np.max(freqs)), 6) if n_rows > 0 and not has_non_finite else None,
+        "reference_z0_ohm": round(float(z0), 4) if math.isfinite(z0) else None,
+        "monotonic_freq": monotonic_freq,
+        "has_non_finite": has_non_finite,
+        "max_reciprocity_error": round(max_recip_err, 6),
+        "max_singular_value": round(max_sv, 6),
+        "passivity_violation": round(passivity_viol, 6),
+        "missing_probes": [],
+        "inferred_entries": inferred,
+        "clipped_count": 0,
+        "raw_max_abs_s": None,
+        "warnings": warnings,
+        "errors": errors,
+    }
+    if port_mode_map is not None:
+        out["port_mode_map"] = port_mode_map
+    return out
+
+
 def convert_palace_csv_to_s2p(
     csv_path: Path,
     out_s2p_path: Path,
     *,
     z0_ohm: float = 50.0,
     quality_out: dict[str, Any] | None = None,
+    port_mode_map: dict[str, Any] | None = None,
 ) -> str:
-    """Convert AWS Palace `postpro/port-S.csv` into a standard Touchstone v1.0 `.s2p` or `.s3p` file."""
+    """Convert AWS Palace `postpro/port-S.csv` into a standard Touchstone v1.0 `.s2p`/`.s3p`/`.s4p`/`.sNp` file."""
     from bridge_em.em_quality import audit_touchstone_text
 
     z0_val = max(1.0, float(z0_ohm))
@@ -1010,14 +1209,19 @@ def convert_palace_csv_to_s2p(
                     return idx
             return None
 
+        max_port = 0
+        for col in header:
+            for m in _PALACE_S_COL_RE.finditer(col):
+                p_nums = [int(g) for g in m.groups() if g is not None]
+                if p_nums:
+                    max_port = max(max_port, *p_nums)
+
         c_f = _find_col(("f",)) if _find_col(("f",)) is not None else 0
         c_s11_db = _find_col(("|s[1][1]|",))
         c_s11_deg = _find_col(("arg(s[1][1])",))
         c_s21_db = _find_col(("|s[2][1]|",))
         c_s21_deg = _find_col(("arg(s[2][1])",))
-        c_s31_db = _find_col(("|s[3][1]|",))
-        c_s31_deg = _find_col(("arg(s[3][1])",))
-        if c_s11_db is None or c_s11_deg is None or c_s21_db is None or c_s21_deg is None:
+        if c_s11_db is None or c_s11_deg is None or c_s21_db is None or c_s21_deg is None or max_port < 2:
             raise ValueError(f"Palace CSV {csv_path.name} missing required S[1][1]/S[2][1] columns: {header}")
         f_hdr = header[c_f]
         if "ghz" in f_hdr:
@@ -1031,28 +1235,29 @@ def convert_palace_csv_to_s2p(
         else:
             f_scale_mhz = 1000.0  # AWS Palace default frequency unit is GHz
 
-        is_3port = c_s31_db is not None and c_s31_deg is not None
-        if is_3port:
+        n_ports = max_port
+        if n_ports >= 3:
             col_map = {
                 (r, c): (_find_col((f"|s[{r}][{c}]|",)), _find_col((f"arg(s[{r}][{c}])",)))
-                for r in (1, 2, 3)
-                for c in (1, 2, 3)
+                for r in range(1, n_ports + 1)
+                for c in range(1, n_ports + 1)
             }
-            rows3: list[tuple[float, dict[tuple[int, int], tuple[float, float]]]] = []
+            req_max_col = max(c_f, c_s11_db, c_s11_deg, c_s21_db, c_s21_deg)
+            rows_n: list[tuple[float, dict[tuple[int, int], tuple[float, float]]]] = []
             for row in reader:
-                if not row or len(row) <= max(c_f, c_s11_db, c_s11_deg, c_s21_db, c_s21_deg, c_s31_db, c_s31_deg):
+                if not row or len(row) <= req_max_col:
                     continue
                 try:
                     f_mhz = float(row[c_f]) * f_scale_mhz
                     mat_vals: dict[tuple[int, int], tuple[float, float]] = {}
-                    for r in (1, 2, 3):
-                        for c in (1, 2, 3):
+                    for r in range(1, n_ports + 1):
+                        for c in range(1, n_ports + 1):
                             cd, ca = col_map[(r, c)]
                             if cd is not None and ca is not None and len(row) > max(cd, ca):
                                 mat_vals[(r, c)] = (float(row[cd]), float(row[ca]))
                     # Track any missing reciprocal or substituted entries transparently
-                    for r in (1, 2, 3):
-                        for c in (1, 2, 3):
+                    for r in range(1, n_ports + 1):
+                        for c in range(1, n_ports + 1):
                             if (r, c) not in mat_vals:
                                 if (c, r) in mat_vals:
                                     tag = f"S[{r}][{c}] 缺失（按互易项 S[{c}][{r}] 补全）"
@@ -1066,36 +1271,68 @@ def convert_palace_csv_to_s2p(
                                     mat_vals[(r, c)] = (-80.0, 0.0)
                 except ValueError:
                     continue
-                rows3.append((f_mhz, mat_vals))
-            if len(rows3) < 2:
+                rows_n.append((f_mhz, mat_vals))
+            if len(rows_n) < 2:
                 raise ValueError(f"Palace CSV {csv_path.name} contained fewer than 2 valid frequency rows.")
-            lines = ["! Converted from AWS Palace 3-port postpro/port-S.csv", f"# MHz S DB R {z0_val:g}"]
-            for f_mhz, mv in rows3:
-                s11, s12, s13 = mv[(1, 1)], mv[(1, 2)], mv[(1, 3)]
-                s21, s22, s23 = mv[(2, 1)], mv[(2, 2)], mv[(2, 3)]
-                s31, s32, s33 = mv[(3, 1)], mv[(3, 2)], mv[(3, 3)]
+
+            eff_mode_map = port_mode_map
+            if eff_mode_map is None and n_ports == 4:
+                eff_mode_map = _default_dual_mode_4port_map()
+
+            lines = [f"! Converted from AWS Palace {n_ports}-port postpro/port-S.csv"]
+            if eff_mode_map is not None and n_ports == 4:
                 lines.append(
-                    f"{f_mhz:.6f} {s11[0]:.6f} {s11[1]:.4f} {s12[0]:.6f} {s12[1]:.4f} {s13[0]:.6f} {s13[1]:.4f}"
+                    "! Dual-mode port-mode map: Port 1 = Input Mode 1 (TE11 Pol-1), Port 2 = Input Mode 2 (TE11 Pol-2), "
+                    "Port 3 = Output Mode 1 (TE11 Pol-1), Port 4 = Output Mode 2 (TE11 Pol-2)"
                 )
                 lines.append(
-                    f"           {s21[0]:.6f} {s21[1]:.4f} {s22[0]:.6f} {s22[1]:.4f} {s23[0]:.6f} {s23[1]:.4f}"
+                    "! Co-polar transmission: S31, S42; Cross-polar transmission: S41, S32; "
+                    "Cross-polar reflection/leakage: S21, S43"
                 )
-                lines.append(
-                    f"           {s31[0]:.6f} {s31[1]:.4f} {s32[0]:.6f} {s32[1]:.4f} {s33[0]:.6f} {s33[1]:.4f}"
+            lines.append(f"# MHz S DB R {z0_val:g}")
+            for f_mhz, mv in rows_n:
+                for r in range(1, n_ports + 1):
+                    row_pairs = [mv[(r, c)] for c in range(1, n_ports + 1)]
+                    # Touchstone v1.0 rule for N >= 3: row-major, at most 4 S-parameter pairs per line
+                    for chunk_start in range(0, n_ports, 4):
+                        chunk = row_pairs[chunk_start : chunk_start + 4]
+                        pair_txt = " ".join(f"{p[0]:.6f} {p[1]:.4f}" for p in chunk)
+                        if r == 1 and chunk_start == 0:
+                            lines.append(f"{f_mhz:.6f} {pair_txt}")
+                        else:
+                            lines.append(f"           {pair_txt}")
+            snp_text = "\n".join(lines) + "\n"
+            target_snp_path = out_s2p_path.with_suffix(f".s{n_ports}p")
+            target_snp_path.write_text(snp_text, encoding="utf-8")
+            if eff_mode_map is not None:
+                (target_snp_path.parent / "palace_port_map.json").write_text(
+                    json.dumps(eff_mode_map, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
                 )
-            s3p_text = "\n".join(lines) + "\n"
-            out_s2p_path.with_suffix(".s3p").write_text(s3p_text, encoding="utf-8")
             if quality_out is not None:
                 quality_out.clear()
-                quality_out.update(
-                    audit_touchstone_text(
-                        s3p_text,
-                        expected_ports=3,
-                        solver="palace",
-                        inferred_entries=inferred_entries,
+                if n_ports == 3:
+                    quality_out.update(
+                        audit_touchstone_text(
+                            snp_text,
+                            expected_ports=3,
+                            solver="palace",
+                            inferred_entries=inferred_entries,
+                        )
                     )
-                )
-            return s3p_text
+                    if eff_mode_map is not None:
+                        quality_out["port_mode_map"] = eff_mode_map
+                else:
+                    quality_out.update(
+                        _audit_nport_touchstone_text(
+                            snp_text,
+                            n_ports=n_ports,
+                            solver="palace",
+                            inferred_entries=inferred_entries,
+                            port_mode_map=eff_mode_map,
+                        )
+                    )
+            return snp_text
 
         c_s12_db = _find_col(("|s[1][2]|",))
         c_s12_deg = _find_col(("arg(s[1][2])",))
@@ -1148,10 +1385,19 @@ def convert_palace_csv_to_s2p(
 
 
 def _discover_s2p_text(job_dir: Path) -> tuple[str | None, str | None]:
-    """Locate the first Touchstone `.s2p` or `.s3p` output strictly inside `job_dir` (no symlink escape)."""
+    """Locate the first Touchstone `.s2p`/`.s3p`/`.s4p`/`.sNp` output strictly inside `job_dir` (no symlink escape)."""
     root_res = job_dir.resolve()
-    candidates = sorted(job_dir.rglob("*.s2p")) + sorted(job_dir.rglob("*.s3p"))
-    for p in candidates:
+    scored: list[tuple[int, str, Path]] = []
+    for p in job_dir.rglob("*.s*p"):
+        m = _TOUCHSTONE_EXT_RE.search(p.name)
+        if m is None:
+            continue
+        p_num = int(m.group(1))
+        if p_num < 2:
+            continue
+        scored.append((-p_num, p.as_posix(), p))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    for _, _, p in scored:
         if p.is_symlink() or not p.is_file():
             continue
         p_res = p.resolve()
@@ -1505,6 +1751,13 @@ def launch_opensource_em_job(
         if isinstance(xml_ports, dict):
             for xml_name, xml_body in xml_ports.items():
                 (job_dir / str(xml_name)).write_text(str(xml_body), encoding="utf-8")
+        palace_meta = bundle.get("palace_meta") if isinstance(bundle.get("palace_meta"), dict) else {}
+        bundle_port_mode_map = palace_meta.get("port_mode_map") if isinstance(palace_meta, dict) else None
+        if solver == "palace" and isinstance(bundle_port_mode_map, dict):
+            (job_dir / "palace_port_map.json").write_text(
+                json.dumps(bundle_port_mode_map, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
 
         # When exporting a Palace bundle and local Gmsh is installed, pre-generate filter_mesh.msh too
         if dry_run_export_only and solver == "palace" and caps["palace"].get("gmsh_available"):
@@ -1538,6 +1791,7 @@ def launch_opensource_em_job(
             "stderr_tail": "",
             "error": None,
             "dry_run_export_only": dry_run_export_only,
+            "port_mode_map": bundle_port_mode_map if solver == "palace" else None,
         }
         _write_status_atomic(job_dir, status)
     except Exception:
@@ -1654,7 +1908,7 @@ def launch_opensource_em_job(
                     quality_out=em_quality,
                 )
 
-            # For AWS Palace, automatically convert postpro/port-S.csv into standard Touchstone .s2p
+            # For AWS Palace, automatically convert postpro/port-S.csv into standard Touchstone .s2p/.s3p/.s4p
             if solver == "palace":
                 palace_csv = job_dir / "postpro" / "port-S.csv"
                 if palace_csv.is_file() and not palace_csv.is_symlink():
@@ -1663,24 +1917,41 @@ def launch_opensource_em_job(
                         job_dir / "palace_result.s2p",
                         z0_ohm=eff_z0,
                         quality_out=em_quality,
+                        port_mode_map=bundle_port_mode_map if isinstance(bundle_port_mode_map, dict) else None,
                     )
 
             s2p_name, s2p_txt = _discover_s2p_text(job_dir)
             if not s2p_name or not s2p_txt:
                 raise RuntimeError(
-                    f"Solver {solver} exited 0 without producing a Touchstone .s2p output file in {job_dir.name}."
+                    f"Solver {solver} exited 0 without producing a Touchstone .s2p/.s3p/.s4p output file in {job_dir.name}."
                 )
             if not em_quality:
-                from bridge_em.em_quality import audit_touchstone_text
+                m_ext = _TOUCHSTONE_EXT_RE.search(s2p_name)
+                ext_ports = int(m_ext.group(1)) if m_ext is not None else 2
+                if ext_ports >= 4:
+                    em_quality = _audit_nport_touchstone_text(
+                        s2p_txt,
+                        n_ports=ext_ports,
+                        solver=solver,
+                        port_mode_map=(
+                            bundle_port_mode_map
+                            if isinstance(bundle_port_mode_map, dict)
+                            else (_default_dual_mode_4port_map() if ext_ports == 4 else None)
+                        ),
+                    )
+                else:
+                    from bridge_em.em_quality import audit_touchstone_text
 
-                exp_ports = 3 if (filter_kind == "diplexer_manifold" or s2p_name.lower().endswith(".s3p")) else 2
-                em_quality = audit_touchstone_text(s2p_txt, expected_ports=exp_ports, solver=solver)
+                    exp_ports = 3 if (filter_kind == "diplexer_manifold" or ext_ports == 3) else 2
+                    em_quality = audit_touchstone_text(s2p_txt, expected_ports=exp_ports, solver=solver)
             with lock:
                 if status["status"] in ("queued", "running"):
                     status["status"] = "completed"
                     status["s2p_filename"] = s2p_name
                     status["s2p_text"] = s2p_txt
                     status["em_quality"] = em_quality
+                    if isinstance(em_quality.get("port_mode_map"), dict):
+                        status["port_mode_map"] = em_quality["port_mode_map"]
                     status["stdout_tail"] = "\n".join(out_chunks)[-2000:]
                     status["stderr_tail"] = "\n".join(err_chunks)[-2000:]
         except _JobCancelledError as exc:

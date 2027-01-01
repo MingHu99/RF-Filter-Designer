@@ -106,12 +106,14 @@ def test_workspace_camel_case_planar_asm_writeback_corrupt_json_and_lpf_s2p(
     assert pl_asm["bestVarsMm"] == {"cav_w": 7.12}
     assert wb["manifest"]["summary"]["asm_rl_db"] == pytest.approx(21.4, abs=1e-3)
 
-    # Corrupt optional cache JSON & non-dict manifest generation must NOT cause HTTP 500 on load/save/revisions
+    # Corrupt cache shards must recover from .bak (never silently load as {}) on load/save/revisions
     pdir = _resolve_project_dir("siw_round3_proj")
+    save_managed_project("siw_round3_proj", loaded)  # create sibling .bak backups for shards
     (pdir / "data" / "reliability.json").write_text("{corrupt json", encoding="utf-8")
     (pdir / "data" / "synthesis.json").write_text("[]", encoding="utf-8")
     loaded_after = load_managed_project("siw_round3_proj")
     assert loaded_after["spec"]["order"] == 3
+    assert loaded_after["cached_results"]["planar_asm_converged"]["filterKind"] == "siw_cavity"
 
     revs = list_project_revisions("siw_round3_proj")
     assert len(revs) == 1

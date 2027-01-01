@@ -12,6 +12,10 @@ from bridge_em.coax_params import (
     is_u_folded_coax_params,
     resolve_cascaded_triplet_layout,
 )
+from bridge_em.coax_subassemblies_cross import (
+    CROSS_PROBE_MATERIAL,
+    _resolve_mmwave_cross_probe_dims,
+)
 from bridge_em.hfss_symmetry import resolve_coax_half_symmetry
 
 
@@ -568,13 +572,29 @@ def extract_native_coax_hfss_spec(
                 ym = 0.5 * (cy1 + cy2)
                 is_neg_cds_seq = (i, i + 1) in neg_pairs
                 if is_neg_cds_seq and cross_style == "capacitive_probe":
-                    r_bush = 0.5 * min(4.2, 0.35 * max(2.0, 0.5 * (w - t_iris)), 0.5 * h)
-                    r_probe = min(0.95, max(0.35, 0.44 * r_bush), max(0.2, r_bush - 0.15))
-                    z_probe = min(
-                        h - r_bush - 0.5,
-                        max(r_bush + 0.5, 0.76 * min(rod_lens[i], rod_lens[i + 1])),
+                    l_ov_seq = max(iw_min, 0.5 * (w - t_iris))
+                    r_bush, r_probe, r_probe_hole, z_probe, z_slot_bot = (
+                        _resolve_mmwave_cross_probe_dims(l_ov_seq, h, rod_lens[i], rod_lens[i + 1])
                     )
-                    pen = resolve_cross_probe_pen(params, i, i + 1, r_post_max=rod_r)
+                    z_samples = (max(0.0, z_probe - r_probe), z_probe, min(h, z_probe + r_probe))
+                    r_res_ci = max(
+                        _post_radius_at_z(
+                            params, rod_lens[i], (h - zs) if (i in inverted_posts) else zs, axis="y"
+                        )
+                        for zs in z_samples
+                    )
+                    r_res_cj = max(
+                        _post_radius_at_z(
+                            params,
+                            rod_lens[i + 1],
+                            (h - zs) if ((i + 1) in inverted_posts) else zs,
+                            axis="y",
+                        )
+                        for zs in z_samples
+                    )
+                    pen = resolve_cross_probe_pen(
+                        params, i, i + 1, r_post_max=max(r_res_ci, r_res_cj)
+                    )
                     cross_probes.append(
                         {
                             "tag": f"Cross_{i + 1}_{i + 2}",
@@ -586,8 +606,13 @@ def extract_native_coax_hfss_spec(
                             "cx": round(xm, 4),
                             "cy": round(ym, 4),
                             "cz": round(z_probe, 4),
+                            "z_slot_bot": round(z_slot_bot, 4),
                             "r_bush": round(r_bush, 4),
                             "r_probe": round(r_probe, 4),
+                            "r_probe_hole": round(r_probe_hole, 4),
+                            "ptfe_wall_thickness_mm": round(r_bush - r_probe, 4),
+                            "cad_bore_wall_thickness_mm": round(r_bush - r_probe_hole, 4),
+                            "material": CROSS_PROBE_MATERIAL,
                             "bush_len": round(ti + 1.0, 4),
                             "probe_len": round(ti + 2.0 * pen, 4),
                         }
@@ -620,11 +645,8 @@ def extract_native_coax_hfss_spec(
             is_neg_rung = use_box_grid and ((i, i + 1) in neg_pairs)
             if is_neg_rung and cross_style == "capacitive_probe" and abs(cx1 - cx2) <= 1e-3:
                 ym = 0.5 * (cy1 + cy2)
-                r_bush = 0.5 * min(4.2, 0.35 * w, 0.5 * h)
-                r_probe = min(0.95, max(0.35, 0.44 * r_bush), max(0.2, r_bush - 0.15))
-                z_probe = min(
-                    h - r_bush - 0.5,
-                    max(r_bush + 0.5, 0.76 * min(rod_lens[i], rod_lens[i + 1])),
+                r_bush, r_probe, r_probe_hole, z_probe, z_slot_bot = (
+                    _resolve_mmwave_cross_probe_dims(w, h, rod_lens[i], rod_lens[i + 1])
                 )
                 z_samples = (max(0.0, z_probe - r_probe), z_probe, min(h, z_probe + r_probe))
                 r_res_ci = max(
@@ -653,8 +675,13 @@ def extract_native_coax_hfss_spec(
                         "cx": round(cx1, 4),
                         "cy": round(ym, 4),
                         "cz": round(z_probe, 4),
+                        "z_slot_bot": round(z_slot_bot, 4),
                         "r_bush": round(r_bush, 4),
                         "r_probe": round(r_probe, 4),
+                        "r_probe_hole": round(r_probe_hole, 4),
+                        "ptfe_wall_thickness_mm": round(r_bush - r_probe, 4),
+                        "cad_bore_wall_thickness_mm": round(r_bush - r_probe_hole, 4),
+                        "material": CROSS_PROBE_MATERIAL,
                         "bush_len": round(ti + 1.0, 4),
                         "probe_len": round(ti + 2.0 * pen, 4),
                     }
@@ -781,11 +808,8 @@ def extract_native_coax_hfss_spec(
             lo_c, hi_c = (ci, cj) if ci < cj else (cj, ci)
             is_neg_rail = (lo_c, hi_c) in neg_pairs
             if is_neg_rail and cross_style == "capacitive_probe":
-                r_bush = 0.5 * min(4.2, 0.35 * w, 0.5 * h)
-                r_probe = min(0.95, max(0.35, 0.44 * r_bush), max(0.2, r_bush - 0.15))
-                z_probe = min(
-                    h - r_bush - 0.5,
-                    max(r_bush + 0.5, 0.76 * min(rod_lens[ci], rod_lens[cj])),
+                r_bush, r_probe, r_probe_hole, z_probe, z_slot_bot = (
+                    _resolve_mmwave_cross_probe_dims(w, h, rod_lens[lo_c], rod_lens[hi_c])
                 )
                 z_samples = (max(0.0, z_probe - r_probe), z_probe, min(h, z_probe + r_probe))
                 r_res_ci = max(
@@ -823,8 +847,13 @@ def extract_native_coax_hfss_spec(
                         "cx": round(xm, 4),
                         "cy": round(cy1, 4),
                         "cz": round(z_probe, 4),
+                        "z_slot_bot": round(z_slot_bot, 4),
                         "r_bush": round(r_bush, 4),
                         "r_probe": round(r_probe, 4),
+                        "r_probe_hole": round(r_probe_hole, 4),
+                        "ptfe_wall_thickness_mm": round(r_bush - r_probe, 4),
+                        "cad_bore_wall_thickness_mm": round(r_bush - r_probe_hole, 4),
+                        "material": CROSS_PROBE_MATERIAL,
                         "bush_len": round(t_iris + 1.0, 4),
                         "probe_len": round(t_iris + 2.0 * pen, 4),
                     }
@@ -869,13 +898,32 @@ def extract_native_coax_hfss_spec(
             cds_ov_cap = max(iw_min, 0.5 * (w - t_iris) - (0.15 if w < 5.0 else 0.35))
             iw_cds = max(iw_min, min(cds_ov_cap, iw))
             if is_neg_cds and cross_style == "capacitive_probe":
-                r_bush = 0.5 * min(4.2, 0.35 * max(2.0, 0.5 * (w - t_iris)), 0.5 * h)
-                r_probe = min(0.95, max(0.35, 0.44 * r_bush), max(0.2, r_bush - 0.15))
-                z_probe = min(
-                    h - r_bush - 0.5,
-                    max(r_bush + 0.5, 0.76 * min(rod_lens[ci], rod_lens[cj])),
+                l_ov_cds = max(iw_min, 0.5 * (w - t_iris))
+                r_bush, r_probe, r_probe_hole, z_probe, z_slot_bot = (
+                    _resolve_mmwave_cross_probe_dims(l_ov_cds, h, rod_lens[lo_c], rod_lens[hi_c])
                 )
-                pen = resolve_cross_probe_pen(params, lo_c, hi_c, r_post_max=rod_r)
+                z_samples = (max(0.0, z_probe - r_probe), z_probe, min(h, z_probe + r_probe))
+                r_res_ci = max(
+                    _post_radius_at_z(
+                        params,
+                        rod_lens[lo_c],
+                        (h - zs) if (lo_c in inverted_posts) else zs,
+                        axis="y",
+                    )
+                    for zs in z_samples
+                )
+                r_res_cj = max(
+                    _post_radius_at_z(
+                        params,
+                        rod_lens[hi_c],
+                        (h - zs) if (hi_c in inverted_posts) else zs,
+                        axis="y",
+                    )
+                    for zs in z_samples
+                )
+                pen = resolve_cross_probe_pen(
+                    params, lo_c, hi_c, r_post_max=max(r_res_ci, r_res_cj)
+                )
                 cross_probes.append(
                     {
                         "tag": f"Cross_{lo_c + 1}_{hi_c + 1}",
@@ -887,8 +935,13 @@ def extract_native_coax_hfss_spec(
                         "cx": round(xm, 4),
                         "cy": round(ym, 4),
                         "cz": round(z_probe, 4),
+                        "z_slot_bot": round(z_slot_bot, 4),
                         "r_bush": round(r_bush, 4),
                         "r_probe": round(r_probe, 4),
+                        "r_probe_hole": round(r_probe_hole, 4),
+                        "ptfe_wall_thickness_mm": round(r_bush - r_probe, 4),
+                        "cad_bore_wall_thickness_mm": round(r_bush - r_probe_hole, 4),
+                        "material": CROSS_PROBE_MATERIAL,
                         "bush_len": round(t_mid + 1.0, 4),
                         "probe_len": round(t_mid + 2.0 * pen, 4),
                     }
@@ -929,12 +982,9 @@ def extract_native_coax_hfss_spec(
             ym = 0.5 * (cy1 + cy2)
             lo_c, hi_c = (ci, cj) if ci < cj else (cj, ci)
             if cross_style == "capacitive_probe":
-                # Exact V5.1 parity with bridge_em/geometry_3d.py Top-Open U-Slot + Drop-In PTFE Block
-                r_bush = 0.5 * min(4.2, 0.35 * w, 0.5 * h)
-                r_probe = min(0.95, max(0.35, 0.44 * r_bush), max(0.2, r_bush - 0.15))
-                z_probe = min(
-                    h - r_bush - 0.5,
-                    max(r_bush + 0.5, 0.76 * min(rod_lens[ci], rod_lens[cj])),
+                # Exact V5.1 parity with Top-Open U-Slot + Drop-In PTFE Block via _resolve_mmwave_cross_probe_dims
+                r_bush, r_probe, r_probe_hole, z_probe, z_slot_bot = (
+                    _resolve_mmwave_cross_probe_dims(w, h, rod_lens[lo_c], rod_lens[hi_c])
                 )
                 z_samples = (max(0.0, z_probe - r_probe), z_probe, min(h, z_probe + r_probe))
                 r_res_ci = max(
@@ -971,8 +1021,13 @@ def extract_native_coax_hfss_spec(
                         "cx": round(cx1, 4),
                         "cy": round(ym, 4),
                         "cz": round(z_probe, 4),
+                        "z_slot_bot": round(z_slot_bot, 4),
                         "r_bush": round(r_bush, 4),
                         "r_probe": round(r_probe, 4),
+                        "r_probe_hole": round(r_probe_hole, 4),
+                        "ptfe_wall_thickness_mm": round(r_bush - r_probe, 4),
+                        "cad_bore_wall_thickness_mm": round(r_bush - r_probe_hole, 4),
+                        "material": CROSS_PROBE_MATERIAL,
                         "bush_len": round(t_mid + 1.0, 4),
                         "probe_len": round(t_mid + 2.0 * pen, 4),
                     }

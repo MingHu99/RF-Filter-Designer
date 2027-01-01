@@ -8,7 +8,11 @@ import {
   computeSingleCavityClearance,
 } from '../../lib/cavityTelemetry'
 import type { TuningRoundSnapshot } from '../cavityInvariants'
-import { computeDesignFingerprint } from '../filterStore/helpers'
+import {
+  computeDesignFingerprint,
+  mergeDismissedStaleStages,
+  mergeStaleStages,
+} from '../filterStore/helpers'
 import { trimTimelineWithPins } from '../projectValidation'
 import type {
   ActivePlotTab,
@@ -172,18 +176,16 @@ export function createTuningTimelineSlice(
       set({
         cavityConfig: nextCavityConfig,
         emLiveTuneOverridesOriginSig: computeDesignFingerprint(s.spec, s.activeMatrix),
-        staleStages: {
-          ...s.staleStages,
+        staleStages: mergeStaleStages(s.staleStages, {
           hfss: '已回退调谐轮次，请重新同步全波仿真',
           debug: '已回退调谐轮次，请重新核对实测诊断',
           analysis: '已回退调谐轮次，请重新核对可靠性分析',
-        },
-        dismissedStaleStages: {
-          ...s.dismissedStaleStages,
+        }),
+        dismissedStaleStages: mergeDismissedStaleStages(s.dismissedStaleStages, {
           hfss: false,
           debug: false,
           analysis: false,
-        },
+        }),
         emLiveTuneOverrides: {
           perScrewDepths: [...found.screwDepths],
           perRodLengths:
@@ -249,37 +251,42 @@ export function createTuningTimelineSlice(
 
     markDownstreamStale: (fromStage, reason) =>
       set((s) => {
-        const next = { ...s.staleStages }
-        const nextDismissed = { ...s.dismissedStaleStages }
+        const stalePatch: Partial<Record<WorkflowStage, string | null>> = {}
+        const dismissedPatch: Partial<Record<WorkflowStage, boolean>> = {}
         if (fromStage === 'synth') {
-          next.em = reason
-          next.hfss = reason
-          next.debug = reason
-          next.analysis = reason
-          nextDismissed.em = false
-          nextDismissed.hfss = false
-          nextDismissed.debug = false
-          nextDismissed.analysis = false
+          stalePatch.em = reason
+          stalePatch.hfss = reason
+          stalePatch.debug = reason
+          stalePatch.analysis = reason
+          dismissedPatch.em = false
+          dismissedPatch.hfss = false
+          dismissedPatch.debug = false
+          dismissedPatch.analysis = false
         } else if (fromStage === 'em') {
-          next.hfss = reason
-          next.debug = reason
-          next.analysis = reason
-          nextDismissed.hfss = false
-          nextDismissed.debug = false
-          nextDismissed.analysis = false
+          stalePatch.hfss = reason
+          stalePatch.debug = reason
+          stalePatch.analysis = reason
+          dismissedPatch.hfss = false
+          dismissedPatch.debug = false
+          dismissedPatch.analysis = false
         } else if (fromStage === 'hfss') {
-          next.debug = reason
-          nextDismissed.debug = false
+          stalePatch.debug = reason
+          dismissedPatch.debug = false
         }
-        return { staleStages: next, dismissedStaleStages: nextDismissed }
+        return {
+          staleStages: mergeStaleStages(s.staleStages, stalePatch),
+          dismissedStaleStages: mergeDismissedStaleStages(s.dismissedStaleStages, dismissedPatch),
+        }
       }),
 
     clearStageStale: (stage) =>
       set((s) =>
         s.staleStages[stage] || s.dismissedStaleStages[stage]
           ? {
-              staleStages: { ...s.staleStages, [stage]: null },
-              dismissedStaleStages: { ...s.dismissedStaleStages, [stage]: false },
+              staleStages: mergeStaleStages(s.staleStages, { [stage]: null }),
+              dismissedStaleStages: mergeDismissedStaleStages(s.dismissedStaleStages, {
+                [stage]: false,
+              }),
             }
           : {},
       ),
@@ -288,7 +295,9 @@ export function createTuningTimelineSlice(
       set((s) =>
         s.staleStages[stage]
           ? {
-              dismissedStaleStages: { ...s.dismissedStaleStages, [stage]: true },
+              dismissedStaleStages: mergeDismissedStaleStages(s.dismissedStaleStages, {
+                [stage]: true,
+              }),
             }
           : {},
       ),
@@ -409,18 +418,16 @@ export function createTuningTimelineSlice(
         specCollapsed: prev.coTuneSplitOpen ? true : prev.specModeByStage.em === 'rail',
         specPeekOpen: false,
         emWizardStep: 5,
-        staleStages: {
-          ...prev.staleStages,
+        staleStages: mergeStaleStages(prev.staleStages, {
           em: null,
           hfss: opts.postAction === 'apply_only' ? '螺钉已更新，待同步 HFSS' : null,
           debug: '螺钉已更新，待重新求解 S2P',
-        },
-        dismissedStaleStages: {
-          ...prev.dismissedStaleStages,
+        }),
+        dismissedStaleStages: mergeDismissedStaleStages(prev.dismissedStaleStages, {
           em: false,
           hfss: false,
           debug: false,
-        },
+        }),
         pendingHfssAction:
           opts.postAction === 'sync_hfss'
             ? { mode: 'sync', nonce: Date.now() }

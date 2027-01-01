@@ -3,6 +3,7 @@ import type { EChartsOption } from 'echarts'
 import { AlertTriangle, Check, CheckCircle2, Download, FastForward, Loader2, Network, Play, RotateCcw, RotateCw, Save, Send, ShieldCheck, SlidersHorizontal, Square, StepForward, Undo2, Upload } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { getJsonEnvelope, postJsonEnvelope } from '../lib/apiClient'
+import { computeCatDesignSignature } from '../lib/catDesignSignature'
 import { downloadTextBlob } from '../lib/download'
 import { isPlanarLpfKind } from '../lib/payloads/planarAndWaveguidePayload'
 import { useFilterStore } from '../store/useFilterStore'
@@ -252,7 +253,16 @@ export function CatTuningPanel() {
   const auxEpochRef = useRef<number>(0)
   const fixtureEpochRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 })
   const mountedRef = useRef<boolean>(true)
-  const catDesignSig = `${spec.order}|${spec.center_freq_mhz}|${spec.bandwidth_mhz}|${spec.topology}|${projectImportNonce}`
+  const catDesignSig = computeCatDesignSignature({
+    spec,
+    filterKind: cavityConfig.filterKind,
+    refMatrix,
+    tuningScrewDiametersByCavity: cavityConfig.tuningScrewDiametersByCavity,
+    irisScrewDiametersByPair: cavityConfig.irisScrewDiametersByPair,
+    tuningScrewDiameterMm: cavityConfig.tuningScrewDiameterMm,
+    irisScrewDiameterMm: cavityConfig.irisScrewDiameterMm,
+    projectImportNonce,
+  })
   const sessionOriginSigRef = useRef<string | null>(session ? catDesignSig : null)
   const catBodyRef = useRef<HTMLDivElement | null>(null)
   const catBodyWidth = useContainerWidth(catBodyRef, 1180)

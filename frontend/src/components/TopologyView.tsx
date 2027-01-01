@@ -154,6 +154,7 @@ export function TopologyView() {
     goldenResult,
     activeMatrix,
     spec,
+    synthStaleReason,
     selectedCell,
     hoveredCell,
     theme,
@@ -171,6 +172,7 @@ export function TopologyView() {
       goldenResult: s.goldenResult,
       activeMatrix: s.activeMatrix,
       spec: s.spec,
+      synthStaleReason: s.staleStages.synth,
       selectedCell: s.selectedCell,
       hoveredCell: s.hoveredCell,
       theme: s.theme,
@@ -412,12 +414,25 @@ export function TopologyView() {
               {goldenResult.topology}
             </span>
           )}
+          {synthStaleReason && (
+            <span
+              className="rf-tag wa"
+              title={`当前综合结果已过期：${synthStaleReason}。请先重新综合，再使用拓扑图定位 3D 部件。`}
+            >
+              综合已过期 · 定位已禁用
+            </span>
+          )}
           {selected3DTarget && (
             <button
               type="button"
               onClick={() => focus3DTarget(selected3DTarget, { jumpToEm: true })}
+              disabled={Boolean(synthStaleReason)}
               className="rf-btn sm acc"
-              title="跳转到阶段 ② 3D 结构并在视口中联动高亮定位当前选中节点/耦合"
+              title={
+                synthStaleReason
+                  ? `当前综合结果已过期（${synthStaleReason}），请先重新综合后再定位 3D，避免按旧拓扑错误跳转`
+                  : '跳转到阶段 ② 3D 结构并在视口中联动高亮定位当前选中节点/耦合'
+              }
             >
               <Box className="w-3 h-3" /> 定位 3D
             </button>

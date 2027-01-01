@@ -50,6 +50,8 @@ _ALLOWED_DOWNLOAD_HOSTS = frozenset(
 )
 _ALLOWED_ASSET_EXTS = frozenset({".exe", ".msi", ".zip"})
 _MAX_ASSET_BYTES = 512 * 1024 * 1024  # 512 MiB hard safety cap
+_MAX_DOWNLOAD_JOBS = 32  # bound in-memory job history to prevent unbounded growth
+_HASH_CHUNK_BYTES = 1024 * 1024
 _CACHE_TTL_S = 300.0
 _MAX_BACKOFF_S = 3600.0
 
@@ -777,6 +779,67 @@ def get_updates_download_dir() -> Path:
     return d
 
 
+def _sha256_file(path: Path) -> str:
+    """Recompute SHA-256 of an on-disk file in bounded chunks."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as fp:
+        while True:
+            chunk = fp.read(_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _prune_download_jobs_locked() -> list[str]:
+    """Evict oldest finished download records so `_DOWNLOAD_JOBS` stays bounded.
+
+    Active downloads are never evicted; only terminal (`downloaded`/`failed`) records are
+    removed, oldest first, until there is room for the incoming job.
+    """
+    evicted: list[str] = []
+    while len(_DOWNLOAD_JOBS) >= _MAX_DOWNLOAD_JOBS:
+        terminal = [
+            (job_id, rec)
+            for job_id, rec in _DOWNLOAD_JOBS.items()
+            if rec.get("status") != "downloading"
+        ]
+        if not terminal:
+            break
+        oldest_id, _oldest = min(
+            terminal,
+            key=lambda kv: (float(kv[1].get("created_at") or 0.0), kv[0]),
+        )
+        _DOWNLOAD_JOBS.pop(oldest_id, None)
+        evicted.append(oldest_id)
+    return evicted
+
+
+def _cleanup_orphan_part_files(out_dir: Path, active_download_ids: set[str]) -> int:
+    """Remove stale `.part` files whose download job is no longer active."""
+    removed = 0
+    try:
+        part_files = list(out_dir.rglob("*.part"))
+    except OSError:
+        return 0
+    for part in part_files:
+        try:
+            if not part.is_file():
+                continue
+            name = part.name
+            parent_name = part.parent.name
+            belongs_to_active = any(
+                dl_id == parent_name or dl_id in name for dl_id in active_download_ids
+            )
+            if belongs_to_active:
+                continue
+            part.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def start_release_asset_download(
     *,
     asset_url: str,
@@ -797,10 +860,12 @@ def start_release_asset_download(
     if expected_size_bytes is not None and (expected_size_bytes < 0 or expected_size_bytes > _MAX_ASSET_BYTES):
         raise ValueError(f"Invalid expected_size_bytes: {expected_size_bytes}")
 
-    out_dir = get_updates_download_dir()
-    final_path = out_dir / safe_name
-
     dl_id = f"upd_{uuid.uuid4().hex[:10]}"
+    out_dir = get_updates_download_dir()
+    # Download-id-isolated subdirectory prevents concurrent same-name downloads from
+    # overwriting each other's final installer or `.part` files.
+    job_dir = out_dir / dl_id
+    final_path = job_dir / safe_name
     job_state: dict[str, Any] = {
         "download_id": dl_id,
         "asset_name": safe_name,
@@ -814,13 +879,20 @@ def start_release_asset_download(
         "expected_sha256": clean_sha256,
         "sha256_verified": False,
         "error": None,
+        "created_at": time.time(),
     }
     with _DL_LOCK:
+        _prune_download_jobs_locked()
         _DOWNLOAD_JOBS[dl_id] = dict(job_state)
+        active_ids = {
+            jid for jid, rec in _DOWNLOAD_JOBS.items() if rec.get("status") == "downloading"
+        }
+    _cleanup_orphan_part_files(out_dir, active_ids)
 
     def _worker() -> None:
-        part_path = out_dir / f".{safe_name}.{dl_id}.part"
+        part_path = job_dir / f".{safe_name}.{dl_id}.part"
         try:
+            job_dir.mkdir(parents=True, exist_ok=True)
             opener = urllib.request.build_opener(_SafeGitHubRedirectHandler(clean_repo))
             req = urllib.request.Request(
                 safe_url,
@@ -883,6 +955,11 @@ def start_release_asset_download(
                 part_path.unlink(missing_ok=True)
             except OSError:
                 pass
+            try:
+                if job_dir.is_dir() and not any(job_dir.iterdir()):
+                    job_dir.rmdir()
+            except OSError:
+                pass
             with _DL_LOCK:
                 _DOWNLOAD_JOBS[dl_id]["status"] = "failed"
                 _DOWNLOAD_JOBS[dl_id]["error"] = str(exc)
@@ -916,8 +993,44 @@ def launch_downloaded_installer(download_id: str, *, reveal_only: bool = False) 
     if resolved.suffix.lower() not in _ALLOWED_ASSET_EXTS:
         raise ValueError(f"禁止启动非白名单后缀文件: {resolved.suffix}")
 
+    suffix = resolved.suffix.lower()
+    if suffix in (".exe", ".msi") and not reveal_only:
+        recorded_sha = _parse_sha256_digest(str(rec.get("sha256") or ""))
+        expected_raw = str(rec.get("expected_sha256") or "").strip()
+        expected_sha = _parse_sha256_digest(expected_raw) if expected_raw else None
+        expected_mismatch = bool(expected_raw) and expected_sha != recorded_sha
+        if (
+            rec.get("sha256_verified") is not True
+            or recorded_sha is None
+            or expected_mismatch
+        ):
+            msg = (
+                "安装包缺少有效的 SHA-256 校验摘要或尚未完成完整性校验，已禁止启动安装器；"
+                "仅允许打开所在目录手动核验后再安装。"
+            )
+            with _DL_LOCK:
+                if download_id in _DOWNLOAD_JOBS:
+                    _DOWNLOAD_JOBS[download_id]["sha256_verified"] = False
+                    _DOWNLOAD_JOBS[download_id]["error"] = msg
+            raise ValueError(msg)
+        try:
+            actual_sha = _sha256_file(resolved)
+        except OSError as exc:
+            raise ValueError(f"无法读取安装包以复核 SHA-256：{exc}") from exc
+        if actual_sha != recorded_sha:
+            msg = (
+                f"安装包磁盘文件 SHA-256 与记录不一致（期望 {recorded_sha[:12]}…，"
+                f"实际 {actual_sha[:12]}…），可能已被篡改或损坏，已阻止启动；"
+                "仅允许打开所在目录手动核验。"
+            )
+            with _DL_LOCK:
+                if download_id in _DOWNLOAD_JOBS:
+                    _DOWNLOAD_JOBS[download_id]["sha256_verified"] = False
+                    _DOWNLOAD_JOBS[download_id]["error"] = msg
+            raise ValueError(msg)
+
     if os.name == "nt":
-        if reveal_only or resolved.suffix.lower() == ".zip":
+        if reveal_only or suffix == ".zip":
             subprocess.Popen(  # noqa: S603
                 ["explorer.exe", f"/select,{resolved}"],
                 stdout=subprocess.DEVNULL,

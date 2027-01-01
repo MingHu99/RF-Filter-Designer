@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { buildCircularWaveguidePayload } from '../lib/payloads/planarAndWaveguidePayload'
 import { OpenSourceEmCard } from './em/OpenSourceEmCard'
 import { X } from 'lucide-react'
@@ -60,6 +60,10 @@ function CircularWaveguideDelivery({ isActiveVisible }: { isActiveVisible: boole
 
 function EmWorkbench({ isActiveVisible }: { isActiveVisible: boolean }) {
   const ctx = useEmWorkbenchController(isActiveVisible)
+  // Stabilize the Provider value: the controller returns a fresh object literal each render,
+  // so reuse the previous reference whenever every top-level field is Object.is-equal.
+  const ctxFieldValues = Object.values(ctx)
+  const providerValue = useMemo(() => ctx, ctxFieldValues)
   const {
     err,
     isHfssStage,
@@ -97,7 +101,7 @@ function EmWorkbench({ isActiveVisible }: { isActiveVisible: boolean }) {
   const visibleErr = err && err !== dismissedErr ? err : null
 
   return (
-    <EmWorkbenchProvider value={ctx}>
+    <EmWorkbenchProvider value={providerValue}>
       <div
         className="relative flex h-full flex-col overflow-hidden text-xs"
         style={{ background: 'var(--s0)' }}

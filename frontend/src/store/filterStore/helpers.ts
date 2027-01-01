@@ -11,6 +11,7 @@ import type {
   FilterWorkbenchState,
   FrequencyResponse,
   MatrixHistoryEntry,
+  OrderExcursionMemory,
   SnapshotCurve,
   SpecMaskRule,
   SpecPanelMode,
@@ -35,7 +36,20 @@ export function appendHistoryEntry(
   return { history: next, historyIndex: next.length - 1 }
 }
 
-export const SNAPSHOT_COLORS = ['#f472b6', '#a78bfa', '#34d399', '#fbbf24', '#fb7185']
+export const SNAPSHOT_COLORS = [
+  '#f472b6',
+  '#a78bfa',
+  '#34d399',
+  '#fbbf24',
+  '#fb7185',
+  '#38bdf8',
+  '#fb923c',
+  '#e879f9',
+  '#4ade80',
+  '#facc15',
+]
+
+export const MAX_SNAPSHOTS = 10
 
 export const DEFAULT_SPEC: FilterSpec = {
   name: '4-2 Symmetric CQ Filter',
@@ -204,7 +218,7 @@ function buildCapacityConstraint(
     const isDualCt = topology === 'ct' && tzCount === 2
     const raiseLabel = isDualCt
       ? `升阶至 N=${raisedOrder}（双 CT）`
-      : `升阶至 N=${raisedOrder}（${label} 容量 ${getTopologyTzCapacity(topology, raisedOrder)}）`
+      : `升至 N=${raisedOrder}（容量 ${getTopologyTzCapacity(topology, raisedOrder)}）`
     actions.push({
       id: `raise_order_${raisedOrder}`,
       label: raiseLabel,
@@ -346,6 +360,111 @@ export function normalizeSpecPatch(
   }
 
   return next
+}
+
+function cloneTransmissionZeros(
+  tzs: FilterSpec['transmission_zeros'],
+): FilterSpec['transmission_zeros'] {
+  return tzs.map((tz) => ({ real: tz.real, imag: tz.imag }))
+}
+
+function cloneOrderMemory(memory: OrderExcursionMemory): OrderExcursionMemory {
+  return {
+    topology: memory.topology,
+    transmission_zeros: cloneTransmissionZeros(memory.transmission_zeros),
+  }
+}
+
+function tryRestoreOrderMemory(
+  nextSpec: FilterSpec,
+  memory: OrderExcursionMemory,
+): { spec: FilterSpec; memory: OrderExcursionMemory | null } | null {
+  if (nextSpec.order < 3) return null
+  const restoredTzs = cloneTransmissionZeros(memory.transmission_zeros)
+  const candidate: FilterSpec = {
+    ...nextSpec,
+    topology: memory.topology,
+    transmission_zeros: restoredTzs,
+  }
+  if (
+    restoredTzs.length > 0 &&
+    (candidate.prototype === 'chebyshev' || candidate.prototype === 'butterworth')
+  ) {
+    candidate.prototype = 'generalized_chebyshev'
+  }
+  if (validateSynthSpecPreflight(candidate) === null) {
+    return { spec: candidate, memory: null }
+  }
+  // Topology minimum/parity may not be met yet (e.g. CQ at N=3): keep memory pending
+  // so the next drag step that satisfies constraints restores it smoothly.
+  const capacity = getTopologyTzCapacity(memory.topology, candidate.order)
+  const trimmed: FilterSpec = {
+    ...candidate,
+    transmission_zeros: restoredTzs.slice(0, Math.max(0, capacity)),
+  }
+  if (validateSynthSpecPreflight(trimmed) === null) {
+    return { spec: trimmed, memory: null }
+  }
+  return null
+}
+
+/**
+ * Spec normalizer with transient low-order ("order slider passes N<=2") memory:
+ * when the order dips to N<=2, normalizeSpecPatch temporarily switches to inline
+ * with zero TZs; dragging back to N>=3 restores the user's remembered topology
+ * and transmission zeros instead of silently destroying them.
+ */
+export function normalizeSpecPatchWithOrderMemory(
+  prevSpec: FilterSpec,
+  patch: Partial<FilterSpec>,
+  memory: OrderExcursionMemory | null,
+): { spec: FilterSpec; memory: OrderExcursionMemory | null } {
+  const nextSpec = normalizeSpecPatch(prevSpec, patch)
+  let nextMemory: OrderExcursionMemory | null = memory ? cloneOrderMemory(memory) : null
+  const explicitTzs = patch.transmission_zeros !== undefined
+  const explicitTopo = patch.topology !== undefined
+  const explicitOrder = patch.order !== undefined
+
+  if (explicitTzs || explicitTopo) {
+    nextMemory =
+      nextSpec.order >= 3
+        ? {
+            topology: nextSpec.topology,
+            transmission_zeros: cloneTransmissionZeros(nextSpec.transmission_zeros),
+          }
+        : null
+    return { spec: nextSpec, memory: nextMemory }
+  }
+
+  if (!explicitOrder) {
+    return { spec: nextSpec, memory: nextMemory }
+  }
+
+  if (nextSpec.order <= 2) {
+    if (prevSpec.order >= 3 && nextMemory === null) {
+      nextMemory = {
+        topology: prevSpec.topology,
+        transmission_zeros: cloneTransmissionZeros(prevSpec.transmission_zeros),
+      }
+    }
+    return { spec: nextSpec, memory: nextMemory }
+  }
+
+  if (nextMemory) {
+    const restored = tryRestoreOrderMemory(nextSpec, nextMemory)
+    if (restored) return restored
+  }
+
+  // Topology coerced during an order-only drag (e.g. CQ N=4 -> N=3 folded):
+  // remember the previous deliberate topology/TZs for a smooth drag-back.
+  if (nextSpec.topology !== prevSpec.topology && prevSpec.order >= 3 && nextMemory === null) {
+    nextMemory = {
+      topology: prevSpec.topology,
+      transmission_zeros: cloneTransmissionZeros(prevSpec.transmission_zeros),
+    }
+  }
+
+  return { spec: nextSpec, memory: nextMemory }
 }
 
 export function validateSynthSpecPreflight(spec: FilterSpec): SynthTopologyConstraint | null {
@@ -529,6 +648,44 @@ export const EMPTY_DISMISSED_STALE_STAGES: Record<WorkflowStage, boolean> = {
   analysis: false,
 }
 
+type StaleStagesRecord = Record<WorkflowStage, string | null>
+
+/** Shallow-merge stale stages while reusing the previous object when nothing changed. */
+export function mergeStaleStages(
+  prev: StaleStagesRecord,
+  patch: Partial<StaleStagesRecord>,
+): StaleStagesRecord {
+  for (const key of Object.keys(patch) as WorkflowStage[]) {
+    if (prev[key] !== patch[key]) {
+      return { ...prev, ...patch }
+    }
+  }
+  return prev
+}
+
+/** Replace stale stages wholesale, reusing `prev` when all five values are identical. */
+export function reuseEqualStaleStages(
+  prev: StaleStagesRecord,
+  next: StaleStagesRecord,
+): StaleStagesRecord {
+  return mergeStaleStages(prev, next)
+}
+
+type DismissedStaleStagesRecord = Record<WorkflowStage, boolean>
+
+/** Shallow-merge dismissal flags, reusing `prev` when no flag actually changed. */
+export function mergeDismissedStaleStages(
+  prev: DismissedStaleStagesRecord,
+  patch: Partial<DismissedStaleStagesRecord>,
+): DismissedStaleStagesRecord {
+  for (const key of Object.keys(patch) as WorkflowStage[]) {
+    if (prev[key] !== patch[key]) {
+      return { ...prev, ...patch }
+    }
+  }
+  return prev
+}
+
 export const DEFAULT_SPEC_MODE_BY_STAGE: Record<WorkflowStage, SpecPanelMode> = {
   synth: 'pinned',
   em: 'rail',
@@ -665,20 +822,47 @@ export function currentExportMatrix(state: FilterWorkbenchState) {
   return state.activeMatrix?.length === state.spec.order + 2 ? state.activeMatrix : null
 }
 
+export function formatSnapshotMetaShort(
+  meta: NonNullable<SnapshotCurve['specMeta']>,
+): string {
+  const f0 =
+    meta.centerFreqMhz >= 1000
+      ? `${(meta.centerFreqMhz / 1000).toFixed(meta.centerFreqMhz % 1000 === 0 ? 0 : 2)}G`
+      : `${Number(meta.centerFreqMhz.toFixed(2))}M`
+  const bw = `${Number(meta.bandwidthMhz.toFixed(2))}M`
+  return `N${meta.order} · ${f0} · BW${bw} · ${String(meta.topology).toUpperCase()}`
+}
+
+export function formatSnapshotLegendLabel(snap: SnapshotCurve): string {
+  if (!snap.specMeta) return snap.label
+  return `${snap.label} [${formatSnapshotMetaShort(snap.specMeta)}]`
+}
+
 export function createSnapshotCurve(
   response: FrequencyResponse,
-  specName: string,
+  spec: Pick<
+    FilterSpec,
+    'name' | 'order' | 'center_freq_mhz' | 'bandwidth_mhz' | 'topology'
+  >,
   index: number,
   label?: string,
+  createdAt: number = Date.now(),
 ): SnapshotCurve {
   return {
-    id: `snap-${Date.now()}`,
-    label: label ?? `${specName} #${index + 1}`,
+    id: `snap-${createdAt}-${index}`,
+    label: label ?? `${spec.name} #${index + 1}`,
     color: SNAPSHOT_COLORS[index % SNAPSHOT_COLORS.length],
     freq_mhz: [...response.freq_mhz],
     s11_db: [...response.s11_db],
     s21_db: [...response.s21_db],
     group_delay_ns: [...response.group_delay_ns],
+    specMeta: {
+      order: spec.order,
+      centerFreqMhz: spec.center_freq_mhz,
+      bandwidthMhz: spec.bandwidth_mhz,
+      topology: spec.topology,
+      createdAt,
+    },
   }
 }
 

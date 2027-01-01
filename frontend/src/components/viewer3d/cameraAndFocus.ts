@@ -332,12 +332,11 @@ export function formatSemanticFocusLabel(
     typeof matchedCount === 'number' && matchedCount > 1 ? ` (${matchedCount} 部件)` : ''
   const kindNorm = filterKind ? filterKind.trim().toLowerCase() : ''
   const isPlanar = kindNorm.startsWith('microstrip_') || kindNorm === 'siw_cavity'
-
+  let descriptor: string
   if (target.kind === 'resonator') {
     const noun = isPlanar ? '谐振器' : '谐振腔'
-    return `已联动定位: R${target.index} ${noun}${countSuffix}`
-  }
-  if (target.kind === 'coupling') {
+    descriptor = `R${target.index} ${noun}${countSuffix}`
+  } else if (target.kind === 'coupling') {
     const lo = Math.min(target.pair[0], target.pair[1])
     const hi = Math.max(target.pair[0], target.pair[1])
     const isCross = hi - lo > 1
@@ -348,9 +347,15 @@ export function formatSemanticFocusLabel(
       : isCross
         ? '交叉耦合'
         : '耦合窗'
-    return `已联动定位: M${lo},${hi} ${noun}${countSuffix}`
+    descriptor = `M${lo},${hi} ${noun}${countSuffix}`
+  } else {
+    descriptor = `Port ${target.index} 端口${countSuffix}`
   }
-  return `已联动定位: Port ${target.index} 端口${countSuffix}`
+  // Never claim a linked 3D localization when the scene contains no matching part.
+  if (typeof matchedCount === 'number' && matchedCount === 0) {
+    return `未匹配到对应 3D 部件: ${descriptor}`
+  }
+  return `已联动定位: ${descriptor}`
 }
 
 const ISO_DIR_LEN = Math.hypot(0.62, -0.74, 0.56)

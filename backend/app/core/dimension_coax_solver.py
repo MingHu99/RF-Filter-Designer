@@ -739,6 +739,8 @@ def solve_coaxial_rod_length_mm(
     inner_diameter_mm: float = 6.68,
     cavity_height_mm: float = 28.0,
     er: float = 1.0,
+    cross_section: Literal["square", "circular"] | None = None,
+    cavity_corner_radius_mm: float = 0.0,
     post_cross_section: Literal["circular", "square"] = "circular",
     post_style: Literal["straight_rod", "top_hat_disk", "hollow_post", "stepped_sir", "t_shaped_sir"] = "straight_rod",
     top_hat_diameter_mm: float | None = None,
@@ -753,7 +755,12 @@ def solve_coaxial_rod_length_mm(
     """Invert combline/loaded coaxial eigenmode equation to find exact rod length for target f0."""
     if target_f0_mhz <= 0.0 or cavity_height_mm <= 0.6:
         raise ValueError("target_f0_mhz and cavity_height_mm must be positive.")
-    if not (0.0 < inner_diameter_mm < outer_diameter_mm):
+    eff_outer_mm = (
+        effective_square_cavity_bore_mm(outer_diameter_mm, cross_section, cavity_corner_radius_mm)
+        if cross_section is not None
+        else float(outer_diameter_mm)
+    )
+    if not (0.0 < inner_diameter_mm < eff_outer_mm):
         raise ValueError("Require 0 < inner_diameter_mm < outer_diameter_mm.")
     eff_post_xs: Literal["circular", "square"] = (
         "square" if post_style == "t_shaped_sir" else post_cross_section
@@ -775,8 +782,8 @@ def solve_coaxial_rod_length_mm(
             tuning_screw_depth_mm=tuning_screw_depth_mm,
             strict_gap=True,
         )
-    eff_inner_mm = _effective_coaxial_inner_mm(inner_diameter_mm, outer_diameter_mm, eff_post_xs)
-    ratio = outer_diameter_mm / eff_inner_mm
+    eff_inner_mm = _effective_coaxial_inner_mm(inner_diameter_mm, eff_outer_mm, eff_post_xs)
+    ratio = eff_outer_mm / eff_inner_mm
     z0_tem = (ETA0 / (2.0 * math.pi * math.sqrt(er))) * math.log(ratio)
 
     l_min = max(0.25, 0.08 * cavity_height_mm)
@@ -830,7 +837,7 @@ def solve_coaxial_rod_length_mm(
             er,
             post_cross_section=eff_post_xs,
             post_style=post_style,
-            outer_diameter_mm=outer_diameter_mm,
+            outer_diameter_mm=eff_outer_mm,
             top_hat_diameter_mm=top_hat_diameter_mm,
             top_hat_thickness_mm=top_hat_thickness_mm,
             hollow_bore_diameter_mm=hollow_bore_diameter_mm,

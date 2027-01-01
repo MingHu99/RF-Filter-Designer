@@ -21,6 +21,26 @@ from bridge_em.primitives_3d import (
 )
 
 
+CROSS_PROBE_MATERIAL = "copper"
+
+
+def _resolve_probe_rod_and_hole_from_bore(
+    r_bore_wall: float,
+    *,
+    is_mmw: bool,
+) -> tuple[float, float]:
+    """Compute (r_probe, r_probe_hole) inside a U-slot PTFE insulator block of half-width r_bore_wall."""
+    r_floor = 0.03 if is_mmw else 0.35
+    bush_wall_min = min(0.06, max(0.012, 0.16 * r_bore_wall)) if is_mmw else 0.06
+    hole_pad = min(0.01, max(0.002, 0.03 * r_bore_wall)) if is_mmw else 0.01
+    cos16 = math.cos(math.pi / 16.0)
+    max_r_hole = max(0.02, r_bore_wall - bush_wall_min)
+    max_r_probe = max(0.015, (max_r_hole - hole_pad) * cos16 - 1e-4)
+    r_probe = min(0.95, max(r_floor, 0.44 * r_bore_wall), max_r_probe)
+    r_probe_hole = min(max_r_hole, r_probe / cos16 + hole_pad)
+    return (r_probe, r_probe_hole)
+
+
 def _resolve_mmwave_cross_probe_dims(
     w_span: float,
     h: float,
@@ -36,15 +56,7 @@ def _resolve_mmwave_cross_probe_dims(
     z_hi = max(z_lo, h - r_bore_wall - z_margin)
     z_probe = _clamp(0.76 * min(rl_a, rl_b), z_lo, z_hi)
     z_slot_bot = max(min(0.5, z_margin), z_probe - r_bore_wall)
-
-    r_floor = 0.03 if is_mmw else 0.35
-    bush_wall_min = min(0.06, max(0.012, 0.16 * r_bore_wall)) if is_mmw else 0.06
-    hole_pad = min(0.01, max(0.002, 0.03 * r_bore_wall)) if is_mmw else 0.01
-    cos16 = math.cos(math.pi / 16.0)
-    max_r_hole = max(0.02, r_bore_wall - bush_wall_min)
-    max_r_probe = max(0.015, (max_r_hole - hole_pad) * cos16 - 1e-4)
-    r_probe = min(0.95, max(r_floor, 0.44 * r_bore_wall), max_r_probe)
-    r_probe_hole = min(max_r_hole, r_probe / cos16 + hole_pad)
+    r_probe, r_probe_hole = _resolve_probe_rod_and_hole_from_bore(r_bore_wall, is_mmw=is_mmw)
     return (r_bore_wall, r_probe, r_probe_hole, z_probe, z_slot_bot)
 
 
@@ -211,7 +223,7 @@ def _append_inline_cross_coupling_bridges(
                 part_id=f"cross_probe_{ii + 1}_{jj + 1}_{idx + 1}",
                 name=f"Cross-Coupling Probe {ii + 1}-{jj + 1} (w={w_c:.2f} mm)",
                 category="iris_wall",
-                material="copper_gold",
+                material=CROSS_PROBE_MATERIAL,
                 color="#38bdf8",
                 primitives=[
                     PolygonPrismPrimitive3D(
@@ -339,15 +351,10 @@ def _append_flyover_capacitive_cross_probe(
 
     is_mmw = params.cavity_width_mm < 5.0 or h < 5.0
     z_margin = min(0.5, max(0.03, 0.10 * h)) if is_mmw else 0.5
-    r_floor = 0.03 if is_mmw else 0.35
-    bush_wall_min = min(0.06, max(0.012, 0.16 * r_bore_wall)) if is_mmw else 0.06
-    hole_pad = min(0.01, max(0.002, 0.03 * r_bore_wall)) if is_mmw else 0.01
-    cos16 = math.cos(math.pi / 16.0)
-    max_r_hole = max(0.02, r_bore_wall - bush_wall_min)
-    max_r_probe = max(0.015, (max_r_hole - hole_pad) * cos16 - 1e-4)
-    r_probe_rod = min(0.95, max(r_floor, 0.44 * r_bore_wall), max_r_probe)
     # Clearance bore radius so 16-gon STEP bore chords stay strictly outside analytic probe cylinder
-    r_probe_hole = min(max_r_hole, r_probe_rod / cos16 + hole_pad)
+    r_probe_rod, r_probe_hole = _resolve_probe_rod_and_hole_from_bore(
+        r_bore_wall, is_mmw=is_mmw
+    )
     z_slot_bot = max(min(0.5, z_margin), z_probe - r_bore_wall)
 
     # V5.1 3-axis CNC Drop-In Square PTFE Insulator Block inside Top-Open U-Slot (z_slot_bot .. h)
@@ -401,7 +408,7 @@ def _append_flyover_capacitive_cross_probe(
                 f"(pen={pen:.2f} mm, z={z_probe:.2f} mm)"
             ),
             category="iris_wall",
-            material="copper_gold",
+            material=CROSS_PROBE_MATERIAL,
             color="#f59e0b",
             primitives=[
                 CylinderPrimitive3D(

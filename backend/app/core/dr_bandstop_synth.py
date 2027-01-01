@@ -75,35 +75,85 @@ DR_CERAMIC_CATALOG: dict[str, DielectricCeramicPreset] = {
 }
 
 
-def _extract_dr_facing_folded_cross(cm_obj: CouplingMatrix) -> tuple[bool, list[tuple[int, int, float]]] | None:
-    """Validate DR coupling matrix as inline OR even-order facing-folded CQ/Folded (rejects transversal)."""
+def _validate_dr_facing_folded_cross(cm_obj: CouplingMatrix) -> tuple[bool, list[tuple[int, int, float]]]:
+    """Validate DR coupling matrix as inline OR even-order facing-folded CQ/Folded.
+
+    Raises a descriptive ``ValueError`` listing the exact unsupported coupling edges or missing
+    backbone couplings so finite transmission zeros are never silently discarded.
+    """
     n = cm_obj.order
     mat = cm_obj.matrix
-    if abs(float(mat[0, 1])) <= 1e-6 or abs(float(mat[n, n + 1])) <= 1e-6:
-        return None
-    for k in range(2, n + 2):
+    missing_ports: list[str] = []
+    if abs(float(mat[0, 1])) <= 1e-6:
+        missing_ports.append("(S, 1)")
+    if abs(float(mat[n, n + 1])) <= 1e-6:
+        missing_ports.append(f"({n}, L)")
+    if missing_ports:
+        raise ValueError(
+            f"TE01δ dielectric resonator synthesis requires non-zero end-port couplings; missing {missing_ports}."
+        )
+
+    bad_port_edges: list[str] = []
+    if abs(float(mat[0, n + 1])) > 1e-5:
+        bad_port_edges.append(f"(S, L)[M={float(mat[0, n + 1]):+.4f}]")
+    for k in range(2, n + 1):
         if abs(float(mat[0, k])) > 1e-5:
-            return None
-    for k in range(0, n):
-        if abs(float(mat[k, n + 1])) > 1e-5:
-            return None
+            bad_port_edges.append(f"(S, {k})[M={float(mat[0, k]):+.4f}]")
     for k in range(1, n):
-        if abs(float(mat[k, k + 1])) <= 1e-6:
-            return None
+        if abs(float(mat[k, n + 1])) > 1e-5:
+            bad_port_edges.append(f"({k}, L)[M={float(mat[k, n + 1]):+.4f}]")
+    if bad_port_edges:
+        raise ValueError(
+            "TE01δ dielectric resonator cavity synthesis does not support transversal / multi-port / direct "
+            f"Source-Load couplings; unsupported port edge(s): {', '.join(bad_port_edges)}."
+        )
+
+    missing_seq = [f"({k}, {k + 1})" for k in range(1, n) if abs(float(mat[k, k + 1])) <= 1e-6]
     cross: list[tuple[int, int, float]] = []
     for i in range(1, n + 1):
         for j in range(i + 2, n + 1):
             val = float(mat[i, j])
             if abs(val) > 1e-5:
                 cross.append((i - 1, j - 1, val))
-    if not cross:
+
+    if not cross and not missing_seq:
         return False, []
+
     if n < 4 or (n % 2 != 0):
-        return None
-    for ci, cj, _ in cross:
-        if cj != n - 1 - ci:
-            return None
+        unsupported_cross = [(ci + 1, cj + 1, val) for ci, cj, val in cross]
+        reason = (
+            f"odd-order / N={n} TE01δ dielectric resonator layout only supports all-pole inline chains "
+            "(cannot fold asymmetric/CT triplets without dropping finite transmission zeros)"
+        )
+    else:
+        unsupported_cross = [(ci + 1, cj + 1, val) for ci, cj, val in cross if cj != n - 1 - ci]
+        reason = (
+            f"even-order N={n} U-folded TE01δ dielectric resonator layout only supports symmetric facing "
+            f"cross-couplings M[i, {n + 1}-i]"
+        )
+
+    if unsupported_cross or missing_seq:
+        details: list[str] = []
+        if unsupported_cross:
+            edge_str = ", ".join(f"({i}, {j})[M_{i},{j}={val:+.4f}]" for i, j, val in unsupported_cross)
+            details.append(f"unsupported cross-coupling edge(s): [{edge_str}]")
+        if missing_seq:
+            details.append(f"missing sequential main-chain edge(s): [{', '.join(missing_seq)}]")
+        raise ValueError(
+            f"TE01δ dielectric resonator synthesis rejected unsupported topology ({reason}); "
+            + "; ".join(details)
+            + ". Refusing to silently fall back to all-pole inline and discard finite transmission zeros."
+        )
+
     return True, cross
+
+
+def _extract_dr_facing_folded_cross(cm_obj: CouplingMatrix) -> tuple[bool, list[tuple[int, int, float]]] | None:
+    """Compatibility wrapper returning ``(is_folded, cross_list)`` or ``None`` if not DR-foldable."""
+    try:
+        return _validate_dr_facing_folded_cross(cm_obj)
+    except ValueError:
+        return None
 
 
 def synthesize_dr_filter(
@@ -124,13 +174,7 @@ def synthesize_dr_filter(
     if is_inline_topology(cm_obj):
         is_folded_dr, raw_cross_dr = False, []
     else:
-        chk_dr = _extract_dr_facing_folded_cross(cm_obj)
-        if chk_dr is None:
-            raise ValueError(
-                "TE01δ dielectric resonator cavity synthesis requires an inline or even-order U-folded/CQ coupling matrix "
-                "(active S-1-2-...-N-L chain with at most symmetric facing cross-couplings M_{i, N+1-i})."
-            )
-        is_folded_dr, raw_cross_dr = chk_dr
+        is_folded_dr, raw_cross_dr = _validate_dr_facing_folded_cross(cm_obj)
 
     f0 = float(center_freq_mhz)
     bw = float(bandwidth_mhz)
@@ -305,6 +349,54 @@ def simulate_bandstop_s_params(
     }
 
 
+def compute_microstrip_bandstop_stub_diagnostics(
+    *,
+    center_freq_mhz: float,
+    stopband_bw_mhz: float,
+    prototype_g_values: list[float] | tuple[float, ...],
+    z0_ohm: float = 50.0,
+    max_stub_z_ohm: float = 125.0,
+) -> dict[str, Any]:
+    """Diagnose microstrip quarter-wave open-stub high-impedance saturation (Z_s > 125 Ohm)."""
+    f0 = max(1.0, float(center_freq_mhz))
+    bw = max(1e-6, float(stopband_bw_mhz))
+    fbw = bw / f0
+    z0 = max(10.0, float(z0_ohm))
+    z_max = max(50.0, float(max_stub_z_ohm))
+    g_clean = [max(1e-6, float(g)) for g in prototype_g_values] or [1.0]
+
+    target_zs = [(4.0 * z0) / (math.pi * fbw * gk) for gk in g_clean]
+    clamped_zs = [max(22.0, min(z_max, zt)) for zt in target_zs]
+    sat_indices = [idx + 1 for idx, zt in enumerate(target_zs) if zt > z_max + 1e-9]
+    is_saturated = len(sat_indices) > 0
+    min_g = min(g_clean)
+    max_g = max(g_clean)
+    # Minimum stopband BW where ALL direct-connected open shunt stubs satisfy Z_s <= z_max
+    min_direct_bw_mhz = round(f0 * (4.0 * z0) / (math.pi * z_max * min_g), 2)
+    # Threshold below which EVERY direct-connected open shunt stub saturates at z_max
+    all_sat_bw_mhz = round(f0 * (4.0 * z0) / (math.pi * z_max * max_g), 2)
+
+    warnings: list[str] = []
+    if is_saturated:
+        warnings.append(
+            f"微带直接并联 λg/4 开路枝节目标特征阻抗最高达 {max(target_zs):.1f} Ω（饱和枝节序号 {sat_indices}），"
+            f"超出常规 PCB 蚀刻上限 {z_max:.1f} Ω（直接并联无饱和物理最小阻带带宽 ≥ {min_direct_bw_mhz:.2f} MHz, "
+            f"FBW ≥ {100.0 * min_direct_bw_mhz / f0:.2f}%）；3D 版图已自动切换为间隙电容耦合等效枝节谐振器以保持窄带带宽可区分。"
+        )
+    return {
+        "z0_ohm": round(z0, 3),
+        "max_stub_impedance_ohm": round(z_max, 2),
+        "target_stub_impedances_ohm": [round(zt, 2) for zt in target_zs],
+        "clamped_stub_impedances_ohm": [round(zc, 2) for zc in clamped_zs],
+        "microstrip_stub_saturated": is_saturated,
+        "impedance_saturated": is_saturated,
+        "saturated_stub_indices": sat_indices,
+        "min_realizable_direct_stub_bw_mhz": min_direct_bw_mhz,
+        "all_stubs_saturated_below_bw_mhz": all_sat_bw_mhz,
+        "warnings": warnings,
+    }
+
+
 def synthesize_bandstop_notch_filter(
     *,
     order: int,
@@ -313,6 +405,8 @@ def synthesize_bandstop_notch_filter(
     passband_rl_db: float = 20.0,
     unloaded_q: float = 1500.0,
     num_points: int = 401,
+    z0_ohm: float = 50.0,
+    max_stub_z_ohm: float = 125.0,
 ) -> dict[str, Any]:
     """Synthesize an N-pole Chebyshev bandstop (notch) filter via exact lowpass-to-bandstop mapping.
 
@@ -364,6 +458,13 @@ def synthesize_bandstop_notch_filter(
 
     # Physical quarter-wave air-cavity / TEM resonator length at f0
     qw_len_mm = round(0.25 * C0_MM_MHZ / f0, 3)
+    stub_diag = compute_microstrip_bandstop_stub_diagnostics(
+        center_freq_mhz=f0,
+        stopband_bw_mhz=bw,
+        prototype_g_values=g_approx,
+        z0_ohm=z0_ohm,
+        max_stub_z_ohm=max_stub_z_ohm,
+    )
 
     return {
         "order": n,
@@ -377,6 +478,7 @@ def synthesize_bandstop_notch_filter(
         "outer_passband_rl_db": round(passband_rl_meas_db, 2),
         "quarter_wave_length_mm": qw_len_mm,
         "prototype_g_values": g_approx,
+        **stub_diag,
         "coupling_matrix": np.round(m_mat, 6).tolist(),
         "freq_mhz": [round(float(f), 3) for f in f_arr],
         "s11_db": [round(float(v), 3) for v in s11_db],

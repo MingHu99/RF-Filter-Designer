@@ -680,15 +680,45 @@ def _hammerstad_open_end_delta_l(w_mm: float, h_mm: float, er_eff: float) -> flo
     return float(0.412 * h_mm * (num / den))
 
 
+def _solve_series_cap_stub_chi(rho_slope: float) -> float:
+    """Solve Matthaei series-capacitively-coupled open-stub slope ratio equation for chi = omega0 * C_c * Z_r.
+
+    Normalized reactance slope ratio relative to a direct quarter-wave open stub (pi/4 * Z_r):
+        (2 / pi) * [ 1 / chi + (pi - atan(chi)) * (1 + 1 / chi^2) ] == rho_slope  (for rho_slope > 1).
+    Strictly monotonically decreasing on (0, +inf) with limits +inf at 0+ and 1.0 at +inf.
+    """
+    rho = max(1.0 + 1e-6, float(rho_slope))
+
+    def _lhs(chi_v: float) -> float:
+        inv = 1.0 / max(chi_v, 1e-12)
+        return (2.0 / math.pi) * (inv + (math.pi - math.atan(chi_v)) * (1.0 + inv * inv))
+
+    lo = min(1e-4, 0.5 / math.sqrt(rho))
+    while _lhs(lo) <= rho and lo > 1e-9:
+        lo *= 0.25
+    hi = max(50.0, 4.0 / max(1e-4, rho - 1.0))
+    while _lhs(hi) >= rho and hi < 1e8:
+        hi *= 2.0
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        if _lhs(mid) > rho:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
 def _build_microstrip_stub_bandstop_model(params: Bandstop3DParams) -> Filter3DModel:
-    """Build watertight 50-Ohm microstrip through-line + N alternating lambda_g/4 open shunt notch stubs."""
+    """Build watertight 50-Ohm microstrip through-line + N alternating shunt/gap-coupled notch stubs."""
     n = int(params.order)
     f0 = float(params.center_freq_mhz)
-    fbw = max(0.005, min(0.50, float(params.stopband_bw_mhz) / f0))
+    bw_mhz = float(params.stopband_bw_mhz)
+    fbw = max(1e-4, min(0.60, bw_mhz / f0))
     er = max(1.05, float(params.substrate_er))
     h_sub = max(0.10, float(params.substrate_height_mm))
     t_cu = max(0.008, float(params.copper_thickness_mm))
     z0 = float(params.z0_ohm)
+    z_max_ohm = 125.0
     g_vals = _resolve_g_values(params)
 
     w50, er_eff50 = _microstrip_width_and_ereff(z0, h_sub, er)
@@ -696,31 +726,120 @@ def _build_microstrip_stub_bandstop_model(params: Bandstop3DParams) -> Filter3DM
     pitch_x = round(max(1.5 * w50, 0.25 * lam_g50), 4)
     lead_x = round(max(2.0 * w50, 0.12 * lam_g50), 4)
 
-    stub_specs: list[tuple[float, float, float, float]] = []
+    eps0_f_per_mm = 8.854187817e-15
+    omega0 = 2.0 * math.pi * f0 * 1e6
+
+    def _c_edge_f_per_mm(g_mm: float) -> float:
+        g_v = max(0.03, float(g_mm))
+        return eps0_f_per_mm * er_eff50 * (
+            0.55 * (t_cu / g_v) + (2.0 / math.pi) * math.log(1.0 + 1.5 * h_sub / g_v) + 0.32
+        )
+
+    stub_specs: list[tuple[float, float, float, float, float, float, float, float]] = []
+    target_stub_zs: list[float] = []
+    sat_indices: list[int] = []
     stub_delta_ls: list[float] = []
-    max_stub_l = 0.0
+    max_y_extent = 0.0
     for k in range(n):
-        # Quarter-wave open shunt stub impedance: Z_s = Z0 * 4 / (pi * FBW * g_k)
-        z_stub = max(22.0, min(125.0, (4.0 * z0) / max(0.15, math.pi * fbw * g_vals[k])))
+        # Exact target quarter-wave open shunt stub impedance: Z_s = Z0 * 4 / (pi * FBW * g_k)
+        z_target = (4.0 * z0) / max(1e-6, math.pi * fbw * g_vals[k])
+        target_stub_zs.append(round(z_target, 2))
+        is_sat = z_target > z_max_ohm + 1e-9
+        if is_sat:
+            sat_indices.append(k + 1)
+
+        z_stub = max(22.0, min(z_max_ohm, z_target))
         w_s, _ = _microstrip_width_and_ereff(z_stub, h_sub, er)
         # Keep adjacent same-side stubs cleanly separated and recompute er_eff for actual physical width
         w_s = min(w_s, 0.45 * pitch_x)
         wh_s = max(0.08, w_s / h_sub)
         er_eff_s = 0.5 * (er + 1.0) + 0.5 * (er - 1.0) / math.sqrt(1.0 + 12.0 / wh_s)
-        l_quarter = 0.25 * (C0_MM_MHZ / f0) / math.sqrt(er_eff_s)
+        lam_g_s = (C0_MM_MHZ / f0) / math.sqrt(er_eff_s)
+        l_quarter = 0.25 * lam_g_s
         dl_open = _hammerstad_open_end_delta_l(w_s, h_sub, er_eff_s)
-        l_s = max(0.35 * l_quarter, l_quarter - dl_open)
-        max_stub_l = max(max_stub_l, l_s)
+
+        if not is_sat:
+            gap_k = 0.0
+            w_pad_k = 0.0
+            t_pad_k = 0.0
+            theta_deg = 90.0
+            l_s = max(0.35 * l_quarter, l_quarter - dl_open)
+        else:
+            # Matthaei series-capacitively-coupled open-stub design for narrowband high-Z saturation:
+            # keeps trace width manufacturable at 125 Ohm while decoupling via gap_k + T-head bar w_pad_k
+            # and elongating electrical length theta_0 = pi - atan(chi) in (90, 180) deg.
+            rho_k = z_target / z_stub
+            chi_k = _solve_series_cap_stub_chi(rho_k)
+            c_coup_f = chi_k / (omega0 * z_stub)
+            theta_rad = math.pi - math.atan(chi_k)
+            theta_deg = math.degrees(theta_rad)
+
+            g_min = max(0.08, min(0.15, 0.25 * h_sub))
+            g_max = max(g_min + 0.35, min(1.60, 2.8 * h_sub))
+            w_pad_max = max(w_s + 0.30, min(0.68 * pitch_x, 0.18 * lam_g_s))
+            w_pad_min = max(w_s + 0.16, min(1.2, 0.30 * w_pad_max))
+            c_hi_cap = w_pad_max * _c_edge_f_per_mm(g_min)
+            c_lo_cap = w_pad_min * _c_edge_f_per_mm(g_max)
+            u_c = max(
+                0.0,
+                min(
+                    1.0,
+                    math.log(max(1.0, c_hi_cap / max(c_coup_f, 1e-18)))
+                    / max(1e-6, math.log(max(1.05, c_hi_cap / max(c_lo_cap, 1e-18)))),
+                ),
+            )
+            w_pad_k = max(w_s + 0.12, w_pad_max * ((w_pad_min / max(w_pad_max, 1e-4)) ** (0.5 * u_c)))
+            target_c_per_mm = c_coup_f / w_pad_k
+            g_lo_b, g_hi_b = 0.04, 3.50
+            if _c_edge_f_per_mm(g_lo_b) <= target_c_per_mm:
+                gap_k = g_lo_b
+            elif _c_edge_f_per_mm(g_hi_b) >= target_c_per_mm:
+                gap_k = g_hi_b
+            else:
+                for _ in range(52):
+                    g_mid = 0.5 * (g_lo_b + g_hi_b)
+                    if _c_edge_f_per_mm(g_mid) > target_c_per_mm:
+                        g_lo_b = g_mid
+                    else:
+                        g_hi_b = g_mid
+                gap_k = 0.5 * (g_lo_b + g_hi_b)
+            t_pad_k = max(w_s, min(1.5 * h_sub, 0.65 * w50))
+            step_foreshorten = 0.18 * t_pad_k * ((w_pad_k / max(w_s, 0.05)) ** 0.25)
+            l_phys_tot = (theta_rad / (2.0 * math.pi)) * lam_g_s - dl_open - step_foreshorten
+            l_s = max(max(l_quarter, t_pad_k + 0.5), l_phys_tot)
+
+        max_y_extent = max(max_y_extent, gap_k + l_s)
         stub_delta_ls.append(round(dl_open, 4))
-        stub_specs.append((round(w_s, 4), round(l_s, 4), round(z_stub, 2), round(er_eff_s, 3)))
+        stub_specs.append(
+            (
+                round(w_s, 4),
+                round(l_s, 4),
+                round(z_stub, 2),
+                round(er_eff_s, 3),
+                round(gap_k, 4),
+                round(w_pad_k, 4),
+                round(t_pad_k, 4),
+                round(theta_deg, 2),
+            )
+        )
+
+    is_saturated = len(sat_indices) > 0
+    min_direct_bw_mhz = round(f0 * (4.0 * z0) / (math.pi * z_max_ohm * min(g_vals)), 2)
+    warnings: list[str] = []
+    if is_saturated:
+        warnings.append(
+            f"微带直接并联 λg/4 开路枝节目标特征阻抗最高达 {max(target_stub_zs):.1f} Ω（饱和枝节序号 {sat_indices}），"
+            f"超出常规 PCB 蚀刻上限 {z_max_ohm:.1f} Ω（直接并联无饱和物理最小阻带带宽 ≥ {min_direct_bw_mhz:.2f} MHz）；"
+            "已采用间隙电容耦合 T 型谐振枝节等效设计以实现窄带阻带带宽。"
+        )
 
     x_first = -0.5 * (n - 1) * pitch_x
     x_last = +0.5 * (n - 1) * pitch_x
     board_x0 = x_first - lead_x
     board_x1 = x_last + lead_x
     margin_y = max(2.0, 2.5 * h_sub)
-    board_y0 = -(0.5 * w50 + max_stub_l + margin_y)
-    board_y1 = +(0.5 * w50 + max_stub_l + margin_y)
+    board_y0 = -(0.5 * w50 + max_y_extent + margin_y)
+    board_y1 = +(0.5 * w50 + max_y_extent + margin_y)
 
     parts: list[PartMesh3D] = [
         _make_part(
@@ -758,26 +877,76 @@ def _build_microstrip_stub_bandstop_model(params: Bandstop3DParams) -> Filter3DM
         ),
     ]
 
-    for k, (w_s, l_s, z_s, _) in enumerate(stub_specs):
+    for k, (w_s, l_s, z_s, _, gap_k, w_pad_k, t_pad_k, theta_deg) in enumerate(stub_specs):
         cx = x_first + k * pitch_x
-        if k % 2 == 0:
-            sy0, sy1 = +0.5 * w50, +0.5 * w50 + l_s
-        else:
-            sy0, sy1 = -(0.5 * w50 + l_s), -0.5 * w50
-        parts.append(
-            _make_part(
-                part_id=f"bs_ms_stub_{k + 1}",
-                name=f"Quarter-Wave Shunt Notch Stub {k + 1} (Z={z_s:.1f} Ohm, L={l_s:.2f} mm)",
-                category="copper_trace",
-                material="copper",
-                color="#fbbf24",
-                primitives=[
-                    BoxPrimitive3D(
-                        cx - 0.5 * w_s, sy0, h_sub, cx + 0.5 * w_s, sy1, h_sub + t_cu, dxf_layer="COPPER_TOP"
-                    )
-                ],
+        if gap_k <= 1e-6 or w_pad_k <= w_s + 1e-4:
+            if k % 2 == 0:
+                sy0, sy1 = +0.5 * w50, +0.5 * w50 + l_s
+            else:
+                sy0, sy1 = -(0.5 * w50 + l_s), -0.5 * w50
+            parts.append(
+                _make_part(
+                    part_id=f"bs_ms_stub_{k + 1}",
+                    name=f"Quarter-Wave Shunt Notch Stub {k + 1} (Z={z_s:.1f} Ohm, L={l_s:.2f} mm)",
+                    category="copper_trace",
+                    material="copper",
+                    color="#fbbf24",
+                    primitives=[
+                        BoxPrimitive3D(
+                            cx - 0.5 * w_s, sy0, h_sub, cx + 0.5 * w_s, sy1, h_sub + t_cu, dxf_layer="COPPER_TOP"
+                        )
+                    ],
+                )
             )
-        )
+        else:
+            if k % 2 == 0:
+                y0 = +0.5 * w50 + gap_k
+                y1 = y0 + t_pad_k
+                y2 = y0 + l_s
+                t_poly = (
+                    (cx - 0.5 * w_pad_k, y0),
+                    (cx + 0.5 * w_pad_k, y0),
+                    (cx + 0.5 * w_pad_k, y1),
+                    (cx + 0.5 * w_s, y1),
+                    (cx + 0.5 * w_s, y2),
+                    (cx - 0.5 * w_s, y2),
+                    (cx - 0.5 * w_s, y1),
+                    (cx - 0.5 * w_pad_k, y1),
+                )
+            else:
+                y0 = -(0.5 * w50 + gap_k)
+                y1 = y0 - t_pad_k
+                y2 = y0 - l_s
+                t_poly = (
+                    (cx - 0.5 * w_s, y2),
+                    (cx + 0.5 * w_s, y2),
+                    (cx + 0.5 * w_s, y1),
+                    (cx + 0.5 * w_pad_k, y1),
+                    (cx + 0.5 * w_pad_k, y0),
+                    (cx - 0.5 * w_pad_k, y0),
+                    (cx - 0.5 * w_pad_k, y1),
+                    (cx - 0.5 * w_s, y1),
+                )
+            parts.append(
+                _make_part(
+                    part_id=f"bs_ms_stub_{k + 1}",
+                    name=(
+                        f"Gap-Coupled Notch Resonator {k + 1} "
+                        f"(gap={gap_k:.3f} mm, pad={w_pad_k:.2f} mm, L={l_s:.2f} mm, θ={theta_deg:.1f}°)"
+                    ),
+                    category="copper_trace",
+                    material="copper",
+                    color="#fbbf24",
+                    primitives=[
+                        PolygonPrismPrimitive3D(
+                            points_xy=t_poly,
+                            z_min=h_sub,
+                            z_max=h_sub + t_cu,
+                            dxf_layer="COPPER_TOP",
+                        )
+                    ],
+                )
+            )
 
     bbox = _compute_model_bbox(parts)
     return Filter3DModel(
@@ -805,6 +974,18 @@ def _build_microstrip_stub_bandstop_model(params: Bandstop3DParams) -> Filter3DM
             "stub_lengths_mm": [s[1] for s in stub_specs],
             "stub_open_end_delta_l_mm": stub_delta_ls,
             "stub_impedances_ohm": [s[2] for s in stub_specs],
+            "target_stub_impedances_ohm": target_stub_zs,
+            "max_stub_impedance_ohm": z_max_ohm,
+            "microstrip_stub_saturated": is_saturated,
+            "impedance_saturated": is_saturated,
+            "saturated_stub_indices": sat_indices,
+            "min_realizable_direct_stub_bw_mhz": min_direct_bw_mhz,
+            "coupling_mode": "capacitive_gap_coupled" if is_saturated else "direct_shunt",
+            "stub_coupling_gaps_mm": [s[4] for s in stub_specs],
+            "stub_coupling_pad_widths_mm": [s[5] for s in stub_specs],
+            "stub_coupling_pad_depths_mm": [s[6] for s in stub_specs],
+            "stub_electrical_lengths_deg": [s[7] for s in stub_specs],
+            "warnings": warnings,
             "port_specs": [
                 {
                     "port": 1,

@@ -171,7 +171,18 @@ function formatPcbProcessTierLabel(tier: string): string {
   return labels[tier] ?? tier
 }
 
+/**
+ * Lightweight shell that only subscribes to the boolean open flag.
+ * The heavy modal body (hot store fields, geometry preview, computeLiveKpis)
+ * is mounted strictly while `open === true` so closed state costs nothing per tick.
+ */
 export function ExportCenterModal() {
+  const open = useFilterStore((s) => s.exportCenterOpen)
+  if (!open) return null
+  return <ExportCenterModalBody />
+}
+
+function ExportCenterModalBody() {
   const {
     open,
     setOpen,

@@ -146,6 +146,8 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
   const [newTag, setNewTag] = useState('')
   const [newNote, setNewNote] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
+  const [diffBusy, setDiffBusy] = useState(false)
+  const [multiBusy, setMultiBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const [confirmRollbackTag, setConfirmRollbackTag] = useState<string | null>(null)
   const [showAllParams, setShowAllParams] = useState(false)
@@ -153,6 +155,10 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
   const listAbortRef = useRef<AbortController | null>(null)
   const diffAbortRef = useRef<AbortController | null>(null)
   const multiAbortRef = useRef<AbortController | null>(null)
+  const diffEpochRef = useRef(0)
+  const multiEpochRef = useRef(0)
+  const viewModeRef = useRef<CompareViewMode>(viewMode)
+  viewModeRef.current = viewMode
 
   useDialogFocusTrap(open, dialogRef, onClose)
 
@@ -161,6 +167,8 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
       listAbortRef.current?.abort()
       diffAbortRef.current?.abort()
       multiAbortRef.current?.abort()
+      diffEpochRef.current += 1
+      multiEpochRef.current += 1
     }
   }, [])
 
@@ -201,6 +209,10 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
     listAbortRef.current?.abort()
     diffAbortRef.current?.abort()
     multiAbortRef.current?.abort()
+    diffEpochRef.current += 1
+    multiEpochRef.current += 1
+    setDiffBusy(false)
+    setMultiBusy(false)
     setRevA('')
     setRevB('')
     setSelectedCompareTags([])
@@ -254,6 +266,10 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
       listAbortRef.current?.abort()
       diffAbortRef.current?.abort()
       multiAbortRef.current?.abort()
+      diffEpochRef.current += 1
+      multiEpochRef.current += 1
+      setDiffBusy(false)
+      setMultiBusy(false)
       setBusy(null)
       return
     }
@@ -267,34 +283,51 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
     diffAbortRef.current?.abort()
     const controller = new AbortController()
     diffAbortRef.current = controller
-    setBusy('diff')
+    const epoch = ++diffEpochRef.current
+    setDiffBusy(true)
     setErr(null)
     try {
       const { data } = await getJsonEnvelope<RevisionDiffData>(
         `/api/v1/projects/${encodeURIComponent(pid)}/revisions/diff?rev_a=${encodeURIComponent(a)}&rev_b=${encodeURIComponent(b)}`,
         { signal: controller.signal, fallbackError: '版本对比失败', timeoutMs: 30_000 },
       )
-      if (!controller.signal.aborted) {
+      if (
+        !controller.signal.aborted &&
+        epoch === diffEpochRef.current &&
+        viewModeRef.current === 'ab'
+      ) {
         setDiffData(data)
         setShowAllParams(false)
       }
     } catch (e) {
-      if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+      if (
+        controller.signal.aborted ||
+        epoch !== diffEpochRef.current ||
+        (e instanceof DOMException && e.name === 'AbortError')
+      ) {
+        return
+      }
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
-      if (diffAbortRef.current === controller) setBusy(null)
+      if (diffAbortRef.current === controller) diffAbortRef.current = null
+      if (epoch === diffEpochRef.current) setDiffBusy(false)
     }
   }, [])
 
   const runMultiCompare = useCallback(async (pid: string, tags: string[]) => {
     if (!pid || tags.length < 2) {
+      multiAbortRef.current?.abort()
+      multiAbortRef.current = null
+      multiEpochRef.current += 1
+      setMultiBusy(false)
       setMultiData(null)
       return
     }
     multiAbortRef.current?.abort()
     const controller = new AbortController()
     multiAbortRef.current = controller
-    setBusy('multi')
+    const epoch = ++multiEpochRef.current
+    setMultiBusy(true)
     setErr(null)
     try {
       const revsParam = tags.map((t) => encodeURIComponent(t)).join(',')
@@ -302,17 +335,44 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
         `/api/v1/projects/${encodeURIComponent(pid)}/revisions/compare?revs=${revsParam}`,
         { signal: controller.signal, fallbackError: '多方案横向对比失败', timeoutMs: 30_000 },
       )
-      if (!controller.signal.aborted) {
+      if (
+        !controller.signal.aborted &&
+        epoch === multiEpochRef.current &&
+        viewModeRef.current === 'multi'
+      ) {
         setMultiData(data)
         setShowAllParams(false)
       }
     } catch (e) {
-      if (controller.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return
+      if (
+        controller.signal.aborted ||
+        epoch !== multiEpochRef.current ||
+        (e instanceof DOMException && e.name === 'AbortError')
+      ) {
+        return
+      }
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
-      if (multiAbortRef.current === controller) setBusy(null)
+      if (multiAbortRef.current === controller) multiAbortRef.current = null
+      if (epoch === multiEpochRef.current) setMultiBusy(false)
     }
   }, [])
+
+  // Switching compare modes aborts the other mode's in-flight request and invalidates its epoch
+  // so a late response can never write into the newly selected mode's state.
+  useEffect(() => {
+    if (viewMode === 'ab') {
+      multiAbortRef.current?.abort()
+      multiAbortRef.current = null
+      multiEpochRef.current += 1
+      setMultiBusy(false)
+    } else {
+      diffAbortRef.current?.abort()
+      diffAbortRef.current = null
+      diffEpochRef.current += 1
+      setDiffBusy(false)
+    }
+  }, [viewMode])
 
   useEffect(() => {
     if (!open || !selectedProjectId || revisionsProjectId !== selectedProjectId) return
@@ -693,7 +753,7 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
             <button
               type="button"
               onClick={() => void loadRevisions(selectedProjectId)}
-              disabled={!selectedProjectId || busy !== null}
+              disabled={!selectedProjectId || busy !== null || diffBusy || multiBusy}
               className="rf-btn sm ghost"
             >
               <RefreshCw className="w-3 h-3" /> 刷新
@@ -936,9 +996,11 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
                       className="h-[220px] rounded flex items-center justify-center text-[11px] px-4 text-center"
                       style={{ background: 'var(--s0)', border: '1px solid var(--ln)', color: 'var(--t3)' }}
                     >
-                      {revisions.length < 2
-                        ? '至少保存 2 个不可变快照后即可开启多方案横向对比（支持 2–4 个方案同屏比对 RL、IL、群时延、阻带、体积、良率与 EM 迭代）。'
-                        : '请在左侧勾选 2 至 4 个历史快照方案进行横向比对。'}
+                      {multiBusy
+                        ? '多方案横向对比计算中…'
+                        : revisions.length < 2
+                          ? '至少保存 2 个不可变快照后即可开启多方案横向对比（支持 2–4 个方案同屏比对 RL、IL、群时延、阻带、体积、良率与 EM 迭代）。'
+                          : '请在左侧勾选 2 至 4 个历史快照方案进行横向比对。'}
                     </div>
                   ) : (
                     <>
@@ -1171,7 +1233,9 @@ export function RevisionHistoryModal({ open, onClose }: RevisionHistoryModalProp
                       className="h-[160px] rounded flex items-center justify-center text-[11px]"
                       style={{ background: 'var(--s0)', border: '1px solid var(--ln)', color: 'var(--t3)' }}
                     >
-                      选择左侧两个版本快照即可叠加对比 S11/S21 曲线与物理尺寸变更
+                      {diffBusy
+                        ? 'A/B 版本对比计算中…'
+                        : '选择左侧两个版本快照即可叠加对比 S11/S21 曲线与物理尺寸变更'}
                     </div>
                   )}
 

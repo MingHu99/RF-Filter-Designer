@@ -21,6 +21,7 @@ import type {
   PolynomialSummary,
   PowerHandlingData,
   SnapshotCurve,
+  SnapshotSpecMeta,
   SpecMaskRule,
   SynthesizeResponseData,
   TaskSummary,
@@ -72,6 +73,7 @@ export type {
   PolynomialSummary,
   PowerHandlingData,
   SnapshotCurve,
+  SnapshotSpecMeta,
   SpecMaskRule,
   SynthesizeResponseData,
   TaskSummary,
@@ -178,6 +180,11 @@ export interface CatSessionBadge {
 export interface MatrixHistoryEntry {
   matrix: number[][]
   golden: CouplingMatrixResult
+}
+
+export interface OrderExcursionMemory {
+  topology: TopologyKind
+  transmission_zeros: FilterSpec['transmission_zeros']
 }
 
 export interface SynthTopologyConstraint {
@@ -316,6 +323,8 @@ export interface FilterWorkbenchState {
   hydratedCaches: { unitSim: boolean; tapSweep: boolean; sceneData: boolean }
   projectImportNonce: number
   snapshots: SnapshotCurve[]
+  /** Remembers user topology/TZs while the order slider transiently dips to N<=2. */
+  orderExcursionMemory: OrderExcursionMemory | null
   history: MatrixHistoryEntry[]
   historyIndex: number
 
@@ -442,6 +451,7 @@ export interface FilterWorkbenchState {
   // Snapshots & project I/O
   addSnapshot: (label?: string) => void
   removeSnapshot: (id: string) => void
+  clearSnapshots: () => void
   exportTouchstone: () => Promise<boolean>
   exportProjectJson: () => void
   importProjectJson: (jsonText: string) => Promise<boolean>

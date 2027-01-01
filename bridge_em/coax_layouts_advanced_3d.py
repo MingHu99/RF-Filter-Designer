@@ -28,6 +28,7 @@ from bridge_em.coax_params import (
     resolve_housing_wall_thicknesses,
 )
 
+from bridge_em.coax_subassemblies_cross import CROSS_PROBE_MATERIAL
 from bridge_em.coax_subassemblies_3d import (
     _clamp_wall_port_z,
     _floor_port_offset,
@@ -426,7 +427,7 @@ def _build_box_grid_coaxial_parts(
                     part_id=f"cross_probe_{tag}",
                     name=f"Cross-Coupling {pair_a + 1}-{pair_b + 1} Capacitive E-Probe (pen={pen:.2f} mm)",
                     category="iris_wall",
-                    material="brass",
+                    material=CROSS_PROBE_MATERIAL,
                     color="#fbbf24",
                     primitives=[
                         CylinderPrimitive3D(
@@ -1208,7 +1209,7 @@ def _build_cul_de_sac_coaxial_parts(
                     part_id=f"cross_probe_{tag}",
                     name=f"Cross-Coupling {lo_p + 1}-{hi_p + 1} Capacitive E-Probe (pen={pen:.2f} mm)",
                     category="iris_wall",
-                    material="brass",
+                    material=CROSS_PROBE_MATERIAL,
                     color="#fbbf24",
                     primitives=[
                         CylinderPrimitive3D(
@@ -1391,7 +1392,7 @@ def _build_cul_de_sac_coaxial_parts(
                     part_id=f"cross_probe_{tag}",
                     name=f"Cross-Coupling {lo_p + 1}-{hi_p + 1} Capacitive E-Probe (pen={pen:.2f} mm)",
                     category="iris_wall",
-                    material="brass",
+                    material=CROSS_PROBE_MATERIAL,
                     color="#fbbf24",
                     primitives=[
                         CylinderPrimitive3D(
@@ -2050,7 +2051,7 @@ def _build_cascaded_triplet_coaxial_parts(
                     part_id=f"cross_probe_{tag}",
                     name=f"CT Cross {lo_p + 1}-{hi_p + 1} Capacitive E-Probe (pen={pen:.2f} mm)",
                     category="iris_wall",
-                    material="brass",
+                    material=CROSS_PROBE_MATERIAL,
                     color="#fbbf24",
                     primitives=[
                         CylinderPrimitive3D(

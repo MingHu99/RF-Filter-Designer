@@ -135,7 +135,7 @@ export function deriveDefaultMasks(spec: FilterSpec): SpecMaskRule[] {
   return rules
 }
 
-export function evaluateMasks(
+function computeMaskEvalUncached(
   response: FrequencyResponse | null,
   masks: SpecMaskRule[],
 ): MaskEvalSummary | null {
@@ -232,6 +232,32 @@ export function evaluateMasks(
     worstMarginDb,
     perMask,
   }
+}
+
+// Shared memoization keyed by live response and masks array identity: dozens of tiny
+// store subscribers (badges, footer, ResponsePlots, KPIs) read the same evaluation
+// during each 60fps tuning tick without recomputing every mask 7-8 times.
+const maskEvalCache = new WeakMap<
+  FrequencyResponse,
+  WeakMap<SpecMaskRule[], MaskEvalSummary | null>
+>()
+
+export function evaluateMasks(
+  response: FrequencyResponse | null,
+  masks: SpecMaskRule[],
+): MaskEvalSummary | null {
+  if (!response || masks.length === 0) return null
+  let byMasks = maskEvalCache.get(response)
+  if (byMasks && byMasks.has(masks)) {
+    return byMasks.get(masks) ?? null
+  }
+  const result = computeMaskEvalUncached(response, masks)
+  if (!byMasks) {
+    byMasks = new WeakMap<SpecMaskRule[], MaskEvalSummary | null>()
+    maskEvalCache.set(response, byMasks)
+  }
+  byMasks.set(masks, result)
+  return result
 }
 
 export function mapTzToPhysicalMhz(

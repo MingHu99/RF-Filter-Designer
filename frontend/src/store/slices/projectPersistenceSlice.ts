@@ -657,6 +657,7 @@ export function createProjectPersistenceSlice(
           }
           set((s) => ({
             spec: restoredSpec,
+            orderExcursionMemory: null,
             spanFactor: parsed.span_factor ?? s.spanFactor,
             numPoints: parsed.num_points ?? s.numPoints,
             masks: parsed.masks,
@@ -757,6 +758,8 @@ export function createProjectPersistenceSlice(
                   )
                 : {},
             hoveredResonatorIdx: null,
+            localSensitivity: null,
+            localSensitivityLoading: false,
             tuningTimeline: restoredTimeline,
             activeTimelineId: restoredActiveTimelineId,
             coTuneSplitOpen: false,
@@ -811,6 +814,7 @@ export function createProjectPersistenceSlice(
             : null
         set((s) => ({
           spec: { ...DEFAULT_SPEC, ...parsed.spec },
+          orderExcursionMemory: null,
           spanFactor: parsed.span_factor ?? s.spanFactor,
           numPoints: parsed.num_points ?? s.numPoints,
           masks: parsed.masks,
@@ -874,6 +878,8 @@ export function createProjectPersistenceSlice(
           cmeAppliedIndices: restoredCmeApplied,
           cmeRecommendedDepths: restoredCmeDepths,
           hoveredResonatorIdx: null,
+          localSensitivity: null,
+          localSensitivityLoading: false,
           tuningTimeline: restoredTimeline,
           activeTimelineId: restoredActiveTimelineId,
           coTuneSplitOpen: false,

@@ -565,18 +565,41 @@ Save "filter_mesh.msh";
     }
     if use_absorbing_bc:
         palace_boundaries["Absorbing"] = {"Attributes": [abs_attr_id], "Order": 2}
+    palace_port_mode_map: dict[str, Any] | None = None
     if is_waveguide:
         if safe_kind == "waveguide_circular" and bool(dual_mode):
             # Dual-mode circular waveguide: excite both orthogonal degenerate TE11 modes (Mode 1 & Mode 2)
             wp_entries: list[dict[str, Any]] = []
+            mode_ports: list[dict[str, Any]] = []
             wp_idx = 1
             for p_i in range(1, num_ports + 1):
+                role = "input" if p_i == 1 else ("output" if p_i == 2 else f"port{p_i}")
                 for mode_num in (1, 2):
                     wp_entries.append(
                         {"Index": wp_idx, "Attributes": [p_i], "Mode": mode_num, "Excitation": wp_idx}
                     )
+                    mode_ports.append(
+                        {
+                            "touchstone_port": wp_idx,
+                            "physical_port": p_i,
+                            "direction": role,
+                            "mode": mode_num,
+                            "label": f"Port{p_i}_TE11_Mode{mode_num}",
+                        }
+                    )
                     wp_idx += 1
             palace_boundaries["WavePort"] = wp_entries
+            if len(mode_ports) == 4:
+                palace_port_mode_map = {
+                    "port_count": 4,
+                    "dual_mode": True,
+                    "touchstone_ext": ".s4p",
+                    "ports": mode_ports,
+                    "co_polar_transmission": ["S31", "S42"],
+                    "cross_polar_transmission": ["S41", "S32"],
+                    "cross_polar_leakage": ["S21", "S43"],
+                    "modal_reflection": ["S11", "S22", "S33", "S44"],
+                }
         else:
             palace_boundaries["WavePort"] = [
                 {"Index": p_i, "Attributes": [p_i], "Mode": 1, "Excitation": p_i}
@@ -1265,12 +1288,19 @@ for exc_port in range(1, num_ports + 1):
         for k in range(1, num_ports + 1)
     }
 
+    palace_num_ports = 4 if palace_port_mode_map is not None else num_ports
     return {
         "gmsh_geo": gmsh_geo,
         "palace_json": palace_cfg,
         "openems_py": openems_py,
         "openems_xml": openems_xml,
         "openems_xml_ports": openems_xml_ports,
+        "palace_meta": {
+            "num_ports": palace_num_ports,
+            "touchstone_ext": f".s{palace_num_ports}p",
+            "dual_mode": bool(dual_mode and safe_kind == "waveguide_circular"),
+            "port_mode_map": palace_port_mode_map,
+        },
         "openems_meta": {
             "circular_wg_caveat": (
                 "Cartesian openEMS approximates circular TE11 via rectangular aperture; AWS Palace FEM is recommended for exact circular/dual-mode waveguides."
@@ -1278,6 +1308,7 @@ for exc_port in range(1, num_ports + 1):
                 else None
             ),
             "dual_mode": bool(dual_mode),
+            "palace_port_mode_map": palace_port_mode_map,
             "te10_cutoff_hz": fc10_hz if rect_te10 else None,
             "f_start_hz": f_start_ghz * 1e9,
             "f_stop_hz": f_stop_ghz * 1e9,

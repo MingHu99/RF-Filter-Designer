@@ -103,6 +103,7 @@ export function ViewerHudOverlays({
     if (!focusTarget) return null
     return formatSemanticFocusLabel(focusTarget, focusMatchedCount, sceneData?.filter_kind)
   }, [focusTarget, focusMatchedCount, sceneData?.filter_kind])
+  const focusMatched = focusMatchedCount > 0
 
   const dimLabel = useMemo(() => {
     if (!sceneData) return ''
@@ -427,11 +428,14 @@ export function ViewerHudOverlays({
               title={focusHudLabel}
               className={`rf-3d-hud inline-flex ${isCompact ? 'flex-nowrap max-w-full' : 'flex-wrap'} items-center gap-1.5 self-start rounded-md px-2 py-1 pointer-events-auto text-[10.5px] min-w-0`}
               style={{
-                borderColor: 'var(--ac)',
+                borderColor: focusMatched ? 'var(--ac)' : 'var(--wa)',
                 color: 'var(--t0)',
               }}
             >
-              <Crosshair className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ac)' }} />
+              <Crosshair
+                className="w-3.5 h-3.5 shrink-0"
+                style={{ color: focusMatched ? 'var(--ac)' : 'var(--wa)' }}
+              />
               <span className="font-sans font-semibold truncate min-w-0">{focusHudLabel}</span>
               <button
                 type="button"

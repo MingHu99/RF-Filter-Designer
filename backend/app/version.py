@@ -14,7 +14,7 @@ from pathlib import Path
 
 from app.runtime_paths import get_bundle_root, is_frozen_bundle
 
-_FALLBACK_VERSION = "0.5.0"
+_FALLBACK_VERSION = "0.5.1"
 
 
 def _read_version_file() -> str | None:

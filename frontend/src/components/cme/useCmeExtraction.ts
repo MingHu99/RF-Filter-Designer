@@ -119,6 +119,38 @@ export function useCmeExtraction(params: UseCmeExtractionParams): UseCmeExtracti
   const extractReqIdRef = useRef<number>(0)
   const hfssPullEpochRef = useRef<number>(0)
   const synthEpochRef = useRef<number>(0)
+  const readEpochRef = useRef<number>(0)
+  const fileReaderRef = useRef<FileReader | null>(null)
+  const isCmeVisible = useFilterStore((s) => s.activeTab === 'cme' || s.coTuneSplitOpen)
+
+  const cancelPendingFileRead = () => {
+    readEpochRef.current += 1
+    const reader = fileReaderRef.current
+    fileReaderRef.current = null
+    if (reader) {
+      reader.onload = null
+      reader.onerror = null
+      try {
+        reader.abort()
+      } catch {
+        // FileReader may already be DONE; epoch invalidation above still guards late callbacks.
+      }
+    }
+  }
+
+  const abortSourceRequests = () => {
+    extractReqIdRef.current += 1
+    hfssPullEpochRef.current += 1
+    synthEpochRef.current += 1
+    extractAbortRef.current?.abort()
+    extractAbortRef.current = null
+    hfssPullAbortRef.current?.abort()
+    hfssPullAbortRef.current = null
+    synthAbortRef.current?.abort()
+    synthAbortRef.current = null
+    setLoading(false)
+    setPullingHfss(false)
+  }
 
   const setS2pText = (next: string) => setCmeState({ s2pText: next })
   const setSourceLabel = (next: string) => setCmeState({ sourceLabel: next })
@@ -178,6 +210,7 @@ export function useCmeExtraction(params: UseCmeExtractionParams): UseCmeExtracti
   // P1-7: Live-recompute CME screw deltas, turns, ceramic limits & detunings when sliders or matrix change
   const currentResultTaskId = result?.task_id ?? null
   useEffect(() => {
+    if (!isCmeVisible) return
     const latestState = useFilterStore.getState()
     const currentResult = (latestState.cmeResultData as CmeResponseData | null) ?? null
     if (!currentResult) {
@@ -198,35 +231,42 @@ export function useCmeExtraction(params: UseCmeExtractionParams): UseCmeExtracti
       return
     }
     if (appliedLiveSigRef.current === liveSig) return
-    appliedLiveSigRef.current = liveSig
-
-    const raw = rawExtractedResultRef.current
-    const extMat = raw.extracted_matrix?.matrix ?? null
-    let targetMatrixOverride: number[][] | null = null
-    if (refMatSig !== rawRefMatSigRef.current && latestState.goldenResult?.matrix) {
-      targetMatrixOverride = latestState.goldenResult.matrix
-    } else if (
-      activeMatSig !== rawActiveMatSigRef.current &&
-      latestState.activeMatrix &&
-      !matricesNearlyEqual(latestState.activeMatrix, extMat)
-    ) {
-      targetMatrixOverride = latestState.activeMatrix
-    }
-
-    const recomputed = recomputeCmeDeltasForLatestGeometry(raw, latestState, {
-      targetMatrixOverride,
-    })
-    setCmeState({ result: recomputed as unknown as Record<string, unknown> })
-    setRecomputedForGeom(
-      latestState.cavityConfig.filterKind === 'coaxial_cavity' || targetMatrixOverride !== null,
-    )
-    const recMap: Record<number, number> = {}
-    for (const d of recomputed.resonator_detunings) {
-      if (d.recommended_screw_depth_mm != null) {
-        recMap[d.index] = d.recommended_screw_depth_mm
+    // 100ms trailing debounce: coalesce slider drag ticks and read the latest store state at fire time.
+    const timer = window.setTimeout(() => {
+      const raw = rawExtractedResultRef.current
+      if (!raw || !isCmeVisible) return
+      const fireState = useFilterStore.getState()
+      const fireResult = (fireState.cmeResultData as CmeResponseData | null) ?? null
+      if (!fireResult || fireResult.task_id !== raw.task_id) return
+      if (appliedLiveSigRef.current === liveSig) return
+      appliedLiveSigRef.current = liveSig
+      const extMat = raw.extracted_matrix?.matrix ?? null
+      let targetMatrixOverride: number[][] | null = null
+      if (refMatSig !== rawRefMatSigRef.current && fireState.goldenResult?.matrix) {
+        targetMatrixOverride = fireState.goldenResult.matrix
+      } else if (
+        activeMatSig !== rawActiveMatSigRef.current &&
+        fireState.activeMatrix &&
+        !matricesNearlyEqual(fireState.activeMatrix, extMat)
+      ) {
+        targetMatrixOverride = fireState.activeMatrix
       }
-    }
-    setCmeRecommendedDepths(recMap)
+      const recomputed = recomputeCmeDeltasForLatestGeometry(raw, fireState, {
+        targetMatrixOverride,
+      })
+      setCmeState({ result: recomputed as unknown as Record<string, unknown> })
+      setRecomputedForGeom(
+        fireState.cavityConfig.filterKind === 'coaxial_cavity' || targetMatrixOverride !== null,
+      )
+      const recMap: Record<number, number> = {}
+      for (const d of recomputed.resonator_detunings) {
+        if (d.recommended_screw_depth_mm != null) {
+          recMap[d.index] = d.recommended_screw_depth_mm
+        }
+      }
+      setCmeRecommendedDepths(recMap)
+    }, 100)
+    return () => window.clearTimeout(timer)
   }, [
     geomSig,
     matrixSig,
@@ -235,6 +275,7 @@ export function useCmeExtraction(params: UseCmeExtractionParams): UseCmeExtracti
     emSmData,
     loading,
     currentResultTaskId,
+    isCmeVisible,
     setCmeState,
     setCmeRecommendedDepths,
   ])
@@ -243,17 +284,8 @@ export function useCmeExtraction(params: UseCmeExtractionParams): UseCmeExtracti
   useEffect(() => {
     if (prevProjectSpecSigRef.current === projectSpecSig) return
     prevProjectSpecSigRef.current = projectSpecSig
-    extractReqIdRef.current += 1
-    hfssPullEpochRef.current += 1
-    synthEpochRef.current += 1
-    extractAbortRef.current?.abort()
-    extractAbortRef.current = null
-    hfssPullAbortRef.current?.abort()
-    hfssPullAbortRef.current = null
-    synthAbortRef.current?.abort()
-    synthAbortRef.current = null
-    setLoading(false)
-    setPullingHfss(false)
+    cancelPendingFileRead()
+    abortSourceRequests()
     setSelectedCavities([])
     setApplyModalOpen(false)
     setCmeRecommendedDepths({})
@@ -262,20 +294,32 @@ export function useCmeExtraction(params: UseCmeExtractionParams): UseCmeExtracti
 
   useEffect(() => {
     return () => {
-      extractReqIdRef.current += 1
-      hfssPullEpochRef.current += 1
-      synthEpochRef.current += 1
-      extractAbortRef.current?.abort()
-      hfssPullAbortRef.current?.abort()
-      synthAbortRef.current?.abort()
+      cancelPendingFileRead()
+      abortSourceRequests()
     }
   }, [])
+
+  // Closing / leaving the CME panel cancels pending file reads and in-flight extraction requests.
+  useEffect(() => {
+    if (isCmeVisible) return
+    cancelPendingFileRead()
+    abortSourceRequests()
+  }, [isCmeVisible])
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
+    e.target.value = ''
+    // Immediately abort in-flight extraction/pull/synthetic requests and invalidate late callbacks,
+    // so a large first file can never overwrite a smaller later upload (or stale extraction results).
+    abortSourceRequests()
+    cancelPendingFileRead()
+    const readEpoch = readEpochRef.current
     const reader = new FileReader()
+    fileReaderRef.current = reader
     reader.onload = () => {
+      if (readEpoch !== readEpochRef.current) return
+      if (fileReaderRef.current === reader) fileReaderRef.current = null
       const content = typeof reader.result === 'string' ? reader.result : ''
       setS2pText(content)
       setSourceLabel(`${file.name} (${(content.length / 1024).toFixed(1)} KB)`)
@@ -292,8 +336,14 @@ export function useCmeExtraction(params: UseCmeExtractionParams): UseCmeExtracti
         notify('info', `已加载 ${file.name}`, '确认提取选项后点击「运行 CME」开始诊断')
       }
     }
+    reader.onerror = () => {
+      if (readEpoch !== readEpochRef.current) return
+      if (fileReaderRef.current === reader) fileReaderRef.current = null
+      const msg = `读取 .s2p 文件失败: ${file.name}`
+      setErr(msg)
+      notify('error', '读取 .s2p 文件失败', file.name)
+    }
     reader.readAsText(file)
-    e.target.value = ''
   }
 
   const handlePullFromHfss = async (mode: 'active_com' | 'latest_job') => {

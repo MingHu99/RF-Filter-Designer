@@ -14,6 +14,54 @@ import threading
 from pathlib import Path
 from typing import Any, Protocol
 
+_ANSYS_IMAGE_NAMES = frozenset({"ansysedt.exe", "hfss.exe"})
+
+
+def _terminate_owned_aedt_process(owned_pid: int) -> bool:
+    """Revalidate an owned Ansys PID image and terminate its full process tree.
+
+    Returns True only when the PID was confirmed to be ``ansysedt.exe`` or ``hfss.exe``
+    and ``taskkill /T /F`` was launched successfully.
+    """
+    if owned_pid <= 0:
+        return False
+    if os.name != "nt":
+        return False
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        chk = subprocess.check_output(
+            ["tasklist", "/FI", f"PID eq {owned_pid}", "/FO", "CSV", "/NH"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=4.0,
+            creationflags=creation_flags,
+        )
+    except Exception:
+        return False
+    image_ok = False
+    for line in (chk or "").splitlines():
+        first = line.split(",", 1)[0].strip().strip('"').strip().lower()
+        if first in _ANSYS_IMAGE_NAMES:
+            image_ok = True
+            break
+    if not image_ok:
+        low = (chk or "").lower()
+        image_ok = any(name in low for name in _ANSYS_IMAGE_NAMES)
+    if not image_ok:
+        return False
+    try:
+        res = subprocess.run(
+            ["taskkill", "/PID", str(owned_pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=6.0,
+            creationflags=creation_flags,
+            check=False,
+        )
+        return int(getattr(res, "returncode", 0)) == 0
+    except Exception:
+        return False
+
 
 class AedtWorkerProtocol(Protocol):
     """Protocol implemented by PersistentAedtWorker and mock workers in unit tests."""
@@ -86,7 +134,9 @@ class PersistentAedtWorker:
             if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
                 raise RuntimeError("AEDT worker process is not running.")
             if self._proc.poll() is not None:
-                raise RuntimeError(f"AEDT worker exited unexpectedly (rc={self._proc.returncode}).")
+                rc = self._proc.returncode
+                self.close(force=True)
+                raise RuntimeError(f"AEDT worker exited unexpectedly (rc={rc}).")
             self._proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
             self._proc.stdin.flush()
             # Read response line with simple polling timeout on Windows pipes
@@ -108,9 +158,11 @@ class PersistentAedtWorker:
                 self.close(force=True)
                 raise TimeoutError(f"AEDT worker timed out after {int(timeout_s)}s on cmd={req.get('cmd')}.")
             if err_box:
+                self.close(force=True)
                 raise err_box[0]
             line = result_box[0] if result_box else ""
             if not line:
+                self.close(force=True)
                 raise RuntimeError("AEDT worker closed stdout unexpectedly.")
             resp = json.loads(line)
             if not resp.get("ok"):
@@ -278,63 +330,49 @@ class PersistentAedtWorker:
         owned_pid = self._owned_aedt_pid
         self._proc = None
         self._owned_aedt_pid = None
-        if proc is None:
-            return
-        quit_timed_out = bool(force)
+        clean_quit = False
         try:
-            if not force and proc.poll() is None and proc.stdin is not None:
-                acquired = self._lock.acquire(blocking=False)
-                if acquired:
-                    try:
-                        proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
-                        proc.stdin.flush()
+            if proc is not None:
+                if (not force) and proc.poll() is None and proc.stdin is not None:
+                    acquired = self._lock.acquire(blocking=False)
+                    if acquired:
                         try:
-                            proc.wait(timeout=max(0.5, float(quit_timeout_s)))
-                        except subprocess.TimeoutExpired:
-                            quit_timed_out = True
-                    except Exception:
-                        quit_timed_out = proc.poll() is None
-                    finally:
-                        self._lock.release()
-                else:
-                    quit_timed_out = proc.poll() is None
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3.0)
-                except Exception:
+                            proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                            proc.stdin.flush()
+                            try:
+                                proc.wait(timeout=max(0.5, float(quit_timeout_s)))
+                                clean_quit = proc.poll() is not None
+                            except subprocess.TimeoutExpired:
+                                clean_quit = False
+                        except Exception:
+                            clean_quit = False
+                        finally:
+                            self._lock.release()
+                    else:
+                        clean_quit = False
+                if proc.poll() is None:
                     try:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
+                        proc.terminate()
+                        proc.wait(timeout=3.0)
                     except Exception:
-                        pass
-            # Fallback: only on a confirmed quit timeout / force close, revalidate PID is still ansysedt.exe
-            if quit_timed_out and owned_pid is not None and owned_pid > 0 and os.name == "nt":
-                try:
-                    chk = subprocess.check_output(
-                        ["tasklist", "/FI", f"PID eq {owned_pid}", "/FO", "CSV", "/NH"],
-                        text=True,
-                        stderr=subprocess.DEVNULL,
-                        timeout=4.0,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                    if "ansysedt.exe" in chk.lower() or "hfss.exe" in chk.lower():
-                        subprocess.run(
-                            ["taskkill", "/PID", str(owned_pid), "/T", "/F"],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=6.0,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                        )
-                except Exception:
-                    pass
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+            # Any close where a clean COM quit was NOT completed (startup timeout, worker
+            # crash with poll() != None, force=True, or orphaned PID with no proc) must
+            # revalidate the owned Ansys PID image and terminate its process tree.
+            if owned_pid is not None and owned_pid > 0 and not clean_quit:
+                _terminate_owned_aedt_process(int(owned_pid))
         finally:
-            for stream in (proc.stdin, proc.stdout):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+            if proc is not None:
+                for stream in (proc.stdin, proc.stdout):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
 
 
 PersistentAedtWorkerClient = PersistentAedtWorker

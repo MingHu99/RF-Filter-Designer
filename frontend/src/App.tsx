@@ -1244,10 +1244,16 @@ export default function App() {
                   <>
                     <button
                       type="button"
-                      disabled={!hasResponse}
+                      disabled={!hasResponse || isSynthesizing || Boolean(staleStages.synth)}
                       onClick={() => addSnapshot()}
                       className="rf-btn sm ghost"
-                      title="冻结当前曲线快照用于叠加对比"
+                      title={
+                        staleStages.synth
+                          ? `当前综合结果已过期（${staleStages.synth}），请先重新综合再保存曲线快照`
+                          : isSynthesizing
+                            ? '正在综合中，请等待综合完成后再保存曲线快照'
+                            : '冻结当前曲线快照用于叠加对比'
+                      }
                     >
                       <Camera className="w-3 h-3" />
                       <span>快照{snapshotsCount > 0 ? ` (${snapshotsCount})` : ''}</span>

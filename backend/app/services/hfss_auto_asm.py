@@ -66,6 +66,7 @@ from bridge_em.hfss_storage import (
 
 from app.services.hfss_auto_asm_eval import (
     _estimate_oof_resonance_mhz,
+    _estimate_oof_resonance_with_confidence,
     _evaluate_s2p_metrics,
     _load_and_group_adjoint_derivatives,
     _reconstruct_design_dict,
@@ -770,11 +771,15 @@ class HfssAutoAsmManager:
                                 and float(metrics["pb_rl_db"]) < 1.0
                             )
                         )
+                        oof_conf = 0.0
+                        oof_method = "none"
                         if oof_unreliable:
                             if max_s21_db > -22.0 and float(metrics.get("bw3_mhz") or 0.0) > 0.0:
                                 f_est_oof = float(metrics["f_mid_mhz"])
+                                oof_conf = 0.90
+                                oof_method = "metrics_3db_island"
                             else:
-                                f_est_oof = _estimate_oof_resonance_mhz(
+                                f_est_oof, oof_conf, oof_method = _estimate_oof_resonance_with_confidence(
                                     parsed.freq_mhz,
                                     parsed.s11,
                                     parsed.s21,
@@ -815,6 +820,8 @@ class HfssAutoAsmManager:
                             "used_dispersive_cme": bool(disp_meta["used_dispersive_cme"]),
                             "oof_rescue": bool(oof_unreliable),
                             "f_est_mhz": round(f_est_oof, 2) if f_est_oof is not None else None,
+                            "oof_confidence": round(float(oof_conf), 3) if oof_unreliable else None,
+                            "oof_method": oof_method if oof_unreliable else None,
                             "mean_qu": round(float(cme.mean_unloaded_q), 1) if cme.mean_unloaded_q else None,
                             "par_m24": par_m24,
                             "design": design_snap,
@@ -1132,15 +1139,14 @@ class HfssAutoAsmManager:
 
                         # Out-of-band frequency-centering rescue: when passband lies outside sweep or CME clamps,
                         # do NOT poison Broyden Jacobian; shift all resonator rods/screws uniformly onto f0 first.
-                        if oof_unreliable and f_est_oof is not None:
+                        # Never invent a blind -0.75*BW shift on weak/low-confidence or already-centered traces.
+                        if oof_unreliable and f_est_oof is not None and oof_conf >= 0.40:
                             df_mhz = float(f_est_oof - center_freq_mhz)
-                            blind_floor_mhz = min(15.0, 0.35 * bandwidth_mhz)
-                            if max_s21_db < -22.0 and abs(df_mhz) < blind_floor_mhz:
-                                df_mhz = -0.75 * bandwidth_mhz
+                            min_pull_mhz = max(0.5, 0.08 * bandwidth_mhz)
                             freq_scale = max(0.25, center_freq_mhz / 2400.0)
                             x_next = x_cur.copy()
                             moved = False
-                            if abs(df_mhz) >= 0.5:
+                            if abs(df_mhz) >= min_pull_mhz:
                                 if mode == "screw_tune":
                                     ds = float(np.clip(df_mhz / (90.0 * freq_scale), -1.0, 1.0))
                                     for idx_v, vs in enumerate(cur_vars_plan):

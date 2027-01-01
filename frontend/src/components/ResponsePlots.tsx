@@ -1,9 +1,14 @@
 import { Fragment, Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { EChartsOption } from 'echarts'
-import { Crosshair, MapPin, Play, Table2, Trash2, Zap } from 'lucide-react'
+import { Camera, Crosshair, MapPin, Play, Table2, Trash2, Zap } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { adaptTraceSwatchColor } from '../lib/chartTheme'
 import { evaluateMasks, mapNormalizedOmegaToMhz, mapTzToPhysicalMhz } from '../lib/rfMetrics'
+import {
+  MAX_SNAPSHOTS,
+  formatSnapshotLegendLabel,
+  formatSnapshotMetaShort,
+} from '../store/filterStore/helpers'
 import { type ActivePlotTab, useFilterStore } from '../store/useFilterStore'
 import { EChartBox } from './EChartBox'
 import { LocalSensitivityStrip } from './LocalSensitivityStrip'
@@ -138,7 +143,7 @@ function EmptySynthState({
   )
 }
 
-export function ResponsePlots() {
+export const ResponsePlots = memo(function ResponsePlots() {
   const {
     spec,
     response,
@@ -155,6 +160,7 @@ export function ResponsePlots() {
     localSensitivityLoading,
     setPlotMarkers,
     removeSnapshot,
+    clearSnapshots,
     synthesize,
     inspectLocalSensitivityAtFreq,
   } = useFilterStore(
@@ -174,6 +180,7 @@ export function ResponsePlots() {
       localSensitivityLoading: s.localSensitivityLoading,
       setPlotMarkers: s.setPlotMarkers,
       removeSnapshot: s.removeSnapshot,
+      clearSnapshots: s.clearSnapshots,
       synthesize: s.synthesize,
       inspectLocalSensitivityAtFreq: s.inspectLocalSensitivityAtFreq,
     })),
@@ -181,6 +188,7 @@ export function ResponsePlots() {
 
   const [clickDropMarker, setClickDropMarker] = useState<boolean>(true)
   const [sensitivityProbeMode, setSensitivityProbeMode] = useState<boolean>(false)
+  const [snapshotManagerOpen, setSnapshotManagerOpen] = useState<boolean>(false)
   const [markerTableOpen, setMarkerTableOpen] = useState<boolean>(() => plotMarkers.length > 0)
   const [refMarkerId, setRefMarkerId] = useState<number | null>(null)
   const prevMarkerCountRef = useRef<number>(plotMarkers.length)
@@ -326,7 +334,8 @@ export function ResponsePlots() {
   const tzMhzList = useMemo(() => mapTzToPhysicalMhz(spec, polynomials), [spec, polynomials])
 
   const sparamOption = useMemo<EChartsOption>(() => {
-    if (!response) return {}
+    // Gate expensive 401-point zip/ECharts option builds to the visible tab only
+    if (!response || coTuneSplitOpen || activeTab !== 'sparam') return {}
     const zip = (y: number[]) => response.freq_mhz.map((f, i) => [f, Number(y[i].toFixed(3))])
 
     const buildMaskArea = (m: (typeof masks)[number]) => {
@@ -579,14 +588,14 @@ export function ResponsePlots() {
         }
         series.push(
           {
-            name: `${snap.label} S11`,
+            name: `${formatSnapshotLegendLabel(snap)} S11`,
             type: 'line',
             showSymbol: false,
             data: safeZip(snap.freq_mhz, snap.s11_db),
             lineStyle: { color: snap.color, width: 1.2, type: 'dashed', opacity: 0.75 },
           },
           {
-            name: `${snap.label} S21`,
+            name: `${formatSnapshotLegendLabel(snap)} S21`,
             type: 'line',
             showSymbol: false,
             data: safeZip(snap.freq_mhz, snap.s21_db),
@@ -676,10 +685,23 @@ export function ResponsePlots() {
       },
       series,
     }
-  }, [response, masks, maskEval, snapshots, tzMhzList, markerReadouts, traceVis, spec, localSensitivity])
+  }, [
+    response,
+    masks,
+    maskEval,
+    snapshots,
+    tzMhzList,
+    markerReadouts,
+    traceVis,
+    spec,
+    localSensitivity,
+    coTuneSplitOpen,
+    activeTab,
+  ])
 
   const gdPhaseOption = useMemo<EChartsOption>(() => {
-    if (!response) return {}
+    // Gate expensive group-delay / phase zip builds to the visible tab only
+    if (!response || coTuneSplitOpen || activeTab !== 'gd_phase') return {}
     const fMin = response.freq_mhz[0] ?? 0
     const fMax = response.freq_mhz[response.freq_mhz.length - 1] ?? 0
     const visibleMarkers = markerReadouts.filter((mk) => mk.freqMhz >= fMin && mk.freqMhz <= fMax)
@@ -795,7 +817,7 @@ export function ResponsePlots() {
         },
       ],
     }
-  }, [response, markerReadouts])
+  }, [response, markerReadouts, coTuneSplitOpen, activeTab])
 
   const poleZeroOption = useMemo<EChartsOption>(() => {
     if (!polynomials) return {}
@@ -1043,28 +1065,123 @@ export function ResponsePlots() {
               </div>
             )}
 
-            {/* Snapshot quick-remove pills when hovered/present */}
+            {/* Snapshot quick-remove pills + full manager entry (all snapshots deletable) */}
             {snapshots.length > 0 && activeTab === 'sparam' && (
-              <div className="hidden @4xl:flex items-center gap-1 shrink-0">
-                {snapshots.slice(-2).map((sn) => (
-                  <span key={sn.id} className="rf-tag rf-mono">
+              <div className="flex items-center gap-1 shrink-0">
+                <div className="hidden @4xl:flex items-center gap-1">
+                  {snapshots.slice(-2).map((sn) => (
                     <span
-                      className="w-1.5 h-1.5 rounded-full"
-                      style={{ backgroundColor: adaptTraceSwatchColor(sn.color, theme) }}
-                    />
-                    {sn.label}
-                    <button
-                      type="button"
-                      onClick={() => removeSnapshot(sn.id)}
-                      className="opacity-65 hover:opacity-100 cursor-pointer"
+                      key={sn.id}
+                      className="rf-tag rf-mono"
+                      title={
+                        sn.specMeta
+                          ? `${sn.label} · ${formatSnapshotMetaShort(sn.specMeta)}`
+                          : sn.label
+                      }
                     >
-                      ×
-                    </button>
-                  </span>
-                ))}
+                      <span
+                        className="w-1.5 h-1.5 rounded-full"
+                        style={{ backgroundColor: adaptTraceSwatchColor(sn.color, theme) }}
+                      />
+                      {sn.label}
+                      <button
+                        type="button"
+                        onClick={() => removeSnapshot(sn.id)}
+                        className="opacity-65 hover:opacity-100 cursor-pointer"
+                        title={`删除快照 ${sn.label}`}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSnapshotManagerOpen((v) => !v)}
+                  className={`rf-btn sm ${snapshotManagerOpen ? 'on' : 'ghost'}`}
+                  title={`管理全部快照 (${snapshots.length}/${MAX_SNAPSHOTS})：查看 N / f0 / BW / 拓扑 / 时间戳元数据，删除任意旧快照或一键清空`}
+                  aria-expanded={snapshotManagerOpen}
+                >
+                  <Camera className="w-3 h-3" />
+                  <span>快照管理 ({snapshots.length})</span>
+                </button>
               </div>
             )}
           </div>
+          {snapshots.length > 0 && activeTab === 'sparam' && snapshotManagerOpen && (
+            <div
+              role="dialog"
+              aria-label="曲线快照管理"
+              className="absolute right-1.5 top-full mt-1 z-40 w-[360px] max-w-[calc(100%-12px)] rounded-lg p-2 space-y-1.5"
+              style={{
+                background: 'var(--s2)',
+                border: '1px solid var(--ln3)',
+                boxShadow: 'var(--shadow-lg)',
+                color: 'var(--t0)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold">
+                  全部曲线快照 ({snapshots.length}/{MAX_SNAPSHOTS})
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearSnapshots()
+                      setSnapshotManagerOpen(false)
+                    }}
+                    className="rf-btn sm danger"
+                    title="一键清空所有曲线快照与图例"
+                  >
+                    <Trash2 className="w-3 h-3" /> 清空全部
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSnapshotManagerOpen(false)}
+                    className="rf-btn sm icon ghost"
+                    aria-label="关闭快照管理"
+                    title="关闭快照管理"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+              <div className="max-h-[230px] overflow-y-auto space-y-1">
+                {snapshots.map((sn) => (
+                  <div
+                    key={sn.id}
+                    className="flex items-center gap-1.5 px-1.5 py-1 rounded text-[10.5px]"
+                    style={{ background: 'var(--s1)', border: '1px solid var(--ln)' }}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: adaptTraceSwatchColor(sn.color, theme) }}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-semibold" title={sn.label}>
+                        {sn.label}
+                      </div>
+                      <div className="truncate rf-mono text-[9.5px]" style={{ color: 'var(--t3)' }}>
+                        {sn.specMeta
+                          ? `${formatSnapshotMetaShort(sn.specMeta)} · ${new Date(sn.specMeta.createdAt).toLocaleTimeString('zh-CN', { hour12: false })}`
+                          : '旧快照（无指标元数据）'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => removeSnapshot(sn.id)}
+                      className="rf-btn sm icon ghost shrink-0"
+                      title={`删除快照 ${sn.label}`}
+                      aria-label={`删除快照 ${sn.label}`}
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1242,4 +1359,4 @@ export function ResponsePlots() {
       </div>
     </div>
   )
-}
+})

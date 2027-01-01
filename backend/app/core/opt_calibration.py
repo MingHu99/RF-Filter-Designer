@@ -388,6 +388,10 @@ def build_initial_physical_design(
     resonator_material: str | None = None,
     end_wall_clearances_mm: tuple[float, float] | None = None,
     top_diel: TopDielectricRingSpec | None = None,
+    tuning_screw_diameter_mm: float = 3.0,
+    tuning_screw_diameters_mm: tuple[float, ...] | None = None,
+    tuning_screw_depth_mm: float = 0.0,
+    tuning_screw_depths_mm: tuple[float, ...] | None = None,
 ) -> FineEmDesignVector:
     """Synthesize analytical initial 3D physical dimensions from a coupling matrix."""
     cross_pairs = _validate_em_realizable_matrix(cm)
@@ -433,53 +437,98 @@ def build_initial_physical_design(
             and eff_post_xs == "circular"
         )
         td_spec_eff = top_diel if has_top_diel else None
-        # Self-coupling M_ii shifts cavity resonance by df = -(BW/2)*M_ii => dl/l0 ~ -df/f0
+        td_t_eff = float(td_spec_eff.thickness_mm) if td_spec_eff is not None else 0.0
+        min_air_clr = 0.08 if cavity_width_mm < 5.0 else 0.12
+        screw_diams = (
+            [float(v) for v in tuning_screw_diameters_mm]
+            if (tuning_screw_diameters_mm is not None and len(tuning_screw_diameters_mm) == n)
+            else [float(tuning_screw_diameter_mm)] * n
+        )
+        screw_depths = (
+            [max(0.0, float(v)) for v in tuning_screw_depths_mm]
+            if (tuning_screw_depths_mm is not None and len(tuning_screw_depths_mm) == n)
+            else [max(0.0, float(tuning_screw_depth_mm))] * n
+        )
+        eff_hat_t_solve = (
+            float(top_hat_thickness_mm)
+            if (top_hat_thickness_mm is not None and float(top_hat_thickness_mm) > 0.0)
+            else 3.0
+        )
+        # Self-coupling M_ii shifts cavity resonance by df = -(BW/2)*M_ii
+        f_targets = [
+            max(50.0, float(center_freq_mhz) * (1.0 - 0.5 * fbw * float(m[i, i])))
+            for i in range(1, n + 1)
+        ]
+
+        def _solve_rods_at_height(cav_h_try: float) -> tuple[float, ...]:
+            solved_cache: dict[tuple[float, float, float], float] = {}
+            out_r: list[float] = []
+            for idx_r in range(n):
+                f_t = f_targets[idx_r]
+                s_d = screw_diams[idx_r]
+                s_dep = screw_depths[idx_r]
+                key = (round(f_t, 6), round(s_d, 6), round(s_dep, 6))
+                if key not in solved_cache:
+                    solved_cache[key] = solve_coaxial_rod_length_mm(
+                        f_t,
+                        outer_diameter_mm=eff_outer_mm,
+                        inner_diameter_mm=eff_rod_dia,
+                        cavity_height_mm=cav_h_try,
+                        post_cross_section=eff_post_xs,
+                        post_style=post_style,
+                        top_hat_diameter_mm=top_hat_diameter_mm,
+                        top_hat_thickness_mm=eff_hat_t_solve,
+                        hollow_bore_diameter_mm=hollow_bore_diameter_mm if post_style == "hollow_post" else None,
+                        hollow_bore_depth_mm=hollow_bore_depth_mm if post_style == "hollow_post" else None,
+                        tuning_screw_diameter_mm=s_d,
+                        tuning_screw_depth_mm=s_dep,
+                        top_diel=td_spec_eff,
+                        cavity_width_mm=cavity_width_mm,
+                    )
+                out_r.append(float(solved_cache[key]))
+            return tuple(out_r)
+
         if rod_lengths_mm is not None:
             if len(rod_lengths_mm) != n or any(not math.isfinite(v) or v <= 0.2 for v in rod_lengths_mm):
                 raise ValueError(f"rod_lengths_mm must have length {n} with values > 0.2 mm.")
             rod_lengths = tuple(float(v) for v in rod_lengths_mm)
             l0 = float(np.mean(rod_lengths))
-        else:
-            if (
-                post_style != "straight_rod"
-                or eff_post_xs == "square"
-                or cross_section == "circular"
-                or cavity_corner_radius_mm > 1e-4
-                or cavity_height_mm is not None
-                or has_top_diel
-            ):
-                try:
-                    l0 = solve_coaxial_rod_length_mm(
-                        center_freq_mhz,
-                        outer_diameter_mm=eff_outer_mm,
-                        inner_diameter_mm=eff_rod_dia,
-                        cavity_height_mm=default_cav_h,
-                        post_cross_section=eff_post_xs,
-                        post_style=post_style,
-                        top_hat_diameter_mm=top_hat_diameter_mm,
-                        top_hat_thickness_mm=(
-                            float(top_hat_thickness_mm)
-                            if (top_hat_thickness_mm is not None and float(top_hat_thickness_mm) > 0.0)
-                            else 3.0
-                        ),
-                        hollow_bore_diameter_mm=hollow_bore_diameter_mm if post_style == "hollow_post" else None,
-                        hollow_bore_depth_mm=hollow_bore_depth_mm if post_style == "hollow_post" else None,
-                        tuning_screw_depth_mm=0.0,
-                        top_diel=td_spec_eff,
-                        cavity_width_mm=cavity_width_mm,
-                    )
-                except ValueError:
-                    pass
-            rod_lengths = tuple(
-                float(l0 * (1.0 + 0.5 * fbw * float(m[i, i]))) for i in range(1, n + 1)
+            eff_cav_h = (
+                float(cavity_height_mm)
+                if cavity_height_mm is not None
+                else max(default_cav_h, max(rod_lengths) + td_t_eff + (0.25 if cavity_width_mm < 5.0 else 0.8))
             )
-        td_t_eff = float(td_spec_eff.thickness_mm) if td_spec_eff is not None else 0.0
-        min_air_clr = 0.08 if cavity_width_mm < 5.0 else 0.12
-        eff_cav_h = (
-            float(cavity_height_mm)
-            if cavity_height_mm is not None
-            else max(default_cav_h, max(rod_lengths) + td_t_eff + (0.25 if cavity_width_mm < 5.0 else 0.8))
-        )
+        elif cavity_height_mm is not None:
+            eff_cav_h = float(cavity_height_mm)
+            try:
+                rod_lengths = _solve_rods_at_height(eff_cav_h)
+            except ValueError:
+                rod_lengths = tuple(
+                    float(l0 * (1.0 + 0.5 * fbw * float(m[i, i]))) for i in range(1, n + 1)
+                )
+            l0 = float(np.mean(rod_lengths))
+        else:
+            mech_headroom = 0.25 if cavity_width_mm < 5.0 else 0.85
+            screw_clr = 0.12 if cavity_width_mm < 5.0 else 0.25
+            max_sc_need = max((sd + screw_clr for sd in screw_depths), default=0.0)
+            eff_cav_h = max(default_cav_h, td_t_eff + max(mech_headroom, max_sc_need) + 0.5)
+            try:
+                rod_lengths = _solve_rods_at_height(eff_cav_h)
+            except ValueError:
+                qtr_max_mm = 299_792.458 / (4.0 * min(f_targets))
+                eff_cav_h = round(
+                    max(eff_cav_h, qtr_max_mm + td_t_eff + max(mech_headroom, max_sc_need) + 0.25),
+                    3,
+                )
+                rod_lengths = _solve_rods_at_height(eff_cav_h)
+            for _ in range(3):
+                req_min_h = max(rod_lengths) + td_t_eff + max(mech_headroom, max_sc_need)
+                if eff_cav_h >= req_min_h - 1e-9:
+                    break
+                eff_cav_h = round(req_min_h + (0.15 if cavity_width_mm < 5.0 else 0.55), 3)
+                rod_lengths = _solve_rods_at_height(eff_cav_h)
+            l0 = float(np.mean(rod_lengths))
+
         if eff_cav_h <= max(rod_lengths) + td_t_eff + min_air_clr:
             raise ValueError(
                 f"cavity_height_mm ({eff_cav_h:.2f}) must exceed max rod length + top dielectric "

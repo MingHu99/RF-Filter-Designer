@@ -488,5 +488,27 @@ def test_item9_inline_front_walls_cutaway_hide_and_item10_bandstop_open_end_comp
     er_eff0 = 0.5 * 4.55 + 0.5 * 2.55 / math.sqrt(1.0 + 12.0 / wh0)
     l_q0 = 0.25 * (299792.458 / 2400.0) / math.sqrt(er_eff0)
     exp_dl0 = _hammerstad_open_end_delta_l(w0, 0.508, er_eff0)
-    assert bs_ms.metadata["stub_lengths_mm"][0] == pytest.approx(l_q0 - exp_dl0, abs=1e-3)
+    assert dls[0] == pytest.approx(exp_dl0, abs=1e-3)
+    assert bs_ms.metadata["microstrip_stub_saturated"] is True
+    assert bs_ms.metadata["stub_lengths_mm"][0] > l_q0 - exp_dl0
     assert SimpleNamespace(**bs_ms.metadata).style == "microstrip_stub"
+
+    # Unsaturated wideband direct-shunt stub retains exact quarter-wave length minus Hammerstad Delta_L
+    bs_ms_wide = build_bandstop_model(
+        Bandstop3DParams(
+            order=3,
+            style="microstrip_stub",
+            center_freq_mhz=2400.0,
+            stopband_bw_mhz=1250.0,
+            prototype_g_values=(1.5963, 1.0967, 1.5963),
+            substrate_er=3.55,
+            substrate_height_mm=0.508,
+        )
+    )
+    w0_w = bs_ms_wide.metadata["stub_widths_mm"][0]
+    wh0_w = w0_w / 0.508
+    er_eff0_w = 0.5 * 4.55 + 0.5 * 2.55 / math.sqrt(1.0 + 12.0 / wh0_w)
+    l_q0_w = 0.25 * (299792.458 / 2400.0) / math.sqrt(er_eff0_w)
+    exp_dl0_w = _hammerstad_open_end_delta_l(w0_w, 0.508, er_eff0_w)
+    assert bs_ms_wide.metadata["microstrip_stub_saturated"] is False
+    assert bs_ms_wide.metadata["stub_lengths_mm"][0] == pytest.approx(l_q0_w - exp_dl0_w, abs=1e-3)

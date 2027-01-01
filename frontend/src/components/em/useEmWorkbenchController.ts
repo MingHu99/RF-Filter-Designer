@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { computeMaxSafeScrewDepth, isMirrorSymmetricMatrix } from '../../lib/cavityTelemetry'
 import { computeCoaxialDfmLint } from '../../lib/dfm/coaxialDfmLint'
+import { computeCavityPreviewSignature } from '../../lib/emPreviewSignature'
 import {
   resolveEffectiveTopDielectricDims,
   serializeTopDielectricPayload,
@@ -701,12 +702,55 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
   const refresh3DPreviewRef = useRef(refresh3DPreview)
   refresh3DPreviewRef.current = refresh3DPreview
 
-  // Auto-generate & live-sync full 3D assembly whenever cavityConfig / matrix / order / ASM design changes
-  const cavityLiveSig = JSON.stringify(cavityConfig)
+  const isActiveVisibleRef = useRef(isActiveVisible)
+  isActiveVisibleRef.current = isActiveVisible
+
+  const cancelLive3DRefresh = useCallback(() => {
+    if (tuneDebounceRef.current !== null) {
+      window.clearTimeout(tuneDebounceRef.current)
+      tuneDebounceRef.current = null
+    }
+  }, [])
+
+  // Single deduplicated trailing scheduler shared by config-driven auto refresh AND
+  // interactive live-tuning handlers: iris width edits touch both stores and now produce
+  // exactly one `/geometry/preview` request instead of two flickering rebuilds.
+  const scheduleLive3DRefresh = useCallback(
+    (opts?: { delayMs?: number; requireVisible?: boolean; silent?: boolean }) => {
+      if (opts?.requireVisible && !isActiveVisibleRef.current) return
+      cancelLive3DRefresh()
+      const delayMs = opts?.delayMs ?? 220
+      const silent = opts?.silent ?? true
+      tuneDebounceRef.current = window.setTimeout(() => {
+        tuneDebounceRef.current = null
+        if (opts?.requireVisible && !isActiveVisibleRef.current) return
+        const st = useFilterStore.getState()
+        const latestFp = computeDesignFingerprint(st.spec, st.activeMatrix)
+        const latestSm = isOriginSigFresh(st.emSmDataOriginSig, latestFp)
+          ? (st.emSmData as SpaceMappingData | null)
+          : null
+        void refresh3DPreviewRef.current(
+          st.cavityConfig.filterKind === 'coaxial_cavity' ? latestSm?.final_design : undefined,
+          { silent },
+        )
+      }, delayMs)
+    },
+    [cancelLive3DRefresh],
+  )
+
+  // Auto-generate & live-sync full 3D assembly whenever cavityConfig / matrix / order / ASM design changes.
+  // Screw-depth-only cavity fields are excluded so client-side syncLiveScrewTranslations handles them at 60fps.
+  const cavityPreviewSig = useMemo(
+    () => computeCavityPreviewSignature(cavityConfig),
+    [cavityConfig],
+  )
   useEffect(() => {
     if (!isActiveVisible) return
     const isSteppedLpf = isPlanarLpfKind(filterKind)
-    if (!refMatrix && !isSteppedLpf) return
+    if (!refMatrix && !isSteppedLpf) {
+      cancelLive3DRefresh()
+      return
+    }
     const expectedOrder = isSteppedLpf
       ? Math.max(2, Math.min(16, spec.order))
       : refMatrix
@@ -719,21 +763,14 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
       cachedScene.filter_kind === filterKind &&
       cachedScene.order === expectedOrder
     ) {
+      cancelLive3DRefresh()
       return
     }
-    const timer = window.setTimeout(() => {
-      const latestState = useFilterStore.getState()
-      const latestFp = computeDesignFingerprint(latestState.spec, latestState.activeMatrix)
-      const latestSm = isOriginSigFresh(latestState.emSmDataOriginSig, latestFp)
-        ? (latestState.emSmData as SpaceMappingData | null)
-        : null
-      const latestDesign = latestSm?.final_design
-      void refresh3DPreviewRef.current(
-        filterKind === 'coaxial_cavity' ? latestDesign : undefined,
-        { silent: Boolean(cachedScene) },
-      )
-    }, cachedScene ? 220 : 20)
-    return () => window.clearTimeout(timer)
+    scheduleLive3DRefresh({
+      delayMs: cachedScene ? 220 : 20,
+      requireVisible: true,
+      silent: Boolean(cachedScene),
+    })
   }, [
     isActiveVisible,
     filterKind,
@@ -743,10 +780,12 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     spec.bandwidth_mhz,
     spec.return_loss_db,
     spec.filter_type,
-    cavityLiveSig,
+    cavityPreviewSig,
     smData?.final_design,
     planarAsmConverged?.updatedAt,
     projectImportNonce,
+    scheduleLive3DRefresh,
+    cancelLive3DRefresh,
   ])
 
   // Debounced live 3D refresh when adjusting tuning screws / dimensions inside Tab ③ or Co-Tune Split
@@ -789,22 +828,6 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
     }
     setPerCrossWidths(v)
   }
-
-  const scheduleLive3DRefresh = useCallback(() => {
-    if (tuneDebounceRef.current !== null) window.clearTimeout(tuneDebounceRef.current)
-    tuneDebounceRef.current = window.setTimeout(() => {
-      tuneDebounceRef.current = null
-      const st = useFilterStore.getState()
-      const latestFp = computeDesignFingerprint(st.spec, st.activeMatrix)
-      const latestSm = isOriginSigFresh(st.emSmDataOriginSig, latestFp)
-        ? (st.emSmData as SpaceMappingData | null)
-        : null
-      void refresh3DPreviewRef.current(
-        st.cavityConfig.filterKind === 'coaxial_cavity' ? latestSm?.final_design : undefined,
-        { silent: true },
-      )
-    }, 220)
-  }, [])
 
   const liveTuneState = useMemo<LiveTuneState | null>(() => {
     if (filterKind !== 'coaxial_cavity' || !refMatrix) return null
@@ -879,7 +902,6 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
       }
     }
     setPerScrewDepths(next)
-    scheduleLive3DRefresh()
   }
 
   const nudgeAllScrews = (delta: number) => {
@@ -888,7 +910,6 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
       Number(Math.max(0.0, Math.min(liveTuneState.maxScrewDepths[i] ?? 2.0, v + delta)).toFixed(3)),
     )
     setPerScrewDepths(next)
-    scheduleLive3DRefresh()
   }
 
   const updateRodLengthLive = (idx: number, rawVal: number) => {
@@ -1000,7 +1021,6 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
       if (Number.isFinite(next[i])) nextMap[`${mp.i}-${mp.j}`] = next[i]
     })
     setCavityConfig({ irisScrewDepthsByPair: nextMap }, { preserveEmState: true })
-    scheduleLive3DRefresh()
   }
 
   const applyPresetIrisScrewsLive = (presetVal: number) => {
@@ -1021,7 +1041,6 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
       { irisCouplingScrewDepthMm: val, irisScrewDepthsByPair: nextMap },
       { preserveEmState: true },
     )
-    scheduleLive3DRefresh()
   }
 
   const updateCrossPenLive = (pairKey: string, rawVal: number) => {
@@ -1087,10 +1106,7 @@ export function useEmWorkbenchController(isActiveVisible: boolean) {
         { preserveEmState: true },
       )
     }
-    if (tuneDebounceRef.current !== null) {
-      window.clearTimeout(tuneDebounceRef.current)
-      tuneDebounceRef.current = null
-    }
+    cancelLive3DRefresh()
     void refresh3DPreviewRef.current(
       filterKind === 'coaxial_cavity' ? smData?.final_design : undefined,
       {

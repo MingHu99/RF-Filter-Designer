@@ -730,6 +730,9 @@
   border: 1px solid;
   font-size: 11.5px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 .rf-banner.ok {
   border-color: var(--ok-l);
@@ -1210,4 +1213,3 @@ html[data-theme="light"] input[type="range"]::-webkit-slider-thumb {
   background: var(--ac-s);
 }
 }
-

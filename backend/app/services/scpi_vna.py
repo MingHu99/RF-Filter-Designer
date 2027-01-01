@@ -134,6 +134,8 @@ class TcpSocketScpiVna:
         self._timeout_s = max(0.2, min(30.0, float(timeout_s)))
         self._sock: socket.socket | None = None
         self._rx_buf = bytearray()
+        self._sweep_cfg: tuple[float, float, int] | None = None
+        self._init_traces_enabled = bool(init_traces)
         self.idn: str = ""
         self.dialect: VnaDialect = detect_vna_dialect("", preferred_vendor=vendor_dialect)
         try:
@@ -223,13 +225,19 @@ class TcpSocketScpiVna:
         self.close()
 
     def write(self, command: str) -> None:
-        if self._sock is None:
+        sock = self._sock
+        if sock is None:
             raise RuntimeError("TCP SCPI socket is closed.")
         payload = (command.strip() + "\n").encode("ascii", errors="strict")
-        self._sock.sendall(payload)
+        try:
+            sock.sendall(payload)
+        except OSError:
+            self.close()
+            raise
 
     def _read_line(self) -> str:
-        if self._sock is None:
+        sock = self._sock
+        if sock is None:
             raise RuntimeError("TCP SCPI socket is closed.")
         deadline = time.monotonic() + self._timeout_s
         try:
@@ -248,8 +256,15 @@ class TcpSocketScpiVna:
                     raise TimeoutError(
                         f"SCPI TCP response timed out after {self._timeout_s:.1f}s from {self.host}:{self.port}."
                     )
-                self._sock.settimeout(remaining)
-                chunk = self._sock.recv(65536)
+                sock.settimeout(remaining)
+                try:
+                    chunk = sock.recv(65536)
+                except TimeoutError:
+                    raise
+                except OSError as exc:
+                    raise ConnectionError(
+                        f"SCPI TCP connection to {self.host}:{self.port} lost: {exc}"
+                    ) from exc
                 if not chunk:
                     if self._rx_buf:
                         raw = bytes(self._rx_buf)
@@ -257,6 +272,10 @@ class TcpSocketScpiVna:
                         return raw.decode("ascii", errors="replace").strip("\r\n ")
                     raise ConnectionError(f"SCPI peer {self.host}:{self.port} closed connection.")
                 self._rx_buf.extend(chunk)
+        except (TimeoutError, ConnectionError):
+            # Always discard the tainted socket/buffer so a late reply cannot desync retries.
+            self.close()
+            raise
         finally:
             if self._sock is not None:
                 try:
@@ -265,11 +284,11 @@ class TcpSocketScpiVna:
                     pass
 
     def query(self, command: str) -> str:
-        self.write(command)
         try:
+            self.write(command)
             return self._read_line()
-        except TimeoutError:
-            # Close tainted stream on timeout so a late reply cannot desync subsequent queries
+        except (TimeoutError, ConnectionError, OSError):
+            # Close tainted stream on timeout/disconnect so subsequent calls cannot desync
             self.close()
             raise
 
@@ -286,10 +305,10 @@ class TcpSocketScpiVna:
                 return True
             if ans in ("0", "OFF", "FALSE"):
                 return False
-        except TimeoutError:
-            # Reconnect cleanly so subsequent sweep capture uses a synchronized TCP stream
+        except (TimeoutError, ConnectionError, OSError):
+            # Reconnect cleanly and re-apply traces/sweep so subsequent capture uses sync stream
             try:
-                self._connect()
+                self._reconnect_and_reapply()
             except Exception:  # noqa: BLE001
                 pass
             return None
@@ -302,6 +321,7 @@ class TcpSocketScpiVna:
             raise ValueError(
                 "Invalid VNA sweep bounds: require 0 < f_start < f_stop and num_points >= 2."
             )
+        self._sweep_cfg = (float(f_start_mhz), float(f_stop_mhz), int(num_points))
         d = self.dialect
         self.write(d.cmd_start_hz.format(f_hz=float(f_start_mhz) * 1e6))
         self.write(d.cmd_stop_hz.format(f_hz=float(f_stop_mhz) * 1e6))
@@ -311,7 +331,23 @@ class TcpSocketScpiVna:
         raw = self.query(cmd)
         return _parse_ascii_floats(raw)
 
-    def capture_sweep(self) -> VnaSweepFrame:
+    def _reconnect_and_reapply(self) -> None:
+        """Close the bad socket, reconnect and replay trace init + sweep config."""
+        self.close()
+        self._connect()
+        try:
+            self._init_traces()
+            if self._sweep_cfg is not None:
+                self.configure_sweep(*self._sweep_cfg)
+        except Exception:
+            self.close()
+            raise
+
+    def reconnect(self) -> None:
+        """Public safe reconnect helper used by CAT session-level retry logic."""
+        self._reconnect_and_reapply()
+
+    def _capture_sweep_once(self) -> VnaSweepFrame:
         d = self.dialect
         if "?" in d.cmd_trigger:
             self.query(d.cmd_trigger)
@@ -355,6 +391,28 @@ class TcpSocketScpiVna:
             s22=s22,
             timestamp=time.time(),
         )
+
+    def capture_sweep(self) -> VnaSweepFrame:
+        """Capture a sweep, retrying exactly once after a safe reconnect on network/timeout errors."""
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                if self._sock is None:
+                    raise ConnectionError("TCP SCPI socket is closed.")
+                return self._capture_sweep_once()
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                last_exc = exc
+                self.close()
+                if attempt == 0:
+                    try:
+                        self._reconnect_and_reapply()
+                    except Exception as re_exc:  # noqa: BLE001
+                        self.close()
+                        raise ConnectionError(
+                            f"SCPI VNA {self.host}:{self.port} 断开后自动重连失败: {re_exc}"
+                        ) from exc
+        assert last_exc is not None
+        raise last_exc
 
 
 def probe_scpi_vna(

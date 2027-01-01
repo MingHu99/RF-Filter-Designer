@@ -18,10 +18,12 @@ import {
   DEFAULT_SPEC_MODE_BY_STAGE,
   EMPTY_DISMISSED_STALE_STAGES,
   EMPTY_STALE_STAGES,
+  MAX_SNAPSHOTS,
   createCatSessionBadge,
   createSnapshotCurve,
   computeDesignFingerprint,
   currentExportMatrix,
+  formatSnapshotMetaShort,
   isOriginSigFresh,
 } from './helpers'
 import {
@@ -232,6 +234,7 @@ export function createWorkbenchProjectSlice(
   | 'setReliabilitySubMode'
   | 'addSnapshot'
   | 'removeSnapshot'
+  | 'clearSnapshots'
   | 'exportTouchstone'
   | 'setCatSessionData'
   | 'setCmeState'
@@ -604,15 +607,49 @@ export function createWorkbenchProjectSlice(
     setReliabilitySubMode: (mode) => set({ reliabilitySubMode: mode }),
 
     addSnapshot: (label) => {
-      const { response, snapshots, spec } = get()
-      if (!response) return
+      const { response, snapshots, spec, isSynthesizing, staleStages, notify } = get()
+      if (isSynthesizing) {
+        notify(
+          'warning',
+          '正在综合中，暂不能保存曲线快照',
+          '请等待综合完成并确认曲线为当前设计结果后再打快照',
+        )
+        return
+      }
+      if (staleStages.synth) {
+        notify(
+          'warning',
+          '当前综合结果已过期，无法保存曲线快照',
+          `${staleStages.synth}；请先重新综合生成最新曲线`,
+        )
+        return
+      }
+      if (!response) {
+        notify('info', '尚无可快照的频响曲线', '请先运行综合生成 S11/S21 曲线')
+        return
+      }
+      if (snapshots.length >= MAX_SNAPSHOTS) {
+        notify(
+          'warning',
+          `快照已达上限 (${MAX_SNAPSHOTS})`,
+          '请在「快照管理」中删除旧快照或一键清空后再保存新快照',
+        )
+        return
+      }
       const idx = snapshots.length
-      const snap = createSnapshotCurve(response, spec.name, idx, label)
+      const snap = createSnapshotCurve(response, spec, idx, label)
       set({ snapshots: [...snapshots, snap] })
+      notify(
+        'success',
+        `已保存曲线快照: ${snap.label}`,
+        snap.specMeta ? formatSnapshotMetaShort(snap.specMeta) : undefined,
+      )
     },
 
     removeSnapshot: (id) =>
       set((s) => ({ snapshots: s.snapshots.filter((sn) => sn.id !== id) })),
+
+    clearSnapshots: () => set({ snapshots: [] }),
 
     exportTouchstone: async () => {
       const state = get()

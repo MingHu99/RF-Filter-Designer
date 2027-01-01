@@ -13,8 +13,13 @@ from typing import Any
 import numpy as np
 
 from app.core.coax_loading import TopDielectricRingSpec, recommend_top_dielectric_ring_dims
+from app.core.dimension_coax_solver import effective_square_cavity_bore_mm, solve_coaxial_rod_length_mm
 from app.core.dimension_waveguide import synthesize_circular_waveguide_filter
-from app.core.dr_bandstop_synth import synthesize_bandstop_notch_filter, synthesize_dr_filter
+from app.core.dr_bandstop_synth import (
+    compute_microstrip_bandstop_stub_diagnostics,
+    synthesize_bandstop_notch_filter,
+    synthesize_dr_filter,
+)
 from app.core.matrix import CouplingMatrix
 from app.core.opt import build_initial_physical_design
 from app.core.planar_synth import synthesize_microstrip_filter
@@ -328,7 +333,23 @@ def resolve_geometry_payload(req: Geometry3DRequest) -> dict[str, Any]:
             material=req.housing_material,
         )
         payload["order"] = int(cwg_res["order"])
-        payload["radius_mm"] = float(req.radius_mm if req.radius_mm is not None else cwg_res["radius_mm"])
+        payload["radius_mm"] = float(cwg_res["radius_mm"])
+        payload["cutoff_te11_mhz"] = float(cwg_res["cutoff_te11_mhz"])
+        if req.radius_mm is not None:
+            payload["requested_radius_mm"] = float(req.radius_mm)
+        cwg_auto_corr = bool(cwg_res.get("radius_auto_corrected", False))
+        cwg_warnings = [str(w) for w in (cwg_res.get("warnings") or []) if str(w).strip()]
+        payload["radius_auto_corrected"] = cwg_auto_corr
+        payload["warnings"] = cwg_warnings
+        if cwg_res.get("radius_correction_warning"):
+            payload["radius_correction_warning"] = str(cwg_res["radius_correction_warning"])
+        payload["metadata"] = {
+            "requested_radius_mm": float(req.radius_mm) if req.radius_mm is not None else None,
+            "effective_radius_mm": float(cwg_res["radius_mm"]),
+            "radius_auto_corrected": cwg_auto_corr,
+            "cutoff_te11_mhz": float(cwg_res["cutoff_te11_mhz"]),
+            "warnings": list(cwg_warnings),
+        }
         payload["cavity_lengths_mm"] = (
             [float(v) for v in req.cavity_lengths_mm]
             if req.cavity_lengths_mm
@@ -361,18 +382,39 @@ def resolve_geometry_payload(req: Geometry3DRequest) -> dict[str, Any]:
             center_freq_mhz=req.center_freq_mhz,
             stopband_bw_mhz=sb_bw,
             passband_rl_db=req.return_loss_db,
+            z0_ohm=req.z0_ohm,
+        )
+        g_vals_eff = (
+            [float(v) for v in req.prototype_g_values]
+            if req.prototype_g_values
+            else [float(v) for v in bs_res["prototype_g_values"]]
+        )
+        stub_diag = (
+            compute_microstrip_bandstop_stub_diagnostics(
+                center_freq_mhz=req.center_freq_mhz,
+                stopband_bw_mhz=sb_bw,
+                prototype_g_values=g_vals_eff,
+                z0_ohm=req.z0_ohm,
+            )
+            if req.prototype_g_values
+            else bs_res
         )
         payload["order"] = int(bs_res["order"])
         payload["style"] = req.implementation_style
         payload["implementation_style"] = req.implementation_style
         payload["center_freq_mhz"] = float(req.center_freq_mhz)
         payload["stopband_bw_mhz"] = sb_bw
-        payload["prototype_g_values"] = (
-            [float(v) for v in req.prototype_g_values]
-            if req.prototype_g_values
-            else [float(v) for v in bs_res["prototype_g_values"]]
-        )
+        payload["prototype_g_values"] = g_vals_eff
         payload["housing_material"] = req.housing_material
+        payload["target_stub_impedances_ohm"] = list(stub_diag["target_stub_impedances_ohm"])
+        payload["clamped_stub_impedances_ohm"] = list(stub_diag["clamped_stub_impedances_ohm"])
+        payload["microstrip_stub_saturated"] = bool(stub_diag["microstrip_stub_saturated"])
+        payload["impedance_saturated"] = bool(stub_diag["impedance_saturated"])
+        payload["saturated_stub_indices"] = list(stub_diag["saturated_stub_indices"])
+        payload["min_realizable_direct_stub_bw_mhz"] = float(stub_diag["min_realizable_direct_stub_bw_mhz"])
+        payload["warnings"] = (
+            list(stub_diag["warnings"]) if req.implementation_style == "microstrip_stub" else []
+        )
         return payload
 
     if req.filter_kind == "dielectric_resonator":
@@ -384,32 +426,15 @@ def resolve_geometry_payload(req: Geometry3DRequest) -> dict[str, Any]:
                 return_loss_db=req.return_loss_db,
                 topology="inline",
             ).matrix
-        try:
-            dr_res = synthesize_dr_filter(
-                cm_dr,
-                center_freq_mhz=req.center_freq_mhz,
-                bandwidth_mhz=req.bandwidth_mhz,
-                ceramic_preset=req.ceramic_preset,
-                er=req.ceramic_er,
-                aspect_ratio_h_over_d=req.aspect_ratio_h_over_d,
-                shield_ratio=req.shield_ratio,
-            )
-        except ValueError:
-            # Fallback to inline prototype when an arbitrary matrix topology is not directly DR-foldable
-            cm_fallback = synthesize_coupling_matrix(
-                order=cm_dr.order,
-                return_loss_db=req.return_loss_db,
-                topology="inline",
-            ).matrix
-            dr_res = synthesize_dr_filter(
-                cm_fallback,
-                center_freq_mhz=req.center_freq_mhz,
-                bandwidth_mhz=req.bandwidth_mhz,
-                ceramic_preset=req.ceramic_preset,
-                er=req.ceramic_er,
-                aspect_ratio_h_over_d=req.aspect_ratio_h_over_d,
-                shield_ratio=req.shield_ratio,
-            )
+        dr_res = synthesize_dr_filter(
+            cm_dr,
+            center_freq_mhz=req.center_freq_mhz,
+            bandwidth_mhz=req.bandwidth_mhz,
+            ceramic_preset=req.ceramic_preset,
+            er=req.ceramic_er,
+            aspect_ratio_h_over_d=req.aspect_ratio_h_over_d,
+            shield_ratio=req.shield_ratio,
+        )
         payload["order"] = int(dr_res["order"])
         payload["puck_diameter_mm"] = float(
             req.puck_diameter_mm if req.puck_diameter_mm is not None else dr_res["puck_diameter_mm"]
@@ -825,6 +850,19 @@ def resolve_geometry_payload(req: Geometry3DRequest) -> dict[str, Any]:
                 else "iris_septum"
             )
         )
+        top_diel_spec = (
+            TopDielectricRingSpec(
+                enabled=True,
+                preset=req.top_diel_preset,
+                er=req.top_diel_er,
+                tan_d=req.top_diel_tan_d,
+                outer_diameter_mm=req.top_diel_od_mm,
+                inner_diameter_mm=req.top_diel_id_mm,
+                thickness_mm=req.top_diel_thickness_mm,
+            )
+            if req.top_diel_enabled
+            else None
+        )
         init = build_initial_physical_design(
             cm,
             center_freq_mhz=req.center_freq_mhz,
@@ -840,21 +878,33 @@ def resolve_geometry_payload(req: Geometry3DRequest) -> dict[str, Any]:
             tap_heights_mm=tuple(req.tap_heights_mm) if req.tap_heights_mm is not None else None,
             channel_mode=eff_ch_mode,
             post_spacings_mm=tuple(req.post_spacings_mm) if req.post_spacings_mm is not None else None,
+            cross_section=req.cross_section,
+            cavity_corner_radius_mm=float(req.cavity_corner_radius_mm),
             post_cross_section=req.post_cross_section,
             post_style=req.post_style,
             top_hat_diameter_mm=req.top_hat_diameter_mm,
             top_hat_thickness_mm=float(req.top_hat_thickness_mm),
-            top_diel=(
-                TopDielectricRingSpec(
-                    enabled=True,
-                    preset=req.top_diel_preset,
-                    er=req.top_diel_er,
-                    tan_d=req.top_diel_tan_d,
-                    outer_diameter_mm=req.top_diel_od_mm,
-                    inner_diameter_mm=req.top_diel_id_mm,
-                    thickness_mm=req.top_diel_thickness_mm,
-                )
-                if req.top_diel_enabled
+            hollow_bore_diameter_mm=req.hollow_bore_diameter_mm,
+            hollow_bore_depth_mm=req.hollow_bore_depth_mm,
+            housing_material=req.housing_material,
+            resonator_material=req.resonator_material,
+            end_wall_clearances_mm=(
+                (float(req.end_wall_clearances_mm[0]), float(req.end_wall_clearances_mm[1]))
+                if req.end_wall_clearances_mm is not None and len(req.end_wall_clearances_mm) == 2
+                else None
+            ),
+            top_diel=top_diel_spec,
+            tuning_screw_diameter_mm=(
+                float(req.tuning_screw_diameter_mm) if req.tuning_screw_diameter_mm is not None else 3.0
+            ),
+            tuning_screw_diameters_mm=(
+                tuple(float(v) for v in req.tuning_screw_diameters_mm)
+                if req.tuning_screw_diameters_mm is not None
+                else None
+            ),
+            tuning_screw_depths_mm=(
+                tuple(float(v) for v in req.tuning_screw_depths_mm)
+                if req.tuning_screw_depths_mm is not None
                 else None
             ),
         )
@@ -975,7 +1025,7 @@ def resolve_geometry_payload(req: Geometry3DRequest) -> dict[str, Any]:
                 if norm_pens:
                     payload["cross_probe_pens_mm"] = norm_pens
             if req.tuning_screw_depths_mm is not None:
-                payload["tuning_screw_depths_mm"] = req.tuning_screw_depths_mm
+                payload["tuning_screw_depths_mm"] = [float(v) for v in req.tuning_screw_depths_mm]
             else:
                 min_sc = 0.0 if payload["cavity_height_mm"] < 4.0 else 0.5
                 max_screw = [
@@ -996,6 +1046,67 @@ def resolve_geometry_payload(req: Geometry3DRequest) -> dict[str, Any]:
                     tuning_screw_diameter_mm=float(payload.get("tuning_screw_diameter_mm", 3.0)),
                     tuning_screw_diameters_mm=payload.get("tuning_screw_diameters_mm"),
                 )
+                # Re-invert rod_lengths_mm against the final cavity_height_mm, outer cross-section,
+                # rod_diameter_mm, and actual synthesized tuning_screw_depths_mm for exact resonance self-consistency.
+                if req.rod_lengths_mm is None and any(float(sd) > 1e-6 for sd in payload["tuning_screw_depths_mm"]):
+                    eff_outer_res = effective_square_cavity_bore_mm(
+                        float(payload["cavity_width_mm"]),
+                        req.cross_section,
+                        float(req.cavity_corner_radius_mm),
+                    )
+                    eff_post_xs_res = "square" if req.post_style == "t_shaped_sir" else req.post_cross_section
+                    td_eff_res = (
+                        top_diel_spec
+                        if (
+                            top_diel_spec is not None
+                            and req.post_style == "straight_rod"
+                            and eff_post_xs_res == "circular"
+                        )
+                        else None
+                    )
+                    fbw_res = float(req.bandwidth_mhz) / max(1.0, float(req.center_freq_mhz))
+                    s_diams_res = (
+                        [float(v) for v in payload["tuning_screw_diameters_mm"]]
+                        if payload.get("tuning_screw_diameters_mm") and len(payload["tuning_screw_diameters_mm"]) == cm.order
+                        else [float(payload.get("tuning_screw_diameter_mm", 3.0))] * cm.order
+                    )
+                    hat_t_res = float(req.top_hat_thickness_mm) if float(req.top_hat_thickness_mm) > 0.0 else 3.0
+                    recalibrated_rods: list[float] = []
+                    recal_cache: dict[tuple[float, float, float], float] = {}
+                    try:
+                        for idx_r in range(cm.order):
+                            f_t_r = max(
+                                50.0,
+                                float(req.center_freq_mhz) * (1.0 - 0.5 * fbw_res * float(cm.matrix[idx_r + 1, idx_r + 1])),
+                            )
+                            sd_r = float(payload["tuning_screw_depths_mm"][idx_r])
+                            s_diam_r = s_diams_res[idx_r]
+                            r_key = (round(f_t_r, 6), round(s_diam_r, 6), round(sd_r, 6))
+                            if r_key not in recal_cache:
+                                recal_cache[r_key] = solve_coaxial_rod_length_mm(
+                                    f_t_r,
+                                    outer_diameter_mm=eff_outer_res,
+                                    inner_diameter_mm=float(payload["rod_diameter_mm"]),
+                                    cavity_height_mm=float(payload["cavity_height_mm"]),
+                                    post_cross_section=eff_post_xs_res,
+                                    post_style=req.post_style,
+                                    top_hat_diameter_mm=req.top_hat_diameter_mm,
+                                    top_hat_thickness_mm=hat_t_res,
+                                    hollow_bore_diameter_mm=(
+                                        req.hollow_bore_diameter_mm if req.post_style == "hollow_post" else None
+                                    ),
+                                    hollow_bore_depth_mm=(
+                                        req.hollow_bore_depth_mm if req.post_style == "hollow_post" else None
+                                    ),
+                                    tuning_screw_diameter_mm=s_diam_r,
+                                    tuning_screw_depth_mm=sd_r,
+                                    top_diel=td_eff_res,
+                                    cavity_width_mm=float(payload["cavity_width_mm"]),
+                                )
+                            recalibrated_rods.append(float(recal_cache[r_key]))
+                        payload["rod_lengths_mm"] = recalibrated_rods
+                    except ValueError:
+                        pass
         else:
             payload["feed_width_mm"] = req.feed_width_mm or init.strip_width_mm
             payload["strip_widths_mm"] = req.strip_widths_mm or [init.strip_width_mm] * cm.order

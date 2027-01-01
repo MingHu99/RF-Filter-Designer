@@ -51,15 +51,15 @@ function formatTopologyLabel(topology: string): string {
  * spans instead of the entire 1,200-line SpecPanel sidebar.
  */
 const SpecMaskRowBadge = memo(function SpecMaskRowBadge({ maskId }: { maskId: string }) {
-  const { response, mask } = useFilterStore(
+  const { response, masks } = useFilterStore(
     useShallow((s) => ({
       response: s.response,
-      mask: s.masks.find((m) => m.id === maskId) ?? null,
+      masks: s.masks,
     })),
   )
   const ev = useMemo(
-    () => (mask ? evaluateMasks(response, [mask])?.perMask[maskId] : undefined),
-    [response, mask, maskId],
+    () => evaluateMasks(response, masks)?.perMask[maskId],
+    [response, masks, maskId],
   )
   const status = ev?.status ?? 'pass'
   const marginText =
@@ -488,18 +488,18 @@ export const SpecPanel = memo(function SpecPanel({
   const panelBody = (
     <>
       {/* 30px V4 Panel Header (.rf-pnh) */}
-      <div className="rf-pnh gap-1">
+      <div className="rf-pnh gap-1 min-w-0 max-w-full overflow-hidden">
         <b className="shrink-0">设计指标</b>
         {topologyMismatch && topoFallbackIsMismatch ? (
           <span
-            className="rf-tag shrink-0 warn"
+            className="rf-tag shrink-0 warn max-w-[110px] overflow-hidden text-ellipsis"
             title={`${topoFallbackMessage ?? ''}${
               topologyMismatch.warnings.length > 0
                 ? ` · ${topologyMismatch.warnings.join('；')}`
                 : ''
             }`}
           >
-            ⚠ {formatTopologyLabel(topoFallbackRequested)}→{formatTopologyLabel(topoFallbackRealized)} 回退
+            ⚠ 拓扑回退
           </span>
         ) : topologyMismatch ? (
           <span className="rf-tag shrink-0 warn" title={topoFallbackMessage ?? ''}>
@@ -535,7 +535,7 @@ export const SpecPanel = memo(function SpecPanel({
             }
           >
             <RefreshCw className={`w-2.5 h-2.5 ${isSynthesizing ? 'animate-spin' : ''}`} />
-            <span>{isSynthesizing ? '综合中...' : '重新综合 (Ctrl+↵)'}</span>
+            <span>{isSynthesizing ? '综合中…' : '重新综合'}</span>
           </button>
         )}
         {specCollapsed ? (
@@ -571,78 +571,84 @@ export const SpecPanel = memo(function SpecPanel({
 
       {/* Prominent topology fallback / target-not-met alert: never show a green "synthesized" badge on fallback */}
       {topologyMismatch && topoFallbackMessage && (
-        <div
-          role="alert"
-          className="shrink-0 px-2 py-1.5 space-y-1 text-[10.5px]"
-          style={{
-            borderBottom: '1px solid var(--wa-l)',
-            background: 'var(--wa-s)',
-            color: 'var(--wa-tx)',
-          }}
-        >
-          <div className="flex items-start gap-1.5">
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--wa)' }} />
-            <div className="flex-1 min-w-0 space-y-0.5">
-              <div className="font-semibold break-words">{topoFallbackMessage}</div>
-              {typeof topologyMismatch.maxSError === 'number' && (
-                <div className="rf-mono text-[10px]" style={{ color: 'var(--t2)' }}>
-                  max |ΔS| = {topologyMismatch.maxSError.toExponential(2)}
-                </div>
-              )}
-              {topologyMismatch.warnings.length > 0 && (
-                <div className="space-y-0.5" style={{ color: 'var(--t1)' }}>
-                  {topologyMismatch.warnings.map((w, idx) => (
-                    <div key={idx} className="break-words">
-                      ⚠ {w}
-                    </div>
-                  ))}
-                </div>
-              )}
-              {diagnostics && diagnostics.warnings.length > 0 && topologyMismatch.warnings.length === 0 && (
-                <div className="space-y-0.5" style={{ color: 'var(--t1)' }}>
-                  {diagnostics.warnings.map((w, idx) => (
-                    <div key={`diag-${idx}`} className="break-words">
-                      ⚠ {w}
-                    </div>
-                  ))}
-                </div>
-              )}
+        <div className="shrink-0 px-2 py-1.5">
+          <div
+            role="alert"
+            className="rf-banner warn flex flex-col flex-nowrap items-stretch gap-1.5 w-full min-w-0 max-w-full overflow-hidden text-[10.5px]"
+          >
+            <div className="flex items-start gap-1.5 w-full min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <div className="flex-1 min-w-0 space-y-0.5">
+                <span className="font-semibold block min-w-0 flex-1 break-words whitespace-normal leading-relaxed">
+                  {topoFallbackMessage}
+                </span>
+                {typeof topologyMismatch.maxSError === 'number' && (
+                  <div className="rf-mono text-[10px] break-words" style={{ color: 'var(--t2)' }}>
+                    max |ΔS| = {topologyMismatch.maxSError.toExponential(2)}
+                  </div>
+                )}
+                {topologyMismatch.warnings.length > 0 && (
+                  <div className="space-y-0.5 min-w-0" style={{ color: 'var(--t1)' }}>
+                    {topologyMismatch.warnings.map((w, idx) => (
+                      <div
+                        key={idx}
+                        className="w-full min-w-0 break-words whitespace-normal leading-relaxed"
+                      >
+                        ⚠ {w}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {diagnostics && diagnostics.warnings.length > 0 && topologyMismatch.warnings.length === 0 && (
+                  <div className="space-y-0.5 min-w-0" style={{ color: 'var(--t1)' }}>
+                    {diagnostics.warnings.map((w, idx) => (
+                      <div
+                        key={`diag-${idx}`}
+                        className="w-full min-w-0 break-words whitespace-normal leading-relaxed"
+                      >
+                        ⚠ {w}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {topologyMismatch.source === 'synthesis' &&
-              preflightViolation?.actions?.map((action) => (
-                <button
-                  key={action.id}
-                  type="button"
-                  onClick={() => setSpec(action.patch)}
-                  className="rf-btn sm warn"
-                >
-                  {action.label}
-                </button>
-              ))}
-            {canAdoptRealizedTopology && (
-              <button
-                type="button"
-                onClick={() =>
-                  setSpec({ topology: topoFallbackRealized as TopologyKind })
-                }
-                className="rf-btn sm acc"
-                title={`将设计目标拓扑改为实际实现的 ${topoFallbackRealized.toUpperCase()} 并重新综合`}
-              >
-                采用实际拓扑 {formatTopologyLabel(topoFallbackRealized)}
-              </button>
-            )}
-            {isValidTopologyKind(topoFallbackRequested) &&
-              topoFallbackRequested !== spec.topology && (
+            <div className="flex flex-wrap items-center gap-1.5 w-full min-w-0">
+              {topologyMismatch.source === 'synthesis' &&
+                preflightViolation?.actions?.map((action) => (
+                  <button
+                    key={action.id}
+                    type="button"
+                    onClick={() => setSpec(action.patch)}
+                    className="rf-btn sm warn max-w-full whitespace-normal text-left h-auto py-1 leading-tight"
+                    title={`应用修复：${action.label}`}
+                  >
+                    {action.label}
+                  </button>
+                ))}
+              {canAdoptRealizedTopology && (
                 <button
                   type="button"
-                  onClick={() => setSpec({ topology: topoFallbackRequested })}
-                  className="rf-btn sm ghost"
+                  onClick={() =>
+                    setSpec({ topology: topoFallbackRealized as TopologyKind })
+                  }
+                  className="rf-btn sm acc max-w-full whitespace-normal text-left h-auto py-1 leading-tight"
+                  title={`将设计目标拓扑改为实际实现的 ${topoFallbackRealized.toUpperCase()} 并重新综合`}
                 >
-                  切回目标 {formatTopologyLabel(topoFallbackRequested)}
+                  采用 {formatTopologyLabel(topoFallbackRealized)}
                 </button>
               )}
+              {isValidTopologyKind(topoFallbackRequested) &&
+                topoFallbackRequested !== spec.topology && (
+                  <button
+                    type="button"
+                    onClick={() => setSpec({ topology: topoFallbackRequested })}
+                    className="rf-btn sm ghost max-w-full whitespace-normal text-left h-auto py-1 leading-tight"
+                  >
+                    切回 {formatTopologyLabel(topoFallbackRequested)}
+                  </button>
+                )}
+            </div>
           </div>
         </div>
       )}
@@ -654,23 +660,32 @@ export const SpecPanel = memo(function SpecPanel({
           style={{ borderBottom: '1px solid var(--ln)', background: 'var(--s1)' }}
         >
           {error && (
-            <div className="rf-banner bad text-[11px]">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-              <span className="flex-1 break-all">{error}</span>
-              <button
-                type="button"
-                onClick={clearError}
-                className="opacity-70 hover:opacity-100 cursor-pointer shrink-0"
-                aria-label="关闭错误提示"
-              >
-                <X className="w-3 h-3" />
-              </button>
+            <div className="rf-banner bad text-[11px] flex flex-col flex-nowrap items-stretch gap-1 w-full min-w-0 max-w-full overflow-hidden">
+              <div className="flex items-start gap-1.5 w-full min-w-0">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span className="min-w-0 flex-1 break-words whitespace-normal leading-relaxed">
+                  {error}
+                </span>
+                <button
+                  type="button"
+                  onClick={clearError}
+                  className="opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                  aria-label="关闭错误提示"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
             </div>
           )}
           {diagnostics && diagnostics.warnings.length > 0 && (
-            <div className="rf-banner warn text-[10.5px]">
+            <div className="rf-banner warn text-[10.5px] flex flex-col flex-nowrap items-stretch gap-1 w-full min-w-0 max-w-full overflow-hidden">
               {diagnostics.warnings.map((w, idx) => (
-                <div key={idx}>⚠ {w}</div>
+                <div
+                  key={idx}
+                  className="w-full min-w-0 break-words whitespace-normal leading-relaxed"
+                >
+                  ⚠ {w}
+                </div>
               ))}
             </div>
           )}
@@ -727,7 +742,16 @@ export const SpecPanel = memo(function SpecPanel({
                 integer
                 value={spec.order}
                 onChange={(val) => setSpec({ order: val })}
+                title="左右拖拽快速调整阶数；拖动经过 N≤2 再回到 N≥3 会自动恢复原拓扑与传输零点，避免误滑销毁设计"
               />
+              {spec.order <= 2 && (
+                <div
+                  className="text-[10px] leading-snug px-2 py-1 rounded"
+                  style={{ background: 'var(--wa-s)', border: '1px solid var(--wa-l)', color: 'var(--wa-tx)' }}
+                >
+                  N≤2 时暂以 Inline 直连运行；继续拖回 N≥3 将自动恢复此前的交叉耦合拓扑与传输零点。
+                </div>
+              )}
 
               {spec.filter_type === 'bandpass' && (
                 <ScrubNumericField
@@ -840,7 +864,7 @@ export const SpecPanel = memo(function SpecPanel({
               </div>
               {predistortQu !== null && (
                 <div
-                  className="text-[10px] leading-snug px-2 py-1 rounded"
+                  className="text-[10px] leading-relaxed px-2 py-1 rounded w-full min-w-0 max-w-full overflow-hidden break-words whitespace-normal"
                   style={{ background: 'var(--ac-s)', border: '1px solid var(--ac-l)', color: 'var(--ac-tx)' }}
                 >
                   已开启 Darlington 预失真 (Q_pre={predistortQu})：可展平通带边缘滚降，点击顶部「重新综合」刷新矩阵。
@@ -852,35 +876,45 @@ export const SpecPanel = memo(function SpecPanel({
                 <select
                   value={spec.topology}
                   onChange={(e) => setSpec({ topology: e.target.value as TopologyKind })}
-                  className="rf-inp"
+                  className="rf-inp min-w-0 max-w-full"
+                  title="折叠 Folded 为通用正则 U 型拓扑；CQ 四元组为级联交叉耦合模块（N≥4，N≥6/8 独立模块更易装配调试）"
                 >
-                  <option value="folded">折叠 Folded</option>
-                  <option value="cq">CQ 四元组 (N≥4)</option>
+                  <option value="folded">折叠 Folded U 型</option>
+                  <option value="cq">CQ 四元组 N≥4</option>
                   <option value="ct">CT 三元组</option>
                   <option value="inline">Inline 直连</option>
-                  <option value="box">Box 盒型 (偶阶 N≥4)</option>
-                  <option value="extended_box">Ext. Box (偶阶 N≥6)</option>
-                  <option value="cul_de_sac">Cul-de-Sac (偶阶 N≥4)</option>
+                  <option value="box">Box 盒型 偶阶≥4</option>
+                  <option value="extended_box">Ext. Box 偶阶≥6</option>
+                  <option value="cul_de_sac">Cul-de-Sac ≥4</option>
                   {spec.topology === 'custom' && (
-                    <option value="custom">Custom 自定义稀疏拓扑</option>
+                    <option value="custom">Custom 自定义拓扑</option>
                   )}
                 </select>
               </div>
+              <div
+                className="text-[10px] leading-relaxed px-2 py-1 rounded w-full min-w-0 max-w-full overflow-hidden break-words whitespace-normal"
+                style={{ background: 'var(--s2)', border: '1px solid var(--ln)', color: 'var(--t2)' }}
+              >
+                <b style={{ color: 'var(--t1)' }}>CQ 四元组</b>：级联交叉耦合四腔模块（N≥4；N≥6/8 独立模块易调试）；
+                <b style={{ color: 'var(--t1)' }}>Folded 折叠</b>：通用正则 U 型，任意 N≥3 可用、零点容量大。
+              </div>
               {topoConstraint && (
-                <div className="rf-banner warn text-[10.5px] flex-col items-start gap-1.5">
-                  <div className="flex items-start gap-1.5">
+                <div className="rf-banner warn text-[10.5px] flex flex-col flex-nowrap items-stretch gap-1.5 w-full min-w-0 max-w-full overflow-hidden">
+                  <div className="flex items-start gap-1.5 w-full min-w-0">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                    <span>{topoConstraint.message}</span>
+                    <span className="min-w-0 flex-1 break-words whitespace-normal leading-relaxed">
+                      {topoConstraint.message}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 w-full min-w-0">
                     {topoConstraint.actions && topoConstraint.actions.length > 0 ? (
                       topoConstraint.actions.map((action) => (
                         <button
                           key={action.id}
                           type="button"
                           onClick={() => setSpec(action.patch)}
-                          className="rf-btn sm warn"
-                          title={JSON.stringify(action.patch)}
+                          className="rf-btn sm warn max-w-full whitespace-normal text-left h-auto py-1 leading-tight"
+                          title={`应用修复：${action.label}`}
                         >
                           {action.label}
                         </button>
@@ -891,7 +925,7 @@ export const SpecPanel = memo(function SpecPanel({
                           <button
                             type="button"
                             onClick={() => setSpec({ order: topoConstraint.suggestedOrder })}
-                            className="rf-btn sm warn"
+                            className="rf-btn sm warn max-w-full whitespace-normal text-left h-auto py-1 leading-tight"
                           >
                             升至 N={topoConstraint.suggestedOrder}
                           </button>
@@ -899,7 +933,7 @@ export const SpecPanel = memo(function SpecPanel({
                         <button
                           type="button"
                           onClick={() => setSpec({ topology: 'folded' })}
-                          className="rf-btn sm ghost"
+                          className="rf-btn sm ghost max-w-full whitespace-normal text-left h-auto py-1 leading-tight"
                         >
                           切换 Folded
                         </button>
@@ -911,14 +945,14 @@ export const SpecPanel = memo(function SpecPanel({
 
               {/* Transmission Zeros compact inline row + collapsible editor */}
               <div className="space-y-1.5 pt-0.5">
-                <div className="flex items-center justify-between gap-1">
+                <div className="flex flex-wrap items-center justify-between gap-1 min-w-0">
                   <span
                     className="text-[11px]"
                     style={{ color: tzExceedsOrder ? 'var(--er-tx)' : 'var(--t2)' }}
                   >
                     传输零点 ({spec.transmission_zeros.length}/{spec.order})
                   </span>
-                  <div className="flex items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-1 min-w-0">
                     <button
                       type="button"
                       disabled={tzRemaining < 2}
@@ -962,34 +996,40 @@ export const SpecPanel = memo(function SpecPanel({
                 </div>
 
                 {tzExceedsOrder && (
-                  <div className="rf-banner bad text-[10.5px] justify-between">
-                    <span>
-                      零点数 ({spec.transmission_zeros.length}) 超过阶数 N={spec.order}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSpec({
-                          transmission_zeros: spec.transmission_zeros.slice(0, spec.order),
-                        })
-                      }
-                      className="rf-btn sm danger"
-                    >
-                      裁剪至 {spec.order} 个
-                    </button>
+                  <div className="rf-banner bad text-[10.5px] flex flex-col flex-nowrap items-stretch gap-1 w-full min-w-0 max-w-full overflow-hidden">
+                    <div className="w-full min-w-0">
+                      <span className="min-w-0 flex-1 break-words whitespace-normal leading-relaxed">
+                        零点数 ({spec.transmission_zeros.length}) 超过阶数 N={spec.order}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 w-full min-w-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSpec({
+                            transmission_zeros: spec.transmission_zeros.slice(0, spec.order),
+                          })
+                        }
+                        className="rf-btn sm danger max-w-full whitespace-normal text-left h-auto py-1 leading-tight"
+                      >
+                        裁剪至 {spec.order} 个
+                      </button>
+                    </div>
                   </div>
                 )}
 
                 {tzHint && (
                   <div
-                    className="flex items-center justify-between gap-1 text-[10px] leading-snug px-2 py-1 rounded"
+                    className="flex items-start justify-between gap-1 w-full min-w-0 max-w-full overflow-hidden text-[10px] leading-relaxed px-2 py-1 rounded"
                     style={{
                       background: 'var(--ac-s)',
                       border: '1px solid var(--ac-l)',
                       color: 'var(--ac-tx)',
                     }}
                   >
-                    <span>{tzHint}</span>
+                    <span className="min-w-0 flex-1 break-words whitespace-normal leading-relaxed">
+                      {tzHint}
+                    </span>
                     <button
                       type="button"
                       onClick={() => setTzHint(null)}

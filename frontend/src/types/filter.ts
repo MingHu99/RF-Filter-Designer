@@ -142,6 +142,14 @@ export interface SpecMaskRule {
   comparator: 'le' | 'ge'
 }
 
+export interface SnapshotSpecMeta {
+  order: number
+  centerFreqMhz: number
+  bandwidthMhz: number
+  topology: string
+  createdAt: number
+}
+
 export interface SnapshotCurve {
   id: string
   label: string
@@ -150,6 +158,8 @@ export interface SnapshotCurve {
   s11_db: number[]
   s21_db: number[]
   group_delay_ns: number[]
+  /** Electrical spec metadata captured when the snapshot was frozen (optional for legacy projects). */
+  specMeta?: SnapshotSpecMeta
 }
 
 export interface TimeDomainData {

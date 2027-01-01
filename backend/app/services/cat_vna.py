@@ -1377,9 +1377,26 @@ class CatSessionManager:
         sess.stop_event.set()
         return True
 
+    def _capture_sweep_resilient(self, session: CatSession) -> VnaSweepFrame:
+        """Capture one sweep; on a transient network error retry once so a CAT session survives."""
+        vna = session.vna
+        try:
+            return vna.capture_sweep()
+        except (TimeoutError, ConnectionError, OSError) as first_exc:
+            reconnect_fn = getattr(vna, "reconnect", None)
+            logging.getLogger(__name__).warning(
+                "CAT VNA sweep capture failed (%s); reconnecting and retrying once.", first_exc
+            )
+            if callable(reconnect_fn):
+                try:
+                    reconnect_fn()
+                except Exception:  # noqa: BLE001
+                    raise first_exc
+            return vna.capture_sweep()
+
     def _measure_and_diagnose(self, session: CatSession) -> CatFrameDiagnosis:
         t0 = time.perf_counter()
-        raw_frame = session.vna.capture_sweep()
+        raw_frame = self._capture_sweep_resilient(session)
         vna_supports_s22 = bool(
             getattr(
                 session.vna,

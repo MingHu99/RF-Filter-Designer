@@ -292,11 +292,29 @@ def synthesize_circular_waveguide_filter(
 
     # Optimal TE11 single-mode radius: fc_TE11 = f0 / 1.15 -> TM01 sits at 1.136 * f0
     auto_r_mm = (_P11_PRIME_BESSEL * C0 / (2.0 * math.pi * (f0 * 1e6 / 1.15))) * 1e3
-    eff_r_mm = float(radius_mm) if (radius_mm is not None and radius_mm > 0.0) else round(auto_r_mm, 3)
-    # Guard if provided radius puts f0 below TE11 cutoff
-    fc_check_mhz = (_P11_PRIME_BESSEL * C0 / (2.0 * math.pi * eff_r_mm * 1e-3)) / 1e6
-    if f0 <= fc_check_mhz * 1.03:
+    min_cutoff_r_mm = (_P11_PRIME_BESSEL * C0 / (2.0 * math.pi * (f0 * 1e6 / 1.03))) * 1e3
+    requested_r_mm = float(radius_mm) if radius_mm is not None else None
+    radius_auto_corrected = False
+    warnings: list[str] = []
+    if requested_r_mm is not None and requested_r_mm > 0.0:
+        eff_r_mm = requested_r_mm
+        # Guard if provided radius puts f0 below/near TE11 cutoff
+        fc_check_mhz = (_P11_PRIME_BESSEL * C0 / (2.0 * math.pi * eff_r_mm * 1e-3)) / 1e6
+        if f0 <= fc_check_mhz * 1.03:
+            eff_r_mm = round(auto_r_mm, 3)
+            radius_auto_corrected = True
+            warnings.append(
+                f"输入圆波导半径 {requested_r_mm:.3f} mm 的 TE11 主模截止频率 "
+                f"(fc={fc_check_mhz:.2f} MHz, 1.03·fc={1.03 * fc_check_mhz:.2f} MHz) 高于中心频率 {f0:.1f} MHz "
+                f"(最小传播半径 ≥ {min_cutoff_r_mm:.3f} mm)，已自动修正为单模优选半径 {eff_r_mm:.3f} mm。"
+            )
+    else:
         eff_r_mm = round(auto_r_mm, 3)
+        if requested_r_mm is not None and requested_r_mm <= 0.0:
+            radius_auto_corrected = True
+            warnings.append(
+                f"输入圆波导半径 {requested_r_mm:.3f} mm 非正，已自动修正为单模优选半径 {eff_r_mm:.3f} mm。"
+            )
 
     base = dimension_waveguide_circular(radius_mm=eff_r_mm, center_freq_mhz=f0, material=material)
     lam0_mm = (C0 / (f0 * 1e6)) * 1e3
@@ -366,6 +384,10 @@ def synthesize_circular_waveguide_filter(
         "port_stub_length_mm": port_stub,
         "dual_mode": bool(dual_mode),
         "housing_material": material,
+        "requested_radius_mm": round(requested_r_mm, 3) if requested_r_mm is not None else None,
+        "radius_auto_corrected": radius_auto_corrected,
+        "radius_correction_warning": warnings[0] if (radius_auto_corrected and warnings) else None,
+        "warnings": warnings,
     }
 
 

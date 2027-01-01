@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -55,6 +56,12 @@ from app.services.touchstone import parse_touchstone_s2p_string
 
 _IDLE_TTL_S = 1800.0
 _MAX_SESSIONS = 32
+_MAX_HISTORY = 60
+_MAX_SNAPSHOTS = 60
+_MAX_CHECKPOINTS = 64
+_CHECKPOINT_TTL_S = 14 * 86400.0
+_CHECKPOINT_TMP_MAX_AGE_S = 300.0
+_LOG = logging.getLogger("rf_filter.external_asm_session")
 _SUPPORTED_BPF_KINDS = frozenset({"coaxial_cavity"}) | (
     PLANAR_SIW_KINDS - frozenset({"microstrip_stepped_lpf", "microstrip_radial_stub", "microstrip_spiral_lc"})
 )
@@ -644,9 +651,20 @@ class ExternalAsmSession:
     stepping: bool = False
     history: list[dict[str, Any]] = field(default_factory=list)
     snapshots: list[_AsmRollbackSnapshot] = field(default_factory=list)
+    iteration_count: int = 0
+    checkpoint_persisted: bool = True
+    checkpoint_error: str | None = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     last_access: float = field(default_factory=time.monotonic)
+
+
+def _trim_history_and_snapshots(sess: ExternalAsmSession) -> None:
+    """Bound in-memory history/snapshots while keeping the most recent entries."""
+    if len(sess.history) > _MAX_HISTORY:
+        del sess.history[:-_MAX_HISTORY]
+    if len(sess.snapshots) > _MAX_SNAPSHOTS:
+        del sess.snapshots[:-_MAX_SNAPSHOTS]
 
 
 class ExternalAsmSessionManager:
@@ -667,8 +685,14 @@ class ExternalAsmSessionManager:
             raise ValueError(f"Invalid External ASM session_id: {session_id!r}")
         return self._checkpoints_dir() / f"{session_id}.json"
 
-    def _save_checkpoint(self, sess: ExternalAsmSession) -> None:
-        """Atomically persist full External-ASM session state so it survives app restarts."""
+    def _save_checkpoint(self, sess: ExternalAsmSession) -> bool:
+        """Atomically persist full External-ASM session state so it survives app restarts.
+
+        On OSError (disk full, permission denied, locked file) logs the failure, cleans any
+        residual ``.tmp`` file, records ``checkpoint_persisted=False`` on the session state
+        and returns False instead of silently swallowing the failure.
+        """
+        tmp: Path | None = None
         try:
             path = self._checkpoint_path(sess.session_id)
             doc = {
@@ -714,6 +738,7 @@ class ExternalAsmSessionManager:
                 "current_geometry_hash": sess.current_geometry_hash,
                 "last_s2p_sha256": sess.last_s2p_sha256,
                 "last_rho": sess.last_rho,
+                "iteration_count": sess.iteration_count,
                 "history": [
                     {k: v for k, v in h.items() if k not in ("freq_mhz", "s11_db", "s21_db")}
                     for h in sess.history
@@ -741,8 +766,23 @@ class ExternalAsmSessionManager:
             tmp = path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
             tmp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, path)
-        except OSError:
-            pass
+            sess.checkpoint_persisted = True
+            sess.checkpoint_error = None
+            return True
+        except (OSError, TypeError, ValueError) as exc:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            sess.checkpoint_persisted = False
+            sess.checkpoint_error = str(exc)
+            _LOG.warning(
+                "External ASM checkpoint persist failed for session %s: %s",
+                sess.session_id,
+                exc,
+            )
+            return False
 
     def _load_checkpoint_locked(self, session_id: str) -> ExternalAsmSession | None:
         if not _SESSION_ID_RE.match(session_id or ""):
@@ -792,6 +832,14 @@ class ExternalAsmSessionManager:
                 topology=topology,
                 target_rl_db=target_rl_db,
             )
+            loaded_history = list(doc.get("history") or [])
+            loaded_iteration_count = int(doc.get("iteration_count") or 0)
+            if loaded_iteration_count <= 0:
+                candidate_iters = [
+                    int(h.get("iteration") or 0) for h in loaded_history if isinstance(h, dict)
+                ]
+                candidate_iters.extend(int(sd["iteration"]) for sd in (doc.get("snapshots") or []))
+                loaded_iteration_count = max([len(loaded_history), *candidate_iters, 0])
             sess = ExternalAsmSession(
                 session_id=str(doc["session_id"]),
                 filter_kind=filter_kind,
@@ -833,12 +881,16 @@ class ExternalAsmSessionManager:
                 design_signature=design_signature,
                 last_s2p_sha256=doc.get("last_s2p_sha256"),
                 last_rho=float(doc["last_rho"]) if doc.get("last_rho") is not None else None,
-                history=list(doc.get("history") or []),
+                history=loaded_history,
                 snapshots=snaps,
+                iteration_count=loaded_iteration_count,
+                checkpoint_persisted=True,
+                checkpoint_error=None,
                 created_at=float(doc.get("created_at", time.time())),
                 updated_at=float(doc.get("updated_at", time.time())),
                 last_access=time.monotonic(),
             )
+            _trim_history_and_snapshots(sess)
             self._sessions[sess.session_id] = sess
             return sess
         except Exception:  # noqa: BLE001
@@ -896,7 +948,9 @@ class ExternalAsmSessionManager:
                         "target_rl_db": target_rl_db,
                         "matrix_hash": matrix_hash,
                         "design_signature": design_signature,
-                        "iteration_count": len(doc.get("history") or []),
+                        "iteration_count": int(
+                            doc.get("iteration_count") or len(doc.get("history") or [])
+                        ),
                         "best_rl_db": (
                             float(doc["best_rl_db"])
                             if doc.get("best_rl_db") is not None and float(doc["best_rl_db"]) > -900.0
@@ -934,7 +988,7 @@ class ExternalAsmSessionManager:
                     "target_rl_db": s.target_rl_db,
                     "matrix_hash": s_matrix_hash,
                     "design_signature": s_design_signature,
-                    "iteration_count": len(s.history),
+                    "iteration_count": s.iteration_count or len(s.history),
                     "best_rl_db": s.best_rl_db if s.best_rl_db > -900.0 else None,
                     "converged": s.converged,
                     "current_geometry_hash": s.current_geometry_hash,
@@ -954,6 +1008,65 @@ class ExternalAsmSessionManager:
                 break
             oldest = min(cands, key=lambda kv: kv[1].last_access)[0]
             self._sessions.pop(oldest, None)
+            expired.append(oldest)
+        if expired:
+            self._prune_checkpoints_locked()
+
+    def _prune_checkpoints_locked(self) -> list[str]:
+        """Delete stale/over-limit on-disk checkpoints, never touching in-memory sessions."""
+        removed: list[str] = []
+        try:
+            ckpt_dir = self._checkpoints_dir()
+            now = time.time()
+            entries: list[tuple[Path, str, float, bool]] = []
+            for fp in ckpt_dir.glob("*.json"):
+                sid = fp.stem
+                if not _SESSION_ID_RE.match(sid):
+                    continue
+                active = sid in self._sessions
+                updated_at = 0.0
+                try:
+                    doc = json.loads(fp.read_text(encoding="utf-8"))
+                    if isinstance(doc, dict) and doc.get("updated_at") is not None:
+                        updated_at = float(doc["updated_at"])
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    updated_at = 0.0
+                if updated_at <= 0.0:
+                    try:
+                        updated_at = fp.stat().st_mtime
+                    except OSError:
+                        continue
+                entries.append((fp, sid, updated_at, active))
+            for tmp in ckpt_dir.glob("*.tmp"):
+                try:
+                    if now - tmp.stat().st_mtime > _CHECKPOINT_TMP_MAX_AGE_S:
+                        tmp.unlink(missing_ok=True)
+                except OSError:
+                    continue
+            stale_cutoff = now - float(_CHECKPOINT_TTL_S)
+            survivors: list[tuple[Path, str, float]] = []
+            for fp, sid, updated_at, active in sorted(entries, key=lambda e: e[2]):
+                if active:
+                    continue
+                if updated_at < stale_cutoff:
+                    try:
+                        fp.unlink(missing_ok=True)
+                        removed.append(sid)
+                    except OSError:
+                        pass
+                else:
+                    survivors.append((fp, sid, updated_at))
+            max_keep = max(0, int(_MAX_CHECKPOINTS))
+            excess = max(0, len(survivors) - max_keep)
+            for fp, sid, _updated_at in survivors[:excess]:
+                try:
+                    fp.unlink(missing_ok=True)
+                    removed.append(sid)
+                except OSError:
+                    pass
+        except OSError:
+            return removed
+        return removed
 
     def _apply_vec(
         self,
@@ -1174,7 +1287,7 @@ class ExternalAsmSessionManager:
             if sess.stepping:
                 raise ValueError("当前外部 ASM 会话正在执行步进计算，请等待上一轮完成后再提交。")
 
-            cur_iter = len(sess.history)
+            cur_iter = sess.iteration_count if sess.iteration_count else len(sess.history)
             clean_exp_hash = (expected_geometry_hash or "").strip() or None
 
             # Idempotent replay guard: exact duplicate S2P re-submitted -> return current state without advancing twice
@@ -1252,7 +1365,7 @@ class ExternalAsmSessionManager:
             err_norm = float(np.linalg.norm(f_res))
 
             with self._lock:
-                it_num = len(sess.history) + 1
+                it_num = (sess.iteration_count if sess.iteration_count else len(sess.history)) + 1
                 x_evaluated = sess.x_cur.copy()
                 payload_evaluated = copy.deepcopy(sess.current_payload)
                 vars_evaluated = dict(sess.current_vars_mm)
@@ -1394,6 +1507,8 @@ class ExternalAsmSessionManager:
                         cme_rmse=round(eff_rmse, 5),
                     )
                 )
+                sess.iteration_count = it_num
+                _trim_history_and_snapshots(sess)
                 sess.last_access = time.monotonic()
                 self._save_checkpoint(sess)
                 return self._serialize(sess, latest_step=rec)
@@ -1458,7 +1573,9 @@ class ExternalAsmSessionManager:
                 topology=sess.topology,
                 target_rl_db=sess.target_rl_db,
             ),
-            "iteration_count": len(sess.history),
+            "iteration_count": sess.iteration_count or len(sess.history),
+            "checkpoint_persisted": bool(sess.checkpoint_persisted),
+            "checkpoint_error": sess.checkpoint_error,
             "converged": sess.converged,
             "convergence_reason": sess.convergence_reason,
             "current_geometry_hash": sess.current_geometry_hash,

@@ -4,7 +4,11 @@
  */
 
 import { EMPTY_WAVE3_FAMILY_DATA } from '../../lib/wave3FamilyPersistence'
-import { computeDesignFingerprint } from './helpers'
+import {
+  computeDesignFingerprint,
+  mergeDismissedStaleStages,
+  mergeStaleStages,
+} from './helpers'
 import {
   DEFAULT_CAVITY_CONFIG,
   EMPTY_LIVE_TUNE_OVERRIDES,
@@ -136,31 +140,27 @@ export function createDimensionEmSlice(
                 cmeRecommendedDepths: {},
                 tuningTimeline: [],
                 activeTimelineId: null,
-                staleStages: {
-                  ...s.staleStages,
+                staleStages: mergeStaleStages(s.staleStages, {
                   em: '腔体几何/材料已修改',
                   hfss: '腔体几何/材料已修改',
                   debug: '腔体几何/材料已修改',
                   analysis: '腔体几何/材料已修改',
-                },
-                dismissedStaleStages: {
-                  ...s.dismissedStaleStages,
+                }),
+                dismissedStaleStages: mergeDismissedStaleStages(s.dismissedStaleStages, {
                   em: false,
                   hfss: false,
                   debug: false,
                   analysis: false,
-                },
+                }),
               }
             : changed && !opts?.preserveEmState
               ? {
-                  staleStages: {
-                    ...s.staleStages,
+                  staleStages: mergeStaleStages(s.staleStages, {
                     hfss: '螺钉规格/窗口微调/去嵌入设置已修改',
-                  },
-                  dismissedStaleStages: {
-                    ...s.dismissedStaleStages,
+                  }),
+                  dismissedStaleStages: mergeDismissedStaleStages(s.dismissedStaleStages, {
                     hfss: false,
-                  },
+                  }),
                 }
               : {}),
           hydratedCaches: effDestructive
@@ -240,18 +240,16 @@ export function createDimensionEmSlice(
                 planarAsmConvergedOriginSig: null,
                 emSceneData: null,
                 hydratedCaches: { ...s.hydratedCaches, sceneData: false },
-                staleStages: {
-                  ...s.staleStages,
+                staleStages: mergeStaleStages(s.staleStages, {
                   em: '工艺结构族已切换',
                   hfss: '工艺结构族已切换',
                   analysis: '工艺结构族已切换',
-                },
-                dismissedStaleStages: {
-                  ...s.dismissedStaleStages,
+                }),
+                dismissedStaleStages: mergeDismissedStaleStages(s.dismissedStaleStages, {
                   em: false,
                   hfss: false,
                   analysis: false,
-                },
+                }),
               }
             : {}),
           activeStage: 'em',
@@ -276,7 +274,7 @@ export function createDimensionEmSlice(
         hydratedCaches: data ? { ...s.hydratedCaches, sceneData: false } : s.hydratedCaches,
         ...(data
           ? {
-              staleStages: { ...s.staleStages, em: null },
+              staleStages: mergeStaleStages(s.staleStages, { em: null }),
               dismissedStaleStages: { ...s.dismissedStaleStages, em: false },
             }
           : {}),
@@ -290,7 +288,7 @@ export function createDimensionEmSlice(
         hydratedCaches: data ? { ...s.hydratedCaches, sceneData: false } : s.hydratedCaches,
         ...(data
           ? {
-              staleStages: { ...s.staleStages, em: null, hfss: null },
+              staleStages: mergeStaleStages(s.staleStages, { em: null, hfss: null }),
               dismissedStaleStages: { ...s.dismissedStaleStages, em: false, hfss: false },
             }
           : {}),
@@ -301,7 +299,7 @@ export function createDimensionEmSlice(
         emSceneData: data,
         ...(data
           ? {
-              staleStages: { ...s.staleStages, em: null },
+              staleStages: mergeStaleStages(s.staleStages, { em: null }),
               dismissedStaleStages: { ...s.dismissedStaleStages, em: false },
             }
           : {}),
@@ -310,16 +308,14 @@ export function createDimensionEmSlice(
       set((s) => ({
         emLiveTuneOverrides: { ...s.emLiveTuneOverrides, ...patch },
         emLiveTuneOverridesOriginSig: computeDesignFingerprint(s.spec, s.activeMatrix),
-        staleStages: {
-          ...s.staleStages,
+        staleStages: mergeStaleStages(s.staleStages, {
           hfss: '活调参数已修改，待同步 HFSS',
           debug: '活调参数已修改，待重新求解 S2P',
-        },
-        dismissedStaleStages: {
-          ...s.dismissedStaleStages,
+        }),
+        dismissedStaleStages: mergeDismissedStaleStages(s.dismissedStaleStages, {
           hfss: false,
           debug: false,
-        },
+        }),
       })),
     clearEmLiveTuneOverrides: () =>
       set((s) => ({
@@ -327,16 +323,14 @@ export function createDimensionEmSlice(
         emLiveTuneOverridesOriginSig: null,
         cmeAppliedIndices: [],
         cmeRecommendedDepths: {},
-        staleStages: {
-          ...s.staleStages,
+        staleStages: mergeStaleStages(s.staleStages, {
           hfss: '活调覆盖已重置，待同步 HFSS',
           debug: '活调覆盖已重置，待重新求解 S2P',
-        },
-        dismissedStaleStages: {
-          ...s.dismissedStaleStages,
+        }),
+        dismissedStaleStages: mergeDismissedStaleStages(s.dismissedStaleStages, {
           hfss: false,
           debug: false,
-        },
+        }),
       })),
     consumeHydratedCache: (key) =>
       set((s) => ({

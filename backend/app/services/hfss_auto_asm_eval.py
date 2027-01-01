@@ -13,6 +13,139 @@ from app.services.hfss_auto_asm_plan import AsmVarSpec
 from app.services.touchstone import parse_touchstone_s2p_string
 
 
+def _select_main_passband_3db(
+    freq_mhz: np.ndarray,
+    s21_db: np.ndarray,
+    center_freq_mhz: float,
+    bandwidth_mhz: float,
+) -> tuple[float, float, dict[str, Any]]:
+    """Select the primary 3 dB passband island by grouping contiguous super-threshold intervals.
+
+    Prevents double-peaked or spurious-contaminated traces from averaging ``above3[0]`` and
+    ``above3[-1]`` into the deep stopband valley between two disjoint peaks.
+    """
+    f = np.asarray(freq_mhz, dtype=np.float64)
+    s_db = np.asarray(s21_db, dtype=np.float64)
+    if f.size == 0:
+        return float(center_freq_mhz), 0.0, {"num_islands": 0, "peak_db": -120.0}
+
+    pk = float(np.max(s_db))
+    bw_ref = max(1e-3, float(bandwidth_mhz))
+
+    def _collect_islands(thresh_db: float) -> list[np.ndarray]:
+        idx = np.where(s_db >= thresh_db)[0]
+        if idx.size == 0:
+            return []
+        splits = np.where(np.diff(idx) > 1)[0] + 1
+        return [seg for seg in np.split(idx, splits) if seg.size > 0]
+
+    islands = _collect_islands(pk - 3.0)
+    # If all top-3dB islands are needle-thin spikes (< 0.12 * BW) while a broader main passband
+    # sits slightly lower (within 9 dB of pk and above -28 dB), include local islands too.
+    if islands and all(float(f[seg[-1]] - f[seg[0]]) < 0.12 * bw_ref for seg in islands):
+        wide_thresh = max(pk - 9.0, -28.0)
+        if wide_thresh < pk - 3.0:
+            broader = _collect_islands(wide_thresh)
+            if len(broader) > len(islands):
+                islands = broader
+
+    if not islands:
+        pk_i = int(np.argmax(s_db))
+        return float(f[pk_i]), 0.0, {"num_islands": 0, "peak_db": pk}
+
+    best_score = -1e18
+    best_mid = float(f[int(np.argmax(s_db))])
+    best_bw = 0.0
+    best_pk = pk
+    for seg in islands:
+        seg_vals = s_db[seg]
+        seg_pk = float(np.max(seg_vals))
+        sub_mask = seg_vals >= (seg_pk - 3.0)
+        sub_idx = seg[sub_mask]
+        if sub_idx.size >= 2:
+            f_lo_i = float(f[sub_idx[0]])
+            f_hi_i = float(f[sub_idx[-1]])
+            seg_mid = 0.5 * (f_lo_i + f_hi_i)
+            seg_bw = max(0.0, f_hi_i - f_lo_i)
+        else:
+            pk_local = int(seg[int(np.argmax(seg_vals))])
+            seg_mid = float(f[pk_local])
+            seg_bw = 0.0
+
+        s_peak = (seg_pk - pk) / 3.0
+        bw_ratio = seg_bw / bw_ref
+        s_bw = min(1.0, bw_ratio / 0.55) - 0.35 * max(0.0, bw_ratio - 1.8)
+        dist_bw = abs(seg_mid - float(center_freq_mhz)) / bw_ref
+        s_dist = -0.45 * min(6.0, dist_bw)
+        score = 1.20 * s_peak + 1.10 * s_bw + s_dist
+        if score > best_score:
+            best_score = score
+            best_mid = seg_mid
+            best_bw = seg_bw
+            best_pk = seg_pk
+
+    return (
+        best_mid,
+        best_bw,
+        {
+            "num_islands": len(islands),
+            "peak_db": pk,
+            "selected_peak_db": best_pk,
+        },
+    )
+
+
+def _estimate_oof_resonance_with_confidence(
+    freq_mhz: np.ndarray,
+    s11: np.ndarray,
+    s21: np.ndarray,
+    center_freq_mhz: float,
+    bandwidth_mhz: float,
+) -> tuple[float | None, float, str]:
+    """Estimate actual filter resonance center frequency with an explicit confidence score in [0, 1].
+
+    Returns ``(f_est_mhz, confidence, method)``. In weak-signal / flat noise-floor scenarios with
+    no prominent S21 island, no sharp S11 group-delay peak, and no unambiguous band-edge skirt,
+    returns ``(None, 0.0, "low_confidence")`` so callers never blindly force a fabricated detuning.
+    """
+    f = np.asarray(freq_mhz, dtype=np.float64)
+    if f.size == 0:
+        return None, 0.0, "empty"
+    s21_mag = np.abs(np.asarray(s21, dtype=np.complex128))
+    s21_db = 20.0 * np.log10(np.maximum(s21_mag, 1e-12))
+    max_s21_db = float(np.max(s21_db))
+    med_s21_db = float(np.median(s21_db))
+    prominence_db = max_s21_db - med_s21_db
+
+    if max_s21_db > -35.0 and prominence_db >= 2.5:
+        f_isl, _bw_isl, _ = _select_main_passband_3db(f, s21_db, center_freq_mhz, bandwidth_mhz)
+        conf = 0.85 if max_s21_db > -22.0 else (0.60 + 0.20 * min(1.0, (prominence_db - 2.5) / 8.0))
+        return float(f_isl), round(float(conf), 3), "s21_3db_island"
+
+    # Below -35 dB (or nearly flat weak transmission), reflection group delay -d(angle(S11))/df
+    # still peaks sharply at f_res when ports couple into the first/last cavity.
+    if len(f) >= 5:
+        ph = np.unwrap(np.angle(np.asarray(s11, dtype=np.complex128)))
+        gd = -np.gradient(ph, f)
+        med = float(np.median(np.abs(gd)))
+        pk_idx = int(np.argmax(gd))
+        if float(gd[pk_idx]) > max(1e-4, 2.5 * med):
+            return float(f[pk_idx]), 0.65, "s11_group_delay"
+
+    # Resonance lies beyond one edge of the sweep: require an unambiguous skirt rise (> +3 dB over
+    # opposite edge and clearly above interior median) before claiming an out-of-sweep direction.
+    k = max(1, min(5, len(s21_mag) // 4))
+    left_lvl = float(np.mean(s21_mag[:k]))
+    right_lvl = float(np.mean(s21_mag[-k:]))
+    mid_lvl = float(np.median(s21_mag))
+    if right_lvl > max(left_lvl * 1.42, mid_lvl * 1.35) and right_lvl > 1e-5:
+        return float(f[-1] + 0.5 * bandwidth_mhz), 0.48, "high_edge_skirt"
+    if left_lvl > max(right_lvl * 1.42, mid_lvl * 1.35) and left_lvl > 1e-5:
+        return float(f[0] - 0.5 * bandwidth_mhz), 0.48, "low_edge_skirt"
+
+    return None, 0.0, "low_confidence"
+
+
 def _estimate_oof_resonance_mhz(
     freq_mhz: np.ndarray,
     s11: np.ndarray,
@@ -21,29 +154,10 @@ def _estimate_oof_resonance_mhz(
     bandwidth_mhz: float,
 ) -> float:
     """Estimate actual filter resonance center frequency even when passband is outside or on edge of sweep."""
-    f = np.asarray(freq_mhz, dtype=np.float64)
-    s21_mag = np.abs(np.asarray(s21, dtype=np.complex128))
-    max_s21_db = float(20.0 * np.log10(max(1e-12, float(np.max(s21_mag)))))
-    if max_s21_db > -35.0:
-        return float(f[int(np.argmax(s21_mag))])
-    # Below -35 dB transmission, reflection group delay -d(angle(S11))/df still peaks sharply at f_res
-    if len(f) >= 5:
-        ph = np.unwrap(np.angle(np.asarray(s11, dtype=np.complex128)))
-        gd = -np.gradient(ph, f)
-        med = float(np.median(np.abs(gd)))
-        pk_idx = int(np.argmax(gd))
-        if float(gd[pk_idx]) > max(1e-4, 2.5 * med):
-            return float(f[pk_idx])
-    # Resonance lies completely beyond one edge of the sweep: check which band edge has clearly stronger |S21|
-    k = max(1, min(5, len(s21_mag) // 4))
-    left_lvl = float(np.mean(s21_mag[:k]))
-    right_lvl = float(np.mean(s21_mag[-k:]))
-    peak_edge = max(left_lvl, right_lvl, 1e-12)
-    # Only claim high-side OOF if right edge is unambiguously stronger (> +3 dB over left);
-    # otherwise default conservatively to low-side (common combline capacitive-loading shift).
-    if right_lvl > left_lvl * 1.42 and peak_edge > 1e-5:
-        return float(f[-1] + 0.5 * bandwidth_mhz)
-    return float(f[0] - 0.5 * bandwidth_mhz)
+    f_est, _conf, _method = _estimate_oof_resonance_with_confidence(
+        freq_mhz, s11, s21, center_freq_mhz, bandwidth_mhz
+    )
+    return float(f_est) if f_est is not None else float(center_freq_mhz)
 
 
 def _evaluate_s2p_metrics(
@@ -66,15 +180,8 @@ def _evaluate_s2p_metrics(
     pb_il_mid_db = float(-s21_db[mid_idx])
     pb_il_worst_db = float(-np.min(s21_db[pb]))
 
-    # 3dB bandwidth & center freq
-    pk = float(np.max(s21_db))
-    above3 = np.where(s21_db >= pk - 3.0)[0]
-    if above3.size >= 2:
-        f_mid = float(0.5 * (f[above3[0]] + f[above3[-1]]))
-        bw3 = float(f[above3[-1]] - f[above3[0]])
-    else:
-        f_mid = float(f[int(np.argmax(s21_db))])
-        bw3 = 0.0
+    # 3dB bandwidth & center freq via contiguous super-threshold island selection
+    f_mid, bw3, island_meta = _select_main_passband_3db(f, s21_db, center_freq_mhz, bandwidth_mhz)
 
     # Local finite transmission zero notches
     tz_lo = None
@@ -103,6 +210,7 @@ def _evaluate_s2p_metrics(
         "pb_il_worst_db": round(pb_il_worst_db, 2),
         "f_mid_mhz": round(f_mid, 2),
         "bw3_mhz": round(bw3, 2),
+        "num_3db_islands": int(island_meta["num_islands"]),
         "tz_lo": tz_lo,
         "tz_hi": tz_hi,
     }

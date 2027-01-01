@@ -25,15 +25,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v5
         with:
           version: 10
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "22"
           cache: "pnpm"
@@ -50,7 +50,7 @@ jobs:
           workspaces: "frontend/src-tauri -> target"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
 
@@ -58,7 +58,7 @@ jobs:
         working-directory: backend
         run: |
           uv python install 3.12
-          uv sync --frozen
+          uv sync --frozen --no-dev
           uv pip install --python .venv/Scripts/python.exe pyinstaller cython setuptools
 
       - name: Install frontend dependencies
@@ -74,34 +74,44 @@ jobs:
           }
           backend\.venv\Scripts\python.exe @argsList
 
+      - name: Cache Cython native core stage
+        uses: actions/cache@v5
+        with:
+          path: build_pkg/cython_stage
+          key: cython-stage-${{ hashFiles('backend/app/core/**/*.py', 'backend/app/services/**/*.py', 'bridge_em/**/*.py', 'packaging/build_cython_core.py', 'backend/uv.lock') }}
+          restore-keys: |
+            cython-stage-
+
       - name: Build & smoke-test Windows release deliverables
         shell: pwsh
         run: |
           $target = "${{ inputs.target }}"
           if ([string]::IsNullOrWhiteSpace($target)) { $target = "all" }
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_release.ps1 -Target $target
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_release.ps1 -Target $target -ReuseCythonStage
 
       - name: Upload Portable Offline ZIP
         if: ${{ inputs.target != 'tauri' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RF_Filter_Designer_Portable_win64
           path: dist_pkg/RF_Filter_Designer*_Portable_win64.zip
           if-no-files-found: error
+          compression-level: 0
 
       - name: Upload Tauri v2 NSIS & MSI Installers
         if: ${{ inputs.target != 'portable' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RF_Filter_Designer_Tauri_Installers_win64
           path: |
             frontend/src-tauri/target/release/bundle/nsis/*.exe
             frontend/src-tauri/target/release/bundle/msi/*.msi
           if-no-files-found: error
+          compression-level: 0
 
       - name: Publish GitHub Release on tag push
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |

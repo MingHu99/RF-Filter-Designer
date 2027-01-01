@@ -14,6 +14,7 @@ Directory layout under ``projects/<project_id>/``:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -39,6 +40,25 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 )
 _PROJECT_LOCKS_GUARD = threading.Lock()
 _PROJECT_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = weakref.WeakValueDictionary()
+_MANIFEST_FILENAME = "project.json"
+_BACKUP_SUFFIX = ".bak"
+_STANDARD_SHARD_FILES: tuple[str, ...] = (
+    "structure/spec.json",
+    "structure/matrix.json",
+    "structure/cavity_config.json",
+    "data/synthesis.json",
+    "data/em_sim.json",
+    "data/bench_cat_cme.json",
+    "data/reliability.json",
+)
+
+
+class ProjectDataCorruptionError(ValueError):
+    """Raised when a managed project shard is damaged and cannot be recovered from `.bak`."""
+
+    def __init__(self, message: str, *, damaged_files: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.damaged_files = list(damaged_files or [])
 
 
 def _get_project_lock(project_id: str) -> threading.RLock:
@@ -140,6 +160,65 @@ def _read_json_dict_safe(path: Path, *, allow_corrupt: bool = False) -> dict[str
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fp:
+        while True:
+            chunk = fp.read(1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _backup_path(path: Path) -> Path:
+    return path.with_name(f"{path.name}{_BACKUP_SUFFIX}")
+
+
+def _is_auxiliary_file(name: str) -> bool:
+    low = (name or "").lower()
+    return low.endswith(_BACKUP_SUFFIX) or low.endswith(".tmp") or low.startswith(".")
+
+
+def _write_bytes_atomic(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        tmp.write_bytes(payload)
+        _replace_with_retry(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _backup_bytes_atomic(path: Path, payload: bytes) -> None:
+    """Best-effort atomic write of a sibling `.bak` file (never breaks a successful save)."""
+    try:
+        _write_bytes_atomic(_backup_path(path), payload)
+    except OSError:
+        pass
+
+
+def _cleanup_stale_staging_dirs(pdir: Path) -> None:
+    """Remove leftover `.staging_*` directories from crashed earlier saves."""
+    try:
+        candidates = list(pdir.glob(".staging_*"))
+    except OSError:
+        return
+    for cand in candidates:
+        try:
+            if cand.is_dir() and not cand.is_symlink():
+                shutil.rmtree(cand, ignore_errors=True)
+            elif cand.is_file():
+                cand.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
 def _pl_asm_rl(pl_asm: dict[str, Any]) -> float | None:
     val = pl_asm.get("bestRlDb") if pl_asm.get("bestRlDb") is not None else pl_asm.get("best_rl_db")
     return float(val) if isinstance(val, (int, float)) else None
@@ -188,6 +267,7 @@ def _save_managed_project_locked(
     artifacts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     pdir = _resolve_project_dir(pid)
+    _cleanup_stale_staging_dirs(pdir)
     struct_dir = pdir / "structure"
     data_dir = pdir / "data"
     struct_dir.mkdir(parents=True, exist_ok=True)
@@ -317,8 +397,21 @@ def _save_managed_project_locked(
     staged_data = staging_dir / "data"
     staged_struct.mkdir(parents=True, exist_ok=True)
     staged_data.mkdir(parents=True, exist_ok=True)
+    old_manifest_bytes: bytes | None = None
+    manifest_path = pdir / _MANIFEST_FILENAME
+    if manifest_path.is_file() and not manifest_path.is_symlink():
+        try:
+            old_manifest_bytes = manifest_path.read_bytes()
+            old_parsed = json.loads(old_manifest_bytes.decode("utf-8"))
+            if not isinstance(old_parsed, dict):
+                old_manifest_bytes = None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            # Never overwrite a previously valid `.bak` manifest with corrupt bytes.
+            old_manifest_bytes = None
     try:
         staged_pairs: list[tuple[Path, Path]] = []
+        staged_rel_paths: list[str] = []
+        file_sha256: dict[str, str] = {}
 
         def _stage_json(rel_sub: Path, target_sub: Path, fname: str, doc: Any) -> None:
             src = rel_sub / fname
@@ -327,6 +420,9 @@ def _save_managed_project_locked(
                 encoding="utf-8",
             )
             staged_pairs.append((src, target_sub / fname))
+            rel_key = (target_sub / fname).relative_to(pdir).as_posix()
+            staged_rel_paths.append(rel_key)
+            file_sha256[rel_key] = _sha256_file(src)
 
         _stage_json(staged_struct, struct_dir, "spec.json", spec_doc)
         _stage_json(staged_struct, struct_dir, "matrix.json", matrix_doc)
@@ -337,6 +433,9 @@ def _save_managed_project_locked(
                     src_art = staged_struct / fname
                     src_art.write_text(content, encoding="utf-8")
                     staged_pairs.append((src_art, struct_dir / fname))
+                    rel_key = f"structure/{fname}"
+                    staged_rel_paths.append(rel_key)
+                    file_sha256[rel_key] = _sha256_file(src_art)
 
         _stage_json(staged_data, data_dir, "synthesis.json", synthesis_doc)
         _stage_json(staged_data, data_dir, "em_sim.json", em_sim_doc)
@@ -351,7 +450,8 @@ def _save_managed_project_locked(
             for idx, (src_p, dst_p) in enumerate(staged_pairs):
                 bak_p: Path | None = None
                 if dst_p.is_file():
-                    bak_p = backup_dir / f"{idx}_{dst_p.name}"
+                    bak_p = backup_dir / staged_rel_paths[idx]
+                    bak_p.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(dst_p, bak_p)
                 _replace_with_retry(src_p, dst_p)
                 committed.append((dst_p, bak_p))
@@ -371,6 +471,7 @@ def _save_managed_project_locked(
                 "project_id": pid,
                 "name": name,
                 "updated_at": now_iso,
+                "file_sha256": dict(file_sha256),
                 "summary": {
                     "order": spec.get("order"),
                     "center_freq_mhz": spec.get("center_freq_mhz"),
@@ -386,11 +487,18 @@ def _save_managed_project_locked(
                     "has_cme": bool(bench_doc.get("cme_result")),
                     "has_cnc_tol": bool(em_sim_doc.get("em_cnc_tol")),
                 },
-                "structure_files": sorted(f.name for f in struct_dir.iterdir() if f.is_file()),
-                "data_files": sorted(f.name for f in data_dir.iterdir() if f.is_file()),
+                "structure_files": sorted(
+                    f.name
+                    for f in struct_dir.iterdir()
+                    if f.is_file() and not _is_auxiliary_file(f.name)
+                ),
+                "data_files": sorted(
+                    f.name
+                    for f in data_dir.iterdir()
+                    if f.is_file() and not _is_auxiliary_file(f.name)
+                ),
             }
-            _write_json_atomic(pdir / "project.json", manifest)
-            return manifest
+            _write_json_atomic(manifest_path, manifest)
         except Exception:
             # Roll back any already-replaced live files so structure/, data/, and project.json stay consistent!
             for dst_p, bak_p in reversed(committed):
@@ -402,6 +510,23 @@ def _save_managed_project_locked(
                 except OSError:
                     pass
             raise
+        # Commit succeeded: promote previous-generation live files to sibling `.bak` files.
+        # Backup promotion is best-effort and must never invalidate the committed generation.
+        for dst_p, bak_p in committed:
+            if bak_p is None or not bak_p.is_file():
+                continue
+            try:
+                old_bytes = bak_p.read_bytes()
+                if dst_p.suffix.lower() == ".json":
+                    parsed_old = json.loads(old_bytes.decode("utf-8"))
+                    if not isinstance(parsed_old, dict):
+                        continue
+                _backup_bytes_atomic(dst_p, old_bytes)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+        if old_manifest_bytes is not None:
+            _backup_bytes_atomic(manifest_path, old_manifest_bytes)
+        return manifest
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 
@@ -413,7 +538,7 @@ def list_managed_projects() -> list[dict[str, Any]]:
     for child in root.iterdir():
         if child.is_symlink() or not child.is_dir():
             continue
-        manifest_path = child / "project.json"
+        manifest_path = child / _MANIFEST_FILENAME
         if not manifest_path.is_file():
             continue
         try:
@@ -423,12 +548,20 @@ def list_managed_projects() -> list[dict[str, Any]]:
                 data_dir = child / "data"
                 mf["project_id"] = child.name
                 mf["structure_files"] = (
-                    sorted(f.name for f in struct_dir.iterdir() if f.is_file())
+                    sorted(
+                        f.name
+                        for f in struct_dir.iterdir()
+                        if f.is_file() and not _is_auxiliary_file(f.name)
+                    )
                     if struct_dir.is_dir()
                     else []
                 )
                 mf["data_files"] = (
-                    sorted(f.name for f in data_dir.iterdir() if f.is_file())
+                    sorted(
+                        f.name
+                        for f in data_dir.iterdir()
+                        if f.is_file() and not _is_auxiliary_file(f.name)
+                    )
                     if data_dir.is_dir()
                     else []
                 )
@@ -437,6 +570,123 @@ def list_managed_projects() -> list[dict[str, Any]]:
             continue
     items.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
     return items
+
+
+def _parse_manifest_bytes(raw: bytes) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _load_manifest_with_recovery(pdir: Path) -> tuple[dict[str, Any], bool]:
+    """Load `project.json`, recovering from `project.json.bak` when the live file is corrupt."""
+    manifest_path = pdir / _MANIFEST_FILENAME
+    bak_path = _backup_path(manifest_path)
+    if manifest_path.is_file():
+        try:
+            raw = manifest_path.read_bytes()
+        except OSError as exc:
+            raw = None
+            live_error = f"读取失败: {exc}"
+        else:
+            live_error = ""
+        if raw is not None:
+            parsed = _parse_manifest_bytes(raw)
+            if parsed is not None:
+                return parsed, False
+            live_error = "JSON 语法错误或清单不是对象"
+    else:
+        live_error = "清单文件缺失"
+    if bak_path.is_file():
+        try:
+            bak_raw = bak_path.read_bytes()
+        except OSError:
+            bak_raw = None
+        if bak_raw is not None:
+            bak_parsed = _parse_manifest_bytes(bak_raw)
+            if bak_parsed is not None:
+                try:
+                    _write_bytes_atomic(manifest_path, bak_raw)
+                except OSError:
+                    pass
+                return bak_parsed, True
+    if not manifest_path.is_file() and not bak_path.is_file():
+        raise FileNotFoundError(f"Project '{pdir.name}' not found.")
+    raise ProjectDataCorruptionError(
+        f"工程清单文件已损坏且无法从 .bak 恢复：{_MANIFEST_FILENAME}（{live_error}）",
+        damaged_files=[_MANIFEST_FILENAME],
+    )
+
+
+def _load_shard_json_integrity(
+    pdir: Path,
+    rel_key: str,
+    manifest_hashes: dict[str, Any],
+    backup_manifest_hashes: dict[str, Any],
+    backup_manifest_available: bool,
+) -> tuple[dict[str, Any], bool, str | None]:
+    """Load one JSON shard, recovering from its sibling `.bak` if corrupt.
+
+    Returns ``(doc, recovered_from_backup, restored_sha256)``.
+    """
+    target = pdir / rel_key
+    bak = _backup_path(target)
+    expected_raw = manifest_hashes.get(rel_key)
+    expected_hash = str(expected_raw).strip().lower() if isinstance(expected_raw, str) else ""
+    live_bytes: bytes | None = None
+    live_error: str | None = None
+    if target.is_file():
+        try:
+            live_bytes = target.read_bytes()
+        except OSError as exc:
+            live_error = f"读取失败: {exc}"
+        if live_bytes is not None:
+            try:
+                parsed = json.loads(live_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                live_error = f"JSON 语法错误: {exc}"
+            else:
+                if not isinstance(parsed, dict):
+                    live_error = "JSON 内容不是对象"
+                elif expected_hash and _sha256_bytes(live_bytes) != expected_hash:
+                    live_error = "SHA-256 校验值与清单不一致"
+                else:
+                    return parsed, False, None
+    elif expected_hash:
+        live_error = "文件缺失（清单中记录了校验值）"
+    else:
+        # Legacy manifests without checksums tolerate a missing optional shard.
+        return {}, False, None
+
+    # Live shard is damaged: try sibling `.bak` validated against `.bak` manifest checksums.
+    if bak.is_file():
+        try:
+            bak_bytes = bak.read_bytes()
+            bak_doc = json.loads(bak_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            bak_bytes = None
+            bak_doc = None
+        if bak_bytes is not None and isinstance(bak_doc, dict):
+            bak_expected_raw = backup_manifest_hashes.get(rel_key)
+            bak_expected = (
+                str(bak_expected_raw).strip().lower() if isinstance(bak_expected_raw, str) else ""
+            )
+            bak_hash_ok = (not bak_expected) or (_sha256_bytes(bak_bytes) == bak_expected)
+            if bak_hash_ok:
+                try:
+                    _write_bytes_atomic(target, bak_bytes)
+                except OSError:
+                    pass
+                return bak_doc, True, _sha256_bytes(bak_bytes)
+            live_error = f"{live_error or '受损'}；备份文件校验失败"
+        elif backup_manifest_available:
+            live_error = f"{live_error or '受损'}；备份文件不可读或已损坏"
+    raise ProjectDataCorruptionError(
+        f"工程分片文件已损坏且无法从 .bak 恢复：{rel_key}（{live_error or '未知原因'}）",
+        damaged_files=[rel_key],
+    )
 
 
 def load_managed_project(project_id: str) -> dict[str, Any]:
@@ -448,20 +698,63 @@ def load_managed_project(project_id: str) -> dict[str, Any]:
 
 def _load_managed_project_locked(project_id: str) -> dict[str, Any]:
     pdir = _resolve_project_dir(project_id, strict=True)
-    manifest = _read_json_dict_safe(pdir / "project.json", allow_corrupt=True)
-    if not manifest:
-        raise FileNotFoundError(f"Project '{project_id}' not found.")
+    manifest, manifest_recovered = _load_manifest_with_recovery(pdir)
+    manifest_hashes = (
+        manifest.get("file_sha256") if isinstance(manifest.get("file_sha256"), dict) else {}
+    )
+    bak_manifest_path = _backup_path(pdir / _MANIFEST_FILENAME)
+    backup_manifest = (
+        _read_json_dict_safe(bak_manifest_path, allow_corrupt=True)
+        if bak_manifest_path.is_file()
+        else {}
+    )
+    backup_manifest_available = bool(backup_manifest)
+    backup_hashes = (
+        backup_manifest.get("file_sha256")
+        if isinstance(backup_manifest.get("file_sha256"), dict)
+        else {}
+    )
 
-    struct_dir = pdir / "structure"
-    data_dir = pdir / "data"
-    spec_doc = _read_json_dict_safe(struct_dir / "spec.json", allow_corrupt=True)
-    matrix_doc = _read_json_dict_safe(struct_dir / "matrix.json", allow_corrupt=True)
-    cavity_doc = _read_json_dict_safe(struct_dir / "cavity_config.json", allow_corrupt=True)
+    shard_docs: dict[str, dict[str, Any]] = {}
+    recovered_shards: list[str] = []
+    updated_hashes = dict(manifest_hashes)
+    for rel_key in _STANDARD_SHARD_FILES:
+        doc, recovered, restored_sha = _load_shard_json_integrity(
+            pdir,
+            rel_key,
+            manifest_hashes,
+            backup_hashes,
+            backup_manifest_available,
+        )
+        shard_docs[rel_key] = doc
+        if recovered:
+            recovered_shards.append(rel_key)
+            if restored_sha:
+                updated_hashes[rel_key] = restored_sha
+    if recovered_shards or manifest_recovered:
+        if recovered_shards:
+            manifest = dict(manifest)
+            manifest["file_sha256"] = updated_hashes
+            previous_recovered = manifest.get("recovered_from_backup")
+            recovered_list = (
+                list(previous_recovered) if isinstance(previous_recovered, list) else []
+            )
+            for rel_key in recovered_shards:
+                if rel_key not in recovered_list:
+                    recovered_list.append(rel_key)
+            manifest["recovered_from_backup"] = recovered_list
+            try:
+                _write_json_atomic(pdir / _MANIFEST_FILENAME, manifest)
+            except OSError:
+                pass
 
-    synthesis_doc = _read_json_dict_safe(data_dir / "synthesis.json", allow_corrupt=True)
-    em_sim_doc = _read_json_dict_safe(data_dir / "em_sim.json", allow_corrupt=True)
-    bench_doc = _read_json_dict_safe(data_dir / "bench_cat_cme.json", allow_corrupt=True)
-    reliability_doc = _read_json_dict_safe(data_dir / "reliability.json", allow_corrupt=True)
+    spec_doc = shard_docs["structure/spec.json"]
+    matrix_doc = shard_docs["structure/matrix.json"]
+    cavity_doc = shard_docs["structure/cavity_config.json"]
+    synthesis_doc = shard_docs["data/synthesis.json"]
+    em_sim_doc = shard_docs["data/em_sim.json"]
+    bench_doc = shard_docs["data/bench_cat_cme.json"]
+    reliability_doc = shard_docs["data/reliability.json"]
 
     cached_results = {
         "synthesized_baseline": synthesis_doc.get("synthesized_baseline"),
@@ -628,12 +921,24 @@ def _rebuild_manifest_from_disk(
     )
     fallback_name = existing.get("name") or pid
     name = str(spec.get("name") or fallback_name or pid)
+    file_sha256: dict[str, str] = {}
+    for sub, directory in (("structure", struct_dir), ("data", data_dir)):
+        if not directory.is_dir():
+            continue
+        for fpath in sorted(directory.iterdir()):
+            if not fpath.is_file() or fpath.is_symlink() or _is_auxiliary_file(fpath.name):
+                continue
+            try:
+                file_sha256[f"{sub}/{fpath.name}"] = _sha256_file(fpath)
+            except OSError:
+                continue
     manifest: dict[str, Any] = {
         "schema_version": 5,
         "generation": prev_gen + 1,
         "project_id": pid,
         "name": name,
         "updated_at": now_iso,
+        "file_sha256": file_sha256,
         "summary": {
             "order": spec.get("order"),
             "center_freq_mhz": spec.get("center_freq_mhz"),
@@ -653,10 +958,18 @@ def _rebuild_manifest_from_disk(
             "has_cme": bool(bench_doc.get("cme_result")),
             "has_cnc_tol": bool(em_sim_doc.get("em_cnc_tol")),
         },
-        "structure_files": sorted(f.name for f in struct_dir.iterdir() if f.is_file())
+        "structure_files": sorted(
+            f.name
+            for f in struct_dir.iterdir()
+            if f.is_file() and not _is_auxiliary_file(f.name)
+        )
         if struct_dir.is_dir()
         else [],
-        "data_files": sorted(f.name for f in data_dir.iterdir() if f.is_file())
+        "data_files": sorted(
+            f.name
+            for f in data_dir.iterdir()
+            if f.is_file() and not _is_auxiliary_file(f.name)
+        )
         if data_dir.is_dir()
         else [],
     }
@@ -697,7 +1010,11 @@ def _snapshot_project_revision_locked(
             "revision_tag": clean_tag,
             "created_at": now_iso,
             "note": note,
-            "structure_files": sorted(f.name for f in (rev_root / "structure").iterdir() if f.is_file())
+            "structure_files": sorted(
+                f.name
+                for f in (rev_root / "structure").iterdir()
+                if f.is_file() and not _is_auxiliary_file(f.name)
+            )
             if (rev_root / "structure").is_dir()
             else [],
         }

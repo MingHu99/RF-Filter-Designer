@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
+
+# ruff: noqa: F821  # PyInstaller injects SPECPATH/Analysis/PYZ/EXE/COLLECT into spec globals
 
 REPO_ROOT = Path(SPECPATH).resolve().parent
 BACKEND_DIR = REPO_ROOT / "backend"
@@ -49,6 +52,10 @@ if CYTHON_STAGE is not None:
                 continue
             if _f.suffix == ".py":
                 if _f.name == "aedt_worker.py":
+                    continue
+                # Keep excluded plain bridge modules (e.g. standalone bridge_em/server.py)
+                # consistent with the non-Cython `_excluded_mods` set below.
+                if _f.relative_to(CYTHON_STAGE).as_posix() == "bridge_em/server.py":
                     continue
                 _rel = _f.relative_to(CYTHON_STAGE).with_suffix("")
                 _parts = list(_rel.parts)
@@ -84,10 +91,29 @@ if _version_file.is_file():
 binaries: list[tuple[str, str]] = []
 
 # Bundle integrated native openEMS / Gmsh / Palace solvers when staged under repo solvers/
+_OPENEMS_SKIP_DIRS = frozenset({"include", "ctb"})
+_OPENEMS_SKIP_SUFFIXES = frozenset({".lib"})
 for _solver_sub in ("openems", "gmsh", "palace"):
     _solver_path = SOLVERS_DIR / _solver_sub
     if _solver_path.is_dir():
-        datas.append((str(_solver_path), f"solvers/{_solver_sub}"))
+        if _solver_sub == "openems":
+            # Ship only runtime binaries/resources: skip C++ headers, CTB test binaries, and .lib import libs.
+            for _f in sorted(_solver_path.rglob("*")):
+                if not _f.is_file():
+                    continue
+                _rel = _f.relative_to(_solver_path)
+                if any(_part.lower() in _OPENEMS_SKIP_DIRS for _part in _rel.parts[:-1]):
+                    continue
+                if _f.suffix.lower() in _OPENEMS_SKIP_SUFFIXES or _f.suffix.lower() == ".pyc":
+                    continue
+                _dest = (
+                    f"solvers/{_solver_sub}"
+                    if len(_rel.parts) == 1
+                    else f"solvers/{_solver_sub}/{_rel.parent.as_posix()}"
+                )
+                datas.append((str(_f), _dest))
+        else:
+            datas.append((str(_solver_path), f"solvers/{_solver_sub}"))
 
 # Bundle Python `gmsh` package DLLs when installed in backend/.venv
 try:
@@ -147,6 +173,9 @@ excludes = [
     "IPython",
     "jupyter",
     "notebook",
+    "Cython",
+    "setuptools",
+    "pkg_resources",
     "pandas.tests",
     "scipy.tests",
     "numpy.tests",
