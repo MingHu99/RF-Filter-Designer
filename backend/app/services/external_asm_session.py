@@ -839,7 +839,7 @@ class ExternalAsmSessionManager:
                     int(h.get("iteration") or 0) for h in loaded_history if isinstance(h, dict)
                 ]
                 candidate_iters.extend(int(sd["iteration"]) for sd in (doc.get("snapshots") or []))
-                loaded_iteration_count = max([len(loaded_history), *candidate_iters, 0])
+                loaded_iteration_count = max([len(loaded_history), 0] + candidate_iters)
             sess = ExternalAsmSession(
                 session_id=str(doc["session_id"]),
                 filter_kind=filter_kind,

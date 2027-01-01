@@ -143,15 +143,19 @@ def test_updater_launch_requires_verified_sha_and_detects_disk_tamper(
     saved_path = Path(ok_done["saved_path"])
     assert saved_path.read_bytes() == payload
     launched = app_updater.launch_downloaded_installer(ok_job["download_id"])
-    assert launched["launched"] is True and launched["mode"] == "installer"
-    assert len(started_calls) == 1
+    expected_starts = 1 if os.name == "nt" else 0
+    if os.name == "nt":
+        assert launched["launched"] is True and launched["mode"] == "installer"
+    else:
+        assert launched["launched"] is False and launched["mode"] == "manual"
+    assert len(started_calls) == expected_starts
 
     # 3. Tampering with the on-disk installer after download must block launch.
     saved_path.write_bytes(b"tampered-on-disk-bytes")
     with pytest.raises(ValueError) as exc_tamper:
         app_updater.launch_downloaded_installer(ok_job["download_id"])
     assert "SHA-256" in str(exc_tamper.value) and "篡改" in str(exc_tamper.value)
-    assert len(started_calls) == 1
+    assert len(started_calls) == expected_starts
     assert app_updater.get_release_download_status(ok_job["download_id"])["sha256_verified"] is False
 
 
