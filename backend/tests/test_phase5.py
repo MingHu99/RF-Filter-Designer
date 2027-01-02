@@ -201,6 +201,7 @@ def test_independent_bridge_em_process_and_phase5_apis_without_hfss() -> None:
     assert r_cal.json()["data"]["estimated_qu"] > 1000.0
 
     # Evanescent iris-wall physics: thicker wall attenuates k_ij more, requiring wider calibrated iris apertures
+    # (tested at realizable 50 MHz BW inside compact 20 mm cavity so 5.0 mm septum walls remain below 0.90*W clamp)
     cm_cq = synthesize_coupling_matrix(6, 25.0, [1.5j, -1.5j], topology="cq").matrix
     mat_cq = cm_cq.matrix.tolist()
     r_thin = client.post(
@@ -208,7 +209,7 @@ def test_independent_bridge_em_process_and_phase5_apis_without_hfss() -> None:
         json={
             "matrix": mat_cq,
             "center_freq_mhz": 2400.0,
-            "bandwidth_mhz": 100.0,
+            "bandwidth_mhz": 50.0,
             "filter_kind": "coaxial_cavity",
             "cavity_width_mm": 20.0,
             "iris_thickness_mm": 1.5,
@@ -219,7 +220,7 @@ def test_independent_bridge_em_process_and_phase5_apis_without_hfss() -> None:
         json={
             "matrix": mat_cq,
             "center_freq_mhz": 2400.0,
-            "bandwidth_mhz": 100.0,
+            "bandwidth_mhz": 50.0,
             "filter_kind": "coaxial_cavity",
             "cavity_width_mm": 20.0,
             "iris_thickness_mm": 3.0,
@@ -230,7 +231,7 @@ def test_independent_bridge_em_process_and_phase5_apis_without_hfss() -> None:
         json={
             "matrix": mat_cq,
             "center_freq_mhz": 2400.0,
-            "bandwidth_mhz": 100.0,
+            "bandwidth_mhz": 50.0,
             "filter_kind": "coaxial_cavity",
             "cavity_width_mm": 20.0,
             "iris_thickness_mm": 5.0,
@@ -254,7 +255,7 @@ def test_independent_bridge_em_process_and_phase5_apis_without_hfss() -> None:
         json={
             "matrix": mat_cq,
             "center_freq_mhz": 2400.0,
-            "bandwidth_mhz": 100.0,
+            "bandwidth_mhz": 50.0,
             "filter_kind": "coaxial_cavity",
             "cavity_width_mm": 20.0,
             "iris_thickness_mm": 3.0,
@@ -267,7 +268,7 @@ def test_independent_bridge_em_process_and_phase5_apis_without_hfss() -> None:
         json={
             "matrix": mat_cq,
             "center_freq_mhz": 2400.0,
-            "bandwidth_mhz": 100.0,
+            "bandwidth_mhz": 50.0,
             "filter_kind": "coaxial_cavity",
             "cavity_width_mm": 20.0,
             "iris_thickness_mm": 3.0,

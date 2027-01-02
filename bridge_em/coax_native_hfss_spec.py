@@ -10,6 +10,7 @@ from bridge_em.coax_params import (
     is_cascaded_triplet_coax_params,
     is_cul_de_sac_coax_params,
     is_u_folded_coax_params,
+    resolve_cascaded_triplet_centers_xy,
     resolve_cascaded_triplet_layout,
 )
 from bridge_em.coax_subassemblies_cross import (
@@ -331,29 +332,37 @@ def extract_native_coax_hfss_spec(
     elif use_ct:
         from bridge_em.coax_layouts_advanced_3d import resolve_ct_iris_widths
 
-        ct_layout = resolve_cascaded_triplet_layout(n, iris_widths, cross_iris)
-        base_order_ct, apex_entries_ct = ct_layout if ct_layout is not None else (list(range(n)), [])
+        ct_centers_res = resolve_cascaded_triplet_centers_xy(n, w, t_iris, iris_widths, cross_iris)
+        if ct_centers_res is not None:
+            base_order_ct, signed_apex_ct, raw_centers_ct = ct_centers_res
+            apex_entries_ct = [(m, c_l) for m, c_l, _s in signed_apex_ct]
+        else:
+            ct_layout = resolve_cascaded_triplet_layout(n, iris_widths, cross_iris)
+            base_order_ct, apex_entries_ct = ct_layout if ct_layout is not None else (list(range(n)), [])
+            signed_apex_ct = [
+                (m, c_l, 1 if (k_a % 2 == 0) else -1)
+                for k_a, (m, c_l) in enumerate(apex_entries_ct)
+            ]
+            raw_centers_ct = [(0.0, 0.0)] * n
         ct_widths = resolve_ct_iris_widths(w, t_iris, iris_widths, apex_entries_ct)
         iris_widths = list(ct_widths.effective)
         n_base_ct = len(base_order_ct)
         t_mid = t_iris
         inner_len_x = n_base_ct * w + (n_base_ct - 1) * t_iris
         x_min_in = -0.5 * inner_len_x
-        cy_base_ct = -0.5 * (w + t_mid)
-        cy_apex_ct = 0.5 * (w + t_mid)
-        centers = [[0.0, 0.0] for _ in range(n)]
-        col_cx_ct: list[float] = []
-        for col_idx, res_i in enumerate(base_order_ct):
-            cx_c = x_min_in + 0.5 * w + col_idx * (w + t_iris)
-            col_cx_ct.append(cx_c)
-            centers[res_i] = [round(cx_c, 4), round(cy_base_ct, 4)]
-        for apex_res, c_left in apex_entries_ct:
-            cx_a = 0.5 * (col_cx_ct[c_left] + col_cx_ct[c_left + 1])
-            centers[apex_res] = [round(cx_a, 4), round(cy_apex_ct, 4)]
+        centers = [[round(cx_c, 4), round(cy_c, 4)] for cx_c, cy_c in raw_centers_ct]
+        has_neg_apex_ct = any(s_y < 0 for _m, _cl, s_y in signed_apex_ct)
+        p2_on_pos_y_ct = any(
+            c_l == n_base_ct - 2 and s_y < 0 for _m, c_l, s_y in signed_apex_ct
+        )
         outer_x_neg = 0.5 * inner_len_x + walls["t_x_in"]
         outer_x_pos = 0.5 * inner_len_x + walls["t_x_out"]
-        outer_y_neg = w + 0.5 * t_mid + walls["t_y_neg"]
-        outer_y_pos = w + 0.5 * t_mid + walls["t_y_pos"]
+        outer_y_neg = (
+            (1.5 * w + t_mid + walls["t_y_neg"])
+            if has_neg_apex_ct
+            else (0.5 * w + walls["t_y_neg"])
+        )
+        outer_y_pos = 1.5 * w + t_mid + walls["t_y_pos"]
         outer_x = max(outer_x_neg, outer_x_pos)
         outer_y = max(outer_y_neg, outer_y_pos)
     elif use_box_grid:
@@ -1189,6 +1198,8 @@ def extract_native_coax_hfss_spec(
         else:  # side_wall
             if use_folded or use_box_grid:
                 axis, sign = "Y", (1.0 if p_idx == 1 else -1.0)
+            elif use_ct and p_idx == 2 and p2_on_pos_y_ct:
+                axis, sign = "Y", 1.0
             else:
                 axis, sign = "Y", -1.0
 

@@ -309,27 +309,91 @@ def resolve_top_dielectric_loading(
     )
 
 
+def compute_coaxial_open_end_fringe_capacitance_f(
+    *,
+    perimeter_m: float,
+    radial_wall_clearance_m: float,
+    gap_m: float,
+    er_bg: float = 1.0,
+) -> float:
+    """Whinnery-Jamieson / Marcuvitz / Somlo coaxial open-end radial & lid fringing capacitance.
+
+    Models the 3D electric-flux discontinuity from the post outer perimeter (``perimeter_m``)
+    to both the top ground lid at axial gap ``gap_m`` (Schwarz-Christoffel 90-deg corner factor
+    ``2/pi * ln(1 + alpha * s / g)``) and the outer cavity side walls at radial clearance ``s``
+    (Somlo open-ended coaxial inner-conductor step baseline ``c_step``). Strictly positive and
+    monotonically decreasing in ``gap_m`` across all ``g > 0`` and ``b > d > 0``.
+    """
+    s_eff_m = max(1e-6, float(radial_wall_clearance_m))
+    g_eff_m = max(1e-6, float(gap_m))
+    cf_norm = 0.5083 + (2.0 / math.pi) * math.log(1.0 + 0.3825 * (s_eff_m / g_eff_m))
+    return EPS0 * max(1.0, float(er_bg)) * max(0.0, float(perimeter_m)) * cf_norm
+
+
+def compute_coaxial_open_end_capacitance_f(
+    *,
+    top_area_m2: float,
+    perimeter_m: float,
+    outer_diameter_mm: float,
+    eff_inner_span_mm: float,
+    gap_mm: float,
+    er_bg: float = 1.0,
+) -> float:
+    """Total unloaded open-end capacitance ``C_pp + C_fringe(b, d, g)`` for a coaxial post."""
+    g_m = max(float(gap_mm), 0.08) * 1e-3
+    b_mm = max(0.2, float(outer_diameter_mm))
+    s_m = max(1e-6, 0.5 * max(0.02 * b_mm, b_mm - float(eff_inner_span_mm)) * 1e-3)
+    er_eff = max(1.0, float(er_bg))
+    c_pp = EPS0 * er_eff * max(0.0, float(top_area_m2)) / g_m
+    c_fringe = compute_coaxial_open_end_fringe_capacitance_f(
+        perimeter_m=perimeter_m,
+        radial_wall_clearance_m=s_m,
+        gap_m=g_m,
+        er_bg=er_eff,
+    )
+    return c_pp + c_fringe
+
+
 def compute_straight_rod_top_capacitance_f(
     *,
     rod_diameter_mm: float,
     gap_mm: float,
     er_bg: float,
     resolved_diel: ResolvedTopDielectricGeometry | None,
+    outer_diameter_mm: float | None = None,
 ) -> tuple[float, float, float]:
     """Compute top-end capacitance (excluding tuning screw delta) for circular straight_rod.
 
     Returns ``(c_top_f, c_diel_branch_f, eta_diel_in_branch)`` where:
-    - ``c_top_f`` smoothly reduces to ``1.35 * EPS0 * er_bg * A_post / g`` when disabled,
+    - ``c_top_f`` smoothly reduces to ``compute_coaxial_open_end_capacitance_f`` when disabled,
       ``t_d -> 0``, or ``er_d -> er_bg``.
     - ``eta_diel_in_branch`` is the electric-energy fraction inside the ceramic slice
       within the series two-layer dielectric-air branch.
     """
     r_rod = 0.5 * rod_diameter_mm * 1e-3
     post_area_m2 = math.pi * r_rod * r_rod
+    perim_m = 2.0 * math.pi * r_rod
     g_m = max(gap_mm, 0.08) * 1e-3
 
+    if outer_diameter_mm is not None and math.isfinite(outer_diameter_mm) and outer_diameter_mm > rod_diameter_mm:
+        b_mm = float(outer_diameter_mm)
+    elif resolved_diel is not None and resolved_diel.enabled and resolved_diel.outer_diameter_mm > 0.0:
+        b_mm = float(resolved_diel.outer_diameter_mm + 2.0 * max(0.0, resolved_diel.wall_clearance_mm))
+    elif resolved_diel is not None and resolved_diel.wall_clearance_mm > 0.0:
+        b_mm = float(rod_diameter_mm + 2.0 * resolved_diel.wall_clearance_mm)
+    else:
+        b_mm = 3.59112 * float(rod_diameter_mm)
+
+    s_m = max(1e-6, 0.5 * max(0.02 * b_mm, b_mm - float(rod_diameter_mm)) * 1e-3)
+    c_fringe_air = compute_coaxial_open_end_fringe_capacitance_f(
+        perimeter_m=perim_m,
+        radial_wall_clearance_m=s_m,
+        gap_m=g_m,
+        er_bg=er_bg,
+    )
+
     if resolved_diel is None or not resolved_diel.enabled or resolved_diel.thickness_mm <= 0.0:
-        return (1.35 * EPS0 * er_bg * post_area_m2 / g_m, 0.0, 0.0)
+        return (EPS0 * er_bg * post_area_m2 / g_m + c_fringe_air, 0.0, 0.0)
 
     t_m = resolved_diel.thickness_mm * 1e-3
     g_air_m = max(0.02e-3, g_m - t_m)
@@ -341,8 +405,7 @@ def compute_straight_rod_top_capacitance_f(
     # Area-partitioned two-layer series capacitance over covered annulus + air parallel plate
     c_cov_pp = EPS0 * resolved_diel.covered_area_m2 / g_eff_m
     c_uncov_pp = EPS0 * er_bg * resolved_diel.uncovered_post_area_m2 / g_m
-    # Preserve exact 0.35 air-fringing baseline and add bounded dielectric-edge & overhang fringing
-    c_fringe_air = 0.35 * EPS0 * er_bg * post_area_m2 / g_m
+    # Preserve exact Whinnery-Jamieson/Somlo air-fringing baseline and add bounded dielectric-edge & overhang fringing
     c_fringe_diel = 0.12 * EPS0 * resolved_diel.covered_area_m2 * delta_inv_g * fill_ratio
     c_overhang = 0.25 * EPS0 * resolved_diel.overhang_area_m2 * delta_inv_g
 

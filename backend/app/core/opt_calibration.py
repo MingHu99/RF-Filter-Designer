@@ -15,12 +15,17 @@ import numpy as np
 from app.core.coax_loading import TopDielectricRingSpec
 from app.core.dimension import (
     CONDUCTIVITY_S_PER_M,
-    _effective_coaxial_inner_mm,
     dimension_coaxial_cavity,
     dimension_microstrip_coupled_line,
     effective_square_cavity_bore_mm,
     simulate_single_resonator_unit,
     solve_coaxial_rod_length_mm,
+)
+from app.core.dimension_unit_sim import (
+    compute_coaxial_direct_tap_qe,
+    compute_coaxial_inductive_iris_k,
+    solve_coaxial_direct_tap_height_mm,
+    solve_coaxial_iris_width_mm,
 )
 from app.core.matrix import CouplingMatrix
 from app.core.response import simulate_coupling_matrix
@@ -392,6 +397,15 @@ def build_initial_physical_design(
     tuning_screw_diameters_mm: tuple[float, ...] | None = None,
     tuning_screw_depth_mm: float = 0.0,
     tuning_screw_depths_mm: tuple[float, ...] | None = None,
+    iris_thickness_mm: float | None = None,
+    iris_coupling_screw_depth_mm: float = 0.0,
+    cross_coupling_style: str = "capacitive_probe",
+    port_face: Literal["side_wall", "end_wall", "bottom_floor"] = "end_wall",
+    tap_connection_style: Literal["integral_arm", "bent_pin"] = "integral_arm",
+    tap_arm_width_mm: float | None = None,
+    tap_arm_thickness_mm: float | None = None,
+    tap_wall_clearance_mm: float | None = None,
+    port_heights_mm: tuple[float, float] | None = None,
 ) -> FineEmDesignVector:
     """Synthesize analytical initial 3D physical dimensions from a coupling matrix."""
     cross_pairs = _validate_em_realizable_matrix(cm)
@@ -540,7 +554,28 @@ def build_initial_physical_design(
             else None
         )
         eff_hat_h = float(top_hat_thickness_mm) if eff_hat_d is not None else 0.0
-        min_iris_mm = min(1.5, max(0.30, cavity_width_mm * 0.16))
+        min_iris_mm = min(1.5, max(0.30, cavity_width_mm * 0.12))
+        min_fin_mm = 0.20 if cavity_width_mm < 6.0 else 1.20
+        max_main_iris_mm = min(
+            cavity_width_mm * 0.90,
+            max(min_iris_mm + 0.15, cavity_width_mm - min_fin_mm),
+        )
+        eff_iris_t_mm = (
+            max(0.10, float(iris_thickness_mm))
+            if iris_thickness_mm is not None
+            else min(2.5, max(0.20, (2.0 / 24.0) * cavity_width_mm))
+        )
+        eff_iris_sc_d = max(0.0, float(iris_coupling_screw_depth_mm))
+        has_non_adj_init = any(
+            abs(float(m[i, j])) > 1e-4 for i in range(1, n + 1) for j in range(i + 2, n + 1)
+        )
+        is_u_folded_init = (
+            (not is_box_grid)
+            and (not is_cul_de_sac)
+            and has_non_adj_init
+            and n >= 4
+            and (n % 2 == 0)
+        )
         if eff_channel_mode == "open_channel":
             max_post_span = (
                 max(eff_rod_dia, eff_hat_d or eff_rod_dia)
@@ -598,17 +633,40 @@ def build_initial_physical_design(
                 else:
                     if not math.isfinite(v) or v <= 0.2:
                         raise ValueError("iris_widths_mm must have finite values > 0.2 mm for active couplings.")
-                    iris_widths.append(float(np.clip(v, min_iris_mm, cavity_width_mm * 0.88)))
+                    iris_widths.append(float(np.clip(v, min_iris_mm, max_main_iris_mm)))
         else:
             iris_widths = []
             for i in range(1, n):
                 if abs(float(m[i, i + 1])) <= 1e-6:
                     iris_widths.append(0.0)
                     continue
-                k_ij = max(0.002, abs(float(m[i, i + 1])) * fbw)
-                w_mm = cavity_width_mm * ((k_ij / 0.14) ** (1.0 / 3.0))
-                iris_widths.append(float(np.clip(w_mm, min_iris_mm, cavity_width_mm * 0.85)))
-        max_cross_iris_mm = cavity_width_mm * (0.85 if (is_box_grid or is_cul_de_sac) else 0.82)
+                k_ij = max(1e-4, abs(float(m[i, i + 1])) * fbw)
+                if is_u_folded_init and i == n // 2:
+                    k_ij = k_ij / 0.93
+                w_mm = solve_coaxial_iris_width_mm(
+                    k_ij,
+                    cavity_width_mm=cavity_width_mm,
+                    cavity_height_mm=eff_cav_h,
+                    rod_diameter_mm=eff_rod_dia,
+                    rod_length_mm=l0,
+                    iris_thickness_mm=eff_iris_t_mm,
+                    center_freq_mhz=center_freq_mhz,
+                    cross_section=cross_section,
+                    cavity_corner_radius_mm=cavity_corner_radius_mm,
+                    post_cross_section=eff_post_xs,
+                    post_style=post_style,
+                    top_hat_diameter_mm=eff_hat_d,
+                    top_hat_thickness_mm=eff_hat_h if eff_hat_d is not None else None,
+                    iris_coupling_screw_depth_mm=eff_iris_sc_d,
+                    cross_coupling_style=cross_coupling_style,
+                    min_iris_mm=min_iris_mm,
+                    max_iris_mm=max_main_iris_mm,
+                )
+                iris_widths.append(w_mm)
+        max_cross_iris_mm = min(
+            max_main_iris_mm,
+            cavity_width_mm * (0.90 if (is_box_grid or is_cul_de_sac) else 0.85),
+        )
         if cross_dims_mm is not None and cross_pairs:
             if len(cross_dims_mm) != len(cross_pairs) or any(not math.isfinite(v) or v <= 0.2 for v in cross_dims_mm):
                 raise ValueError(f"cross_dims_mm must have length {len(cross_pairs)} with values > 0.2 mm.")
@@ -616,9 +674,129 @@ def build_initial_physical_design(
         else:
             cross_dims = []
             for ci, cj in cross_pairs:
-                k_c = max(0.001, abs(float(m[ci, cj])) * fbw)
-                wc_mm = cavity_width_mm * ((k_c / 0.14) ** (1.0 / 3.0))
-                cross_dims.append(float(np.clip(wc_mm, min_iris_mm, max_cross_iris_mm)))
+                raw_mc = float(m[ci, cj])
+                k_c = max(1e-4, abs(raw_mc) * fbw)
+                is_pos_ortho = (is_box_grid or is_cul_de_sac) and raw_mc > 0.0
+                if is_pos_ortho:
+                    wc_mm = solve_coaxial_iris_width_mm(
+                        k_c,
+                        cavity_width_mm=cavity_width_mm,
+                        cavity_height_mm=eff_cav_h,
+                        rod_diameter_mm=eff_rod_dia,
+                        rod_length_mm=l0,
+                        iris_thickness_mm=eff_iris_t_mm,
+                        center_freq_mhz=center_freq_mhz,
+                        cross_section=cross_section,
+                        cavity_corner_radius_mm=cavity_corner_radius_mm,
+                        post_cross_section=eff_post_xs,
+                        post_style=post_style,
+                        top_hat_diameter_mm=eff_hat_d,
+                        top_hat_thickness_mm=eff_hat_h if eff_hat_d is not None else None,
+                        iris_coupling_screw_depth_mm=eff_iris_sc_d,
+                        cross_coupling_style=cross_coupling_style,
+                        min_iris_mm=min_iris_mm,
+                        max_iris_mm=max_cross_iris_mm,
+                    )
+                elif cross_coupling_style == "capacitive_probe":
+                    # Capacitive flying E-probe decouples from magnetic SIR stem/top-hat E-H cancellation
+                    l_ref_probe = 0.21 * (299_792.458 / max(1.0, center_freq_mhz))
+                    wc_mm = solve_coaxial_iris_width_mm(
+                        k_c,
+                        cavity_width_mm=cavity_width_mm,
+                        cavity_height_mm=eff_cav_h,
+                        rod_diameter_mm=eff_rod_dia,
+                        rod_length_mm=l_ref_probe,
+                        iris_thickness_mm=eff_iris_t_mm,
+                        center_freq_mhz=center_freq_mhz,
+                        cross_section=cross_section,
+                        cavity_corner_radius_mm=cavity_corner_radius_mm,
+                        post_cross_section="circular",
+                        post_style="straight_rod",
+                        iris_coupling_screw_depth_mm=0.0,
+                        cross_coupling_style="inductive_iris",
+                        min_iris_mm=min_iris_mm,
+                        max_iris_mm=min(max_cross_iris_mm, cavity_width_mm * 0.78),
+                    )
+                elif cross_coupling_style == "reversed_post":
+                    wc_mm = solve_coaxial_iris_width_mm(
+                        k_c / 1.28,
+                        cavity_width_mm=cavity_width_mm,
+                        cavity_height_mm=eff_cav_h,
+                        rod_diameter_mm=eff_rod_dia,
+                        rod_length_mm=l0,
+                        iris_thickness_mm=eff_iris_t_mm,
+                        center_freq_mhz=center_freq_mhz,
+                        cross_section=cross_section,
+                        cavity_corner_radius_mm=cavity_corner_radius_mm,
+                        post_cross_section=eff_post_xs,
+                        post_style="straight_rod",
+                        iris_coupling_screw_depth_mm=eff_iris_sc_d,
+                        cross_coupling_style="inductive_iris",
+                        min_iris_mm=min_iris_mm,
+                        max_iris_mm=max_cross_iris_mm,
+                    )
+                elif cross_coupling_style == "coupling_screw_window":
+                    wc_mm = solve_coaxial_iris_width_mm(
+                        k_c,
+                        cavity_width_mm=cavity_width_mm,
+                        cavity_height_mm=eff_cav_h,
+                        rod_diameter_mm=eff_rod_dia,
+                        rod_length_mm=l0,
+                        iris_thickness_mm=eff_iris_t_mm,
+                        center_freq_mhz=center_freq_mhz,
+                        cross_section=cross_section,
+                        cavity_corner_radius_mm=cavity_corner_radius_mm,
+                        post_cross_section=eff_post_xs,
+                        post_style=post_style,
+                        top_hat_diameter_mm=eff_hat_d,
+                        top_hat_thickness_mm=eff_hat_h if eff_hat_d is not None else None,
+                        iris_coupling_screw_depth_mm=max(2.5, eff_iris_sc_d),
+                        cross_coupling_style="coupling_screw_window",
+                        min_iris_mm=min_iris_mm,
+                        max_iris_mm=max_cross_iris_mm,
+                    )
+                elif cross_coupling_style == "interdigital_inline":
+                    pair_style = "interdigital_inline" if ((cj - ci) % 2 == 1) else "inductive_iris"
+                    wc_mm = solve_coaxial_iris_width_mm(
+                        k_c,
+                        cavity_width_mm=cavity_width_mm,
+                        cavity_height_mm=eff_cav_h,
+                        rod_diameter_mm=eff_rod_dia,
+                        rod_length_mm=l0,
+                        iris_thickness_mm=eff_iris_t_mm,
+                        center_freq_mhz=center_freq_mhz,
+                        cross_section=cross_section,
+                        cavity_corner_radius_mm=cavity_corner_radius_mm,
+                        post_cross_section=eff_post_xs,
+                        post_style=post_style,
+                        top_hat_diameter_mm=eff_hat_d,
+                        top_hat_thickness_mm=eff_hat_h if eff_hat_d is not None else None,
+                        iris_coupling_screw_depth_mm=eff_iris_sc_d,
+                        cross_coupling_style=pair_style,
+                        min_iris_mm=min_iris_mm,
+                        max_iris_mm=max_cross_iris_mm,
+                    )
+                else:
+                    wc_mm = solve_coaxial_iris_width_mm(
+                        k_c,
+                        cavity_width_mm=cavity_width_mm,
+                        cavity_height_mm=eff_cav_h,
+                        rod_diameter_mm=eff_rod_dia,
+                        rod_length_mm=l0,
+                        iris_thickness_mm=eff_iris_t_mm,
+                        center_freq_mhz=center_freq_mhz,
+                        cross_section=cross_section,
+                        cavity_corner_radius_mm=cavity_corner_radius_mm,
+                        post_cross_section=eff_post_xs,
+                        post_style=post_style,
+                        top_hat_diameter_mm=eff_hat_d,
+                        top_hat_thickness_mm=eff_hat_h if eff_hat_d is not None else None,
+                        iris_coupling_screw_depth_mm=eff_iris_sc_d,
+                        cross_coupling_style="inductive_iris",
+                        min_iris_mm=min_iris_mm,
+                        max_iris_mm=max_cross_iris_mm,
+                    )
+                cross_dims.append(wc_mm)
         min_tap_mm = min(0.5, max(0.10, min(rod_lengths) * 0.12))
         if tap_heights_mm is not None:
             if len(tap_heights_mm) != 2 or any(not math.isfinite(v) or v <= 0.08 for v in tap_heights_mm):
@@ -627,20 +805,72 @@ def build_initial_physical_design(
             h_in = float(np.clip(tap_heights_mm[0], min_tap_mm, max_tap))
             h_out = float(np.clip(tap_heights_mm[1], min_tap_mm, max_tap))
         else:
-            # Combline direct-tap Qe formula matching dimension.py:
-            # Q_e = (Z0_port / (2*Z0_tem)) * F(theta0) / sin^2(beta * h_tap)
-            beta_mm = 2.0 * math.pi * center_freq_mhz / 299_792.458
-            theta0 = min(1.52, max(0.35, beta_mm * l0))
-            f_theta = theta0 + 0.5 * math.sin(2.0 * theta0)
-            eff_inner_d = _effective_coaxial_inner_mm(eff_rod_dia, eff_outer_mm, eff_post_xs)
-            z0_tem = max(10.0, 59.9585 * math.log(max(1.15, eff_outer_mm / max(eff_inner_d, 0.2))))
+            # Unified coaxial direct-tap Qe inversion including horizontal radial arm
+            # inductance L_arm (plus vertical Z-jog L_jog when port_heights_mm is stepped):
             qe_in = 1.0 / max(1e-6, fbw * float(m[0, 1] ** 2))
             qe_out = 1.0 / max(1e-6, fbw * float(m[n, n + 1] ** 2))
-            sin_in = math.sqrt(min(0.95, max(1e-4, (50.0 / (2.0 * z0_tem)) * f_theta / qe_in)))
-            sin_out = math.sqrt(min(0.95, max(1e-4, (50.0 / (2.0 * z0_tem)) * f_theta / qe_out)))
-            max_tap = max(min_tap_mm, min(min(rod_lengths) * 0.85, eff_cav_h - 0.15))
-            h_in = float(np.clip(math.asin(sin_in) / max(beta_mm, 1e-9), min_tap_mm, max_tap))
-            h_out = float(np.clip(math.asin(sin_out) / max(beta_mm, 1e-9), min_tap_mm, max_tap))
+            max_tap_in = max(min_tap_mm, min(float(rod_lengths[0]) * 0.85, eff_cav_h - 0.15))
+            max_tap_out = max(min_tap_mm, min(float(rod_lengths[-1]) * 0.85, eff_cav_h - 0.15))
+            p_h_in = (
+                float(port_heights_mm[0])
+                if (port_heights_mm is not None and len(port_heights_mm) >= 2)
+                else None
+            )
+            p_h_out = (
+                float(port_heights_mm[1])
+                if (port_heights_mm is not None and len(port_heights_mm) >= 2)
+                else None
+            )
+            h_in = float(
+                np.clip(
+                    solve_coaxial_direct_tap_height_mm(
+                        qe_in,
+                        center_freq_mhz=center_freq_mhz,
+                        outer_diameter_mm=cavity_width_mm,
+                        inner_diameter_mm=eff_rod_dia,
+                        cross_section=cross_section,
+                        cavity_corner_radius_mm=cavity_corner_radius_mm,
+                        post_cross_section=eff_post_xs,
+                        post_style=post_style,
+                        rod_length_mm=float(rod_lengths[0]),
+                        port_face=port_face,
+                        port_height_mm=p_h_in,
+                        tap_connection_style=tap_connection_style,
+                        tap_arm_width_mm=tap_arm_width_mm,
+                        tap_arm_thickness_mm=tap_arm_thickness_mm,
+                        tap_wall_clearance_mm=tap_wall_clearance_mm,
+                        min_tap_mm=min_tap_mm,
+                        max_tap_mm=max_tap_in,
+                    ),
+                    min_tap_mm,
+                    max_tap_in,
+                )
+            )
+            h_out = float(
+                np.clip(
+                    solve_coaxial_direct_tap_height_mm(
+                        qe_out,
+                        center_freq_mhz=center_freq_mhz,
+                        outer_diameter_mm=cavity_width_mm,
+                        inner_diameter_mm=eff_rod_dia,
+                        cross_section=cross_section,
+                        cavity_corner_radius_mm=cavity_corner_radius_mm,
+                        post_cross_section=eff_post_xs,
+                        post_style=post_style,
+                        rod_length_mm=float(rod_lengths[-1]),
+                        port_face=port_face,
+                        port_height_mm=p_h_out,
+                        tap_connection_style=tap_connection_style,
+                        tap_arm_width_mm=tap_arm_width_mm,
+                        tap_arm_thickness_mm=tap_arm_thickness_mm,
+                        tap_wall_clearance_mm=tap_wall_clearance_mm,
+                        min_tap_mm=min_tap_mm,
+                        max_tap_mm=max_tap_out,
+                    ),
+                    min_tap_mm,
+                    max_tap_out,
+                )
+            )
         resolved_end_clrs = (
             (float(end_wall_clearances_mm[0]), float(end_wall_clearances_mm[1]))
             if (eff_channel_mode == "open_channel" and end_wall_clearances_mm is not None and len(end_wall_clearances_mm) == 2)
@@ -1063,6 +1293,8 @@ def run_em_calibration_wizard(
     eff_post_xs: Literal["circular", "square"] = (
         "square" if post_style == "t_shaped_sir" else post_cross_section
     )
+    t_iris = 0.0 if eff_channel_mode == "open_channel" else max(0.2, float(iris_thickness_mm))
+    screw_d = 0.0 if eff_channel_mode == "open_channel" else max(0.0, float(iris_coupling_screw_depth_mm))
     nom = build_initial_physical_design(
         cm,
         center_freq_mhz=center_freq_mhz,
@@ -1086,6 +1318,10 @@ def run_em_calibration_wizard(
         resonator_material=resonator_material,
         end_wall_clearances_mm=end_wall_clearances_mm,
         top_diel=top_diel,
+        iris_thickness_mm=t_iris if eff_channel_mode != "open_channel" else None,
+        iris_coupling_screw_depth_mm=screw_d,
+        cross_coupling_style=cross_coupling_style,
+        port_face=port_face,
     )
     fbw = bandwidth_mhz / center_freq_mhz
     l0 = float(np.mean(nom.resonator_lengths_mm))
@@ -1126,7 +1362,7 @@ def run_em_calibration_wizard(
         for idx_c, (ci, cj) in enumerate(nom.cross_pairs)
         if abs(float(cm.matrix[ci, cj])) > 1e-6 and nom.cross_dims_mm[idx_c] > 1e-6
     ]
-    all_active_couplings = [*active_seq_pairs, *active_cross_pairs]
+    all_active_couplings = list(active_seq_pairs) + list(active_cross_pairs)
     if not all_active_couplings:
         raise ValueError("Coupling matrix has no active inter-resonator couplings to calibrate.")
     ref_i, ref_j, ref_w = all_active_couplings[0]
@@ -1134,14 +1370,10 @@ def run_em_calibration_wizard(
     c_min_active = float(min(active_widths))
     c_max_active = float(max(active_widths))
     p0 = float(np.mean(nom.port_dims_mm))
-    t_iris = 0.0 if eff_channel_mode == "open_channel" else max(0.2, float(iris_thickness_mm))
-    t_ref = min(3.0, max(0.25, 0.125 * cavity_width_mm))
-    screw_d = 0.0 if eff_channel_mode == "open_channel" else max(0.0, float(iris_coupling_screw_depth_mm))
 
     # 1. Single-cavity f0 sweep vs resonator length
     l_sweep = np.linspace(l0 * 0.88, l0 * 1.12, 9)
     sir_k_factor = 1.0
-    circ_iris_factor = 1.0
     sigma_h_cal = CONDUCTIVITY_S_PER_M.get((housing_material or "silver").lower(), 6.30e7)
     sigma_r_cal = CONDUCTIVITY_S_PER_M.get(
         (resonator_material or housing_material or "silver").lower(), sigma_h_cal
@@ -1151,13 +1383,101 @@ def run_em_calibration_wizard(
         * (1.03 if cross_section == "circular" else 1.0)
         * (0.96 if eff_post_xs == "square" else 1.0)
     )
-    face_qe_scale = 1.0 if port_face == "end_wall" else (0.945 if port_face == "side_wall" else 0.89)
+    if filter_kind == "coaxial_cavity":
+        td_t_sw = (
+            float(nom.top_diel.thickness_mm)
+            if (nom.top_diel is not None and nom.top_diel.enabled)
+            else 0.0
+        )
+        min_air_sw = 0.08 if (cavity_width_mm < 5.0 or float(nom.cavity_height_mm) < 5.0) else 0.15
+        max_l_sw = max(0.30, float(nom.cavity_height_mm) - td_t_sw - min_air_sw)
+        l_sw_lo = max(0.20, min(l0 * 0.88, max_l_sw - 0.16))
+        l_sw_hi = min(max_l_sw, max(l_sw_lo + 0.08, l0 * 1.10))
+        l_sweep = np.linspace(l_sw_lo, l_sw_hi, 11)
+        f0_vals: list[float] = []
+        eff_hat_t_cal = float(top_hat_thickness_mm) if top_hat_thickness_mm is not None else 3.0
+        for lv in l_sweep:
+            try:
+                u_lv = simulate_single_resonator_unit(
+                    "coaxial",
+                    material=housing_material,
+                    resonator_material=resonator_material,
+                    num_points=41,
+                    outer_diameter_mm=float(nom.cavity_width_mm),
+                    inner_diameter_mm=float(nom.rod_diameter_mm),
+                    rod_length_mm=float(lv),
+                    cavity_height_mm=float(nom.cavity_height_mm),
+                    cross_section=cross_section,
+                    cavity_corner_radius_mm=cavity_corner_radius_mm,
+                    post_cross_section=eff_post_xs,
+                    post_style=post_style,
+                    top_hat_diameter_mm=top_hat_diameter_mm,
+                    top_hat_thickness_mm=eff_hat_t_cal,
+                    hollow_bore_diameter_mm=hollow_bore_diameter_mm if post_style == "hollow_post" else None,
+                    hollow_bore_depth_mm=hollow_bore_depth_mm if post_style == "hollow_post" else None,
+                    top_diel=nom.top_diel,
+                )
+                f0_vals.append(float(u_lv.f_res_mhz))
+            except ValueError:
+                f0_vals.append(float(center_freq_mhz * (1.0 - 1.04 * (float(lv) - l0) / max(l0, 0.25))))
+        f0_sweep = np.asarray(f0_vals, dtype=np.float64)
+        if not np.all(np.diff(f0_sweep) < 0.0):
+            f0_sweep = center_freq_mhz * (1.0 - 1.04 * (l_sweep - l0) / max(l0, 0.25))
+
+    def _build_coax_port_qe_sweep(rod_d_qe: float) -> tuple[np.ndarray, np.ndarray]:
+        qtr_wave_cal = 299_792.458 / (4.0 * max(1.0, float(center_freq_mhz)))
+        h_max_raw = min(0.85 * l0, 0.92 * qtr_wave_cal, float(nom.cavity_height_mm) - 0.15)
+        h_lo_raw = min(0.5, max(0.08, min(0.12 * l0, 0.20 * max(h_max_raw, 0.15))))
+        h_hi_raw = max(h_lo_raw + 0.08, h_max_raw)
+        dense_p = np.linspace(h_lo_raw, h_hi_raw, 65, dtype=np.float64)
+        dense_qe = np.array(
+            [
+                compute_coaxial_direct_tap_qe(
+                    float(pv),
+                    center_freq_mhz=center_freq_mhz,
+                    outer_diameter_mm=cavity_width_mm,
+                    inner_diameter_mm=rod_d_qe,
+                    cross_section=cross_section,
+                    cavity_corner_radius_mm=cavity_corner_radius_mm,
+                    post_cross_section=eff_post_xs,
+                    post_style=post_style,
+                    rod_length_mm=l0,
+                    port_face=port_face,
+                )
+                for pv in dense_p
+            ],
+            dtype=np.float64,
+        )
+        stop_idx = len(dense_p) - 1
+        for k_idx in range(len(dense_qe) - 1):
+            if float(dense_qe[k_idx + 1]) >= float(dense_qe[k_idx]) - 1e-9:
+                stop_idx = k_idx
+                break
+        stop_idx = max(3, stop_idx)
+        p_sw = np.linspace(float(dense_p[0]), float(dense_p[stop_idx]), 17, dtype=np.float64)
+        q_sw = np.array(
+            [
+                compute_coaxial_direct_tap_qe(
+                    float(pv),
+                    center_freq_mhz=center_freq_mhz,
+                    outer_diameter_mm=cavity_width_mm,
+                    inner_diameter_mm=rod_d_qe,
+                    cross_section=cross_section,
+                    cavity_corner_radius_mm=cavity_corner_radius_mm,
+                    post_cross_section=eff_post_xs,
+                    post_style=post_style,
+                    rod_length_mm=l0,
+                    port_face=port_face,
+                )
+                for pv in p_sw
+            ],
+            dtype=np.float64,
+        )
+        return p_sw, q_sw
+
     if filter_kind == "coaxial_cavity" and eff_channel_mode == "open_channel":
-        f0_sweep = center_freq_mhz * (1.0 - 0.0135 - 1.04 * (l_sweep - l0) / l0)
-        p_sweep = np.linspace(p0 * 0.6, p0 * 1.4, 9)
-        ms_ref = abs(float(cm.matrix[0, 1]))
-        qe_sweep = face_qe_scale / (fbw * (ms_ref * 0.93 * ((p_sweep / p0) ** 0.96)) ** 2)
         eff_rod_d = float(nom.rod_diameter_mm)
+        p_sweep, qe_sweep = _build_coax_port_qe_sweep(eff_rod_d)
         eff_hat_d = (
             float(top_hat_diameter_mm)
             if top_hat_diameter_mm is not None and post_style in ("top_hat_disk", "stepped_sir", "t_shaped_sir")
@@ -1198,7 +1518,7 @@ def run_em_calibration_wizard(
                     "coaxial",
                     material=housing_material,
                     resonator_material=resonator_material,
-                    num_points=21,
+                    num_points=41,
                     outer_diameter_mm=float(nom.cavity_width_mm),
                     inner_diameter_mm=float(nom.rod_diameter_mm),
                     rod_length_mm=l0,
@@ -1215,58 +1535,58 @@ def run_em_calibration_wizard(
             except ValueError:
                 pass
     elif filter_kind == "coaxial_cavity":
-        f0_sweep = center_freq_mhz * (1.0 - 0.0135 - 1.04 * (l_sweep - l0) / l0)
-        p_sweep = np.linspace(p0 * 0.6, p0 * 1.4, 9)
-        ms_ref = abs(float(cm.matrix[0, 1]))
-        qe_sweep = face_qe_scale / (fbw * (ms_ref * 0.93 * ((p_sweep / p0) ** 0.96)) ** 2)
-        c_lo = max(min(1.8, max(0.30, cavity_width_mm * 0.16)), min(c_min_active * 0.45, cavity_width_mm * 0.22))
-        c_hi = min(cavity_width_mm * 0.88, max(c_max_active * 1.45, cavity_width_mm * 0.82))
-        if c_hi <= c_lo + 0.15:
-            c_hi = min(cavity_width_mm * 0.92, c_lo + max(0.25, cavity_width_mm * 0.25))
-        c_sweep = np.linspace(c_lo, c_hi, 13)
-        k_ref = abs(float(cm.matrix[ref_i, ref_j])) * fbw
-        # Evanescent TE10 attenuation through finite iris wall thickness t:
-        # alpha(w) = sqrt(max(0, (pi / w)^2 - k0^2)), guaranteed strictly increasing k(w, t) for all t > 0
-        k0_mm = 2.0 * math.pi * center_freq_mhz / 299_792.458
-        alpha_sweep = np.sqrt(np.maximum(0.0, (math.pi / c_sweep) ** 2 - k0_mm**2))
-        alpha_c0 = math.sqrt(max(0.0, (math.pi / max(ref_w, 0.25)) ** 2 - k0_mm**2))
-        wall_factor = np.exp(-alpha_sweep * t_iris + alpha_c0 * t_ref)
-        # Grounded iris coupling screw shields opposing E-field in combline iris -> boosts net inductive k_ij
-        screw_factor = 1.0 + 0.045 * screw_d
-        # Circular bore / CNC corner fillets slightly constrict outer iris H-field volume near cavity walls
-        if cross_section == "circular":
-            circ_iris_factor = 0.94
-        elif cavity_corner_radius_mm > 1e-4:
-            rc_frac = (2.0 * min(0.5 * cavity_width_mm, float(cavity_corner_radius_mm)) / max(cavity_width_mm, 0.8)) ** 2
-            circ_iris_factor = 1.0 - 0.06 * rc_frac
-        # In interdigital_inline (alternating upright/inverted posts), adjacent E & H couplings add constructively (~1.28x)
-        # instead of suffering upright-combline opposing-E SIR cancellation.
-        interdigital_main_gain = 1.28 if cross_coupling_style == "interdigital_inline" else 1.0
-        if cross_coupling_style != "interdigital_inline" and post_style in ("stepped_sir", "t_shaped_sir", "top_hat_disk"):
-            eff_rod_d = float(rod_diameter_mm) if rod_diameter_mm is not None else float(nom.rod_diameter_mm)
-            eff_hat_d = (
+        eff_rod_d_cal = float(rod_diameter_mm) if rod_diameter_mm is not None else float(nom.rod_diameter_mm)
+        p_sweep, qe_sweep = _build_coax_port_qe_sweep(eff_rod_d_cal)
+        min_fin_cal = 0.20 if cavity_width_mm < 6.0 else 1.20
+        max_iris_cal = min(
+            cavity_width_mm * 0.90,
+            max(0.45, cavity_width_mm - min_fin_cal),
+        )
+        c_lo = min(1.5, max(0.30, cavity_width_mm * 0.12))
+        c_hi = max(c_lo + 0.20, max_iris_cal)
+        c_sweep = np.linspace(c_lo, c_hi, 17)
+        if cross_coupling_style != "interdigital_inline" and post_style in (
+            "stepped_sir",
+            "t_shaped_sir",
+            "top_hat_disk",
+        ):
+            eff_hat_d_cal = (
                 float(top_hat_diameter_mm)
                 if top_hat_diameter_mm is not None
-                else eff_rod_d * (1.48 if post_style in ("stepped_sir", "t_shaped_sir") else 1.65)
+                else eff_rod_d_cal * (1.48 if post_style in ("stepped_sir", "t_shaped_sir") else 1.65)
             )
-            hat_excess = max(0.0, (eff_hat_d - eff_rod_d) / max(cavity_width_mm, 1.0))
+            hat_excess = max(0.0, (eff_hat_d_cal - eff_rod_d_cal) / max(cavity_width_mm, 1.0))
             if post_style == "t_shaped_sir":
                 hat_excess *= 0.72
             sq_mult = 1.12 if eff_post_xs == "square" else 1.0
             eta_e = min(0.45, 1.15 * hat_excess * sq_mult)
             if top_hat_thickness_mm is not None and l0 > 0.25:
                 eta_e = min(0.48, eta_e * (0.90 + 0.35 * min(1.0, float(top_hat_thickness_mm) / l0)))
-            shield = min(0.55, 0.11 * screw_d)
+            screw_ref_h = min(30.0, max(0.5, float(nom.cavity_height_mm)))
+            shield = min(0.55, 3.3 * (screw_d / screw_ref_h))
             sir_k_factor = max(0.52, 1.0 - eta_e * (1.0 - shield))
-        k_sweep = (
-            k_ref
-            * 1.085
-            * interdigital_main_gain
-            * ((c_sweep / max(ref_w, 0.25)) ** 2.92)
-            * wall_factor
-            * screw_factor
-            * sir_k_factor
-            * circ_iris_factor
+        k_sweep = np.array(
+            [
+                compute_coaxial_inductive_iris_k(
+                    float(wv),
+                    cavity_width_mm=cavity_width_mm,
+                    cavity_height_mm=float(nom.cavity_height_mm),
+                    rod_diameter_mm=eff_rod_d_cal,
+                    rod_length_mm=l0,
+                    iris_thickness_mm=t_iris,
+                    center_freq_mhz=center_freq_mhz,
+                    cross_section=cross_section,
+                    cavity_corner_radius_mm=cavity_corner_radius_mm,
+                    post_cross_section=eff_post_xs,
+                    post_style=post_style,
+                    top_hat_diameter_mm=top_hat_diameter_mm,
+                    top_hat_thickness_mm=top_hat_thickness_mm,
+                    iris_coupling_screw_depth_mm=screw_d,
+                    cross_coupling_style=cross_coupling_style,
+                )
+                for wv in c_sweep
+            ],
+            dtype=np.float64,
         )
         base_qu = 3800.0 if cavity_width_mm >= 10.0 else max(800.0, 3800.0 * math.sqrt(cavity_width_mm / 24.0))
         est_qu = base_qu * qu_mat_cal
@@ -1276,7 +1596,7 @@ def run_em_calibration_wizard(
                     "coaxial",
                     material=housing_material,
                     resonator_material=resonator_material,
-                    num_points=21,
+                    num_points=41,
                     outer_diameter_mm=float(nom.cavity_width_mm),
                     inner_diameter_mm=float(nom.rod_diameter_mm),
                     rod_length_mm=l0,
@@ -1378,7 +1698,12 @@ def run_em_calibration_wizard(
         max_rod_l = max(0.5 if is_mmw_cal else 1.0, float(nom.cavity_height_mm) - td_t_eff - min_clr_cal)
         for corner_idx in (mid - 1, mid):
             cal_lengths[corner_idx] = min(max_rod_l, cal_lengths[corner_idx] + 0.09)
-    min_cal_iris = min(1.5, max(0.30, cavity_width_mm * 0.16))
+    min_cal_iris = min(1.5, max(0.30, cavity_width_mm * 0.12))
+    min_fin_inv = 0.20 if cavity_width_mm < 6.0 else 1.20
+    max_cal_iris = min(
+        cavity_width_mm * 0.90,
+        max(min_cal_iris + 0.15, cavity_width_mm - min_fin_inv),
+    )
     cal_couplings = []
     for i in range(1, n):
         mv_seq = abs(float(m[i, i + 1]))
@@ -1401,7 +1726,7 @@ def run_em_calibration_wizard(
                 float(np.clip(w_inv, max_post_span + 0.25, max(max_post_span + 0.6, cavity_width_mm * 2.4)))
             )
         elif filter_kind == "coaxial_cavity":
-            cal_couplings.append(float(np.clip(w_inv, min_cal_iris, max(min_cal_iris, cavity_width_mm * 0.85))))
+            cal_couplings.append(float(np.clip(w_inv, min_cal_iris, max_cal_iris)))
         else:
             cal_couplings.append(w_inv)
     cross_pairs: list[list[int]] = []
@@ -1415,9 +1740,10 @@ def run_em_calibration_wizard(
     # Cross-coupling aperture physics scaling relative to main combline iris curve:
     # - reversed_post (interdigital upright+inverted): E & H couplings add constructively (~1.28x stronger)
     #   and do NOT suffer upright combline SIR E-H cancellation (cancel out sir_k_factor).
-    # - capacitive_probe: couples via top flying E-probe rather than combline inductive iris (cancel out sir_k_factor).
+    # - capacitive_probe: couples via top flying E-probe rather than combline inductive iris (post-style invariant).
     # - coupling_screw_window / inductive_iris: upright combline cross windows inherit sir_k_factor,
     #   with coupling_screw_window adding >=2.5 mm coupling tuning screw boost.
+    screw_ref_cross = min(30.0, max(0.5, float(nom.cavity_height_mm)))
     cross_gain = 1.0
     if filter_kind == "coaxial_cavity":
         if cross_coupling_style == "reversed_post":
@@ -1426,7 +1752,9 @@ def run_em_calibration_wizard(
             cross_gain = 1.0 / max(1e-6, sir_k_factor)
         elif cross_coupling_style == "coupling_screw_window":
             eff_cross_screw = max(2.5, screw_d)
-            cross_gain = (1.0 + 0.045 * eff_cross_screw) / max(1e-6, 1.0 + 0.045 * screw_d)
+            cross_gain = (1.0 + 1.35 * (eff_cross_screw / screw_ref_cross)) / max(
+                1e-6, 1.0 + 1.35 * (screw_d / screw_ref_cross)
+            )
     for i in range(1, n + 1):
         for j in range(i + 2, n + 1):
             raw_mv = float(m[i, j])
@@ -1435,24 +1763,52 @@ def run_em_calibration_wizard(
                 cross_pairs.append([i, j])
                 if raw_mv < 0.0:
                     negative_cross_pairs.append([i, j])
-                if (is_box_grid or is_cul_de_sac) and raw_mv > 0.0:
-                    # Positive box-grid / staggered cul-de-sac orthogonal wall uses standard inductive iris
-                    pair_cross_gain = 1.0
+                is_pos_ortho = (is_box_grid or is_cul_de_sac) and raw_mv > 0.0
+                if filter_kind == "coaxial_cavity" and eff_channel_mode != "open_channel" and (
+                    cross_coupling_style == "capacitive_probe" and not is_pos_ortho
+                ):
+                    l_ref_probe = 0.21 * (299_792.458 / max(1.0, center_freq_mhz))
+                    w_cross = solve_coaxial_iris_width_mm(
+                        max(1e-4, mv * fbw),
+                        cavity_width_mm=cavity_width_mm,
+                        cavity_height_mm=float(nom.cavity_height_mm),
+                        rod_diameter_mm=float(nom.rod_diameter_mm),
+                        rod_length_mm=l_ref_probe,
+                        iris_thickness_mm=t_iris,
+                        center_freq_mhz=center_freq_mhz,
+                        cross_section=cross_section,
+                        cavity_corner_radius_mm=cavity_corner_radius_mm,
+                        post_cross_section="circular",
+                        post_style="straight_rod",
+                        iris_coupling_screw_depth_mm=0.0,
+                        cross_coupling_style="inductive_iris",
+                        min_iris_mm=min_cal_iris,
+                        max_iris_mm=min(max_cal_iris, cavity_width_mm * 0.78),
+                    )
                 else:
-                    pair_cross_gain = cross_gain
-                if filter_kind == "coaxial_cavity" and cross_coupling_style == "interdigital_inline":
-                    # Opposite-orientation pairs (odd |j-i|) match the 1.28x interdigital main curve;
-                    # same-orientation pairs (even |j-i|) revert to 1.0x combline coupling.
-                    pair_cross_gain = 1.0 if ((j - i) % 2 == 1) else (1.0 / 1.28)
-                w_cross = invert_calibration(c_k, max(1e-4, (mv * fbw) / pair_cross_gain))
-                if filter_kind == "coaxial_cavity":
-                    max_cross_w = cavity_width_mm * (0.85 if ((is_box_grid or is_cul_de_sac) and raw_mv > 0.0) else 0.72)
-                    w_cross = float(np.clip(w_cross, min_cal_iris, max(min_cal_iris, max_cross_w)))
+                    pair_cross_gain = 1.0 if is_pos_ortho else cross_gain
+                    if filter_kind == "coaxial_cavity" and cross_coupling_style == "interdigital_inline":
+                        pair_cross_gain = 1.0 if ((j - i) % 2 == 1) else (1.0 / 1.28)
+                    w_cross = invert_calibration(c_k, max(1e-4, (mv * fbw) / pair_cross_gain))
+                    if filter_kind == "coaxial_cavity":
+                        max_cross_w = min(
+                            max_cal_iris,
+                            cavity_width_mm * (0.90 if is_pos_ortho else 0.85),
+                        )
+                        w_cross = float(np.clip(w_cross, min_cal_iris, max(min_cal_iris, max_cross_w)))
                 cross_dims.append(w_cross)
 
     qe_in_tgt = 1.0 / max(1e-6, fbw * float(m[0, 1]) ** 2)
     qe_out_tgt = 1.0 / max(1e-6, fbw * float(m[n, n + 1]) ** 2)
     cal_ports = [invert_calibration(c_qe, qe_in_tgt), invert_calibration(c_qe, qe_out_tgt)]
+    if filter_kind == "coaxial_cavity":
+        min_cal_tap = min(0.5, max(0.10, min(cal_lengths) * 0.12))
+        max_cal_tap_in = max(min_cal_tap, min(float(cal_lengths[0]) * 0.85, float(nom.cavity_height_mm) - 0.15))
+        max_cal_tap_out = max(min_cal_tap, min(float(cal_lengths[-1]) * 0.85, float(nom.cavity_height_mm) - 0.15))
+        cal_ports = [
+            float(np.clip(cal_ports[0], min_cal_tap, max_cal_tap_in)),
+            float(np.clip(cal_ports[1], min_cal_tap, max_cal_tap_out)),
+        ]
 
     layout_kind = (
         "box_grid"

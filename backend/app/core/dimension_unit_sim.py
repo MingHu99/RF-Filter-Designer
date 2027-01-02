@@ -186,6 +186,303 @@ def _evaluate_port_clearance(
     return rec_port_h, min_safe, max_safe, tuple(warnings)
 
 
+def _compute_coaxial_direct_tap_terms(
+    h_tap_mm: float,
+    *,
+    center_freq_mhz: float = 2400.0,
+    outer_diameter_mm: float = 24.0,
+    inner_diameter_mm: float = 6.68,
+    cross_section: Literal["square", "circular"] = "square",
+    cavity_corner_radius_mm: float = 0.0,
+    post_cross_section: Literal["circular", "square"] = "circular",
+    post_style: Literal[
+        "straight_rod", "top_hat_disk", "hollow_post", "stepped_sir", "t_shaped_sir"
+    ] = "straight_rod",
+    rod_length_mm: float = 25.0,
+    port_face: Literal["side_wall", "end_wall", "bottom_floor"] = "end_wall",
+    port_height_mm: float | None = None,
+    tap_connection_style: Literal["integral_arm", "bent_pin"] = "integral_arm",
+    tap_arm_width_mm: float | None = None,
+    tap_arm_thickness_mm: float | None = None,
+    tap_wall_clearance_mm: float | None = None,
+    feedthrough_pin_radius_mm: float | None = None,
+    z0_port_ohm: float = 50.0,
+    er: float = 1.0,
+) -> tuple[float, float, float]:
+    """Compute ``(qe_total, l_arm_nh, l_jog_nh)`` for a coaxial combline direct tap.
+
+    Accounts for:
+    1. Dishal/Wong TEM voltage-tap baseline ``(Z0_port / (2*Z0_tem)) * F(theta0) / sin^2(beta*h_flux)``
+       with suspended landing-shelf / bottom-edge skin-current attachment factor.
+    2. Horizontal radial conductor inductance ``L_arm`` bridging ``l_arm = (W - D)/2`` from the
+       inner cavity wall to the resonator post above the ``z = 0`` ground floor (split into the
+       glass-bead feedthrough pin across ``g_wall`` and rigid ``w_arm x t_arm`` tap bar for
+       ``integral_arm``, or thin wire across ``l_arm`` for ``bent_pin``).
+    3. Optional vertical Z-jog riser inductance ``L_jog`` when ``port_height_mm != h_tap_mm``.
+    4. Exact distributed ABCD shunt-admittance transformation of ``Z0_port`` along ``l_arm``:
+       ``Q_e / Q_{e,ideal} = cos^2(phi_arm) + ((X_jog*cos(phi_arm) + Z_arm*sin(phi_arm)) / Z0_port)^2``,
+       which reduces to ``1 + ((X_arm + X_jog) / Z0_port)^2`` for electrically short arms while
+       remaining smoothly bounded at mmWave quarter-wave cavity spans (1 GHz – 50+ GHz).
+    """
+    if center_freq_mhz <= 0.0 or rod_length_mm <= 0.15 or outer_diameter_mm <= inner_diameter_mm:
+        raise ValueError("Invalid cavity dimensions for direct-tap Qe calculation.")
+    if h_tap_mm <= 0.0:
+        raise ValueError("h_tap_mm must be positive.")
+
+    eff_outer_mm = effective_square_cavity_bore_mm(
+        outer_diameter_mm, cross_section, cavity_corner_radius_mm
+    )
+    eff_post_xs: Literal["circular", "square"] = (
+        "square" if post_style == "t_shaped_sir" else post_cross_section
+    )
+    eff_inner_mm = _effective_coaxial_inner_mm(inner_diameter_mm, eff_outer_mm, eff_post_xs)
+    z0_tem = (ETA0 / (2.0 * math.pi * math.sqrt(er))) * math.log(
+        max(1.15, eff_outer_mm / max(eff_inner_mm, 1e-3))
+    )
+
+    f_hz = center_freq_mhz * 1e6
+    v_phase = C0 / math.sqrt(er)
+    beta = (2.0 * math.pi * f_hz) / v_phase
+    theta0 = min(1.52, max(0.35, beta * (rod_length_mm * 1e-3)))
+    f_theta = theta0 + 0.5 * math.sin(2.0 * theta0)
+    face_scale = 1.0 if port_face == "side_wall" else (1.06 if port_face == "end_wall" else 0.94)
+
+    w_scale = outer_diameter_mm / 24.0
+    radial_gap_mm = max(0.05 * outer_diameter_mm, 0.5 * (outer_diameter_mm - inner_diameter_mm))
+    w_arm = float(tap_arm_width_mm) if tap_arm_width_mm is not None else (2.0 * w_scale)
+    t_arm = float(tap_arm_thickness_mm) if tap_arm_thickness_mm is not None else (1.8 * w_scale)
+    g_wall = float(tap_wall_clearance_mm) if tap_wall_clearance_mm is not None else (1.2 * w_scale)
+    r_pin = (
+        float(feedthrough_pin_radius_mm)
+        if feedthrough_pin_radius_mm is not None
+        else (0.19 * w_scale)
+    )
+    # Guard against macroscopic defaults passed verbatim onto sub-6 mm mmWave cavities
+    w_arm = max(0.02, min(w_arm, 0.45 * outer_diameter_mm))
+    t_arm = max(0.02, min(t_arm, 0.40 * outer_diameter_mm))
+    if outer_diameter_mm < 6.0 and g_wall >= 0.75 * radial_gap_mm:
+        g_wall = 0.25 * radial_gap_mm
+
+    hp_eff = (
+        float(h_tap_mm)
+        if (port_height_mm is None or port_face == "bottom_floor")
+        else float(port_height_mm)
+    )
+    shelf_scale = (
+        0.898
+        if (tap_connection_style == "integral_arm" and port_face != "bottom_floor")
+        else 0.97
+    )
+    h_flux_mm = float(h_tap_mm) * shelf_scale
+    if port_height_mm is not None and port_face != "bottom_floor" and hp_eff < h_tap_mm:
+        h_flux_mm = (0.90 * float(h_tap_mm) + 0.10 * hp_eff) * shelf_scale
+
+    sin_bh = max(math.sin(beta * (h_flux_mm * 1e-3)), 1e-4)
+    qe_ideal = face_scale * (z0_port_ohm / (2.0 * z0_tem)) * f_theta / (sin_bh * sin_bh)
+
+    h_mean_mm = max(0.02 * outer_diameter_mm, 0.5 * (float(h_tap_mm) + hp_eff))
+    h_enc_mm = 0.75 * outer_diameter_mm
+    h_img_mm = (h_mean_mm * h_enc_mm) / (h_mean_mm + h_enc_mm)
+
+    if port_face == "bottom_floor":
+        a_eq_mm = max(
+            0.01 * outer_diameter_mm,
+            0.2235 * (w_arm + t_arm) if tap_connection_style == "integral_arm" else r_pin,
+        )
+        l_len_m = 0.50 * radial_gap_mm * 1e-3
+        l_arm_h = (
+            (MU0 / (2.0 * math.pi))
+            * l_len_m
+            * (math.log(max(1.35, (2.0 * h_img_mm) / a_eq_mm)) + 0.30)
+        )
+        l_jog_h = 0.0
+    else:
+        l_len_m = radial_gap_mm * 1e-3
+        if tap_connection_style == "integral_arm":
+            a_bar_mm = max(0.008 * outer_diameter_mm, 0.2235 * (w_arm + t_arm))
+            min_g = 0.006 * outer_diameter_mm
+            eff_g_wall = max(
+                min_g,
+                min(max(min_g, radial_gap_mm - 0.008 * outer_diameter_mm), g_wall),
+            )
+            l_bar_mm = max(0.0, radial_gap_mm - eff_g_wall)
+            a_pin_mm = max(0.003 * outer_diameter_mm, min(a_bar_mm, r_pin))
+            l_bar_h = (
+                (MU0 / (2.0 * math.pi))
+                * (l_bar_mm * 1e-3)
+                * (math.log(max(1.35, (2.0 * h_img_mm) / a_bar_mm)) + 0.25)
+            )
+            l_pin_h = (
+                (MU0 / (2.0 * math.pi))
+                * (eff_g_wall * 1e-3)
+                * (math.log(max(1.50, (2.0 * h_img_mm) / a_pin_mm)) + 0.25)
+            )
+            l_arm_h = l_bar_h + l_pin_h
+            d_wall_mm = max(0.01 * outer_diameter_mm, 0.5 * (eff_g_wall + radial_gap_mm))
+            l_per_mm_jog = (
+                (MU0 / (2.0 * math.pi))
+                * math.log(max(1.35, (2.0 * d_wall_mm) / a_bar_mm))
+                * 1e-3
+            )
+        else:
+            a_wire_mm = max(
+                0.005 * outer_diameter_mm,
+                0.175 * min(1.0, w_scale) if feedthrough_pin_radius_mm is None else r_pin,
+            )
+            l_arm_h = (
+                (MU0 / (2.0 * math.pi))
+                * l_len_m
+                * (math.log(max(1.50, (2.0 * h_img_mm) / a_wire_mm)) + 0.25)
+            )
+            d_wall_mm = max(0.01 * outer_diameter_mm, 0.42 * radial_gap_mm)
+            l_per_mm_jog = (
+                (MU0 / (2.0 * math.pi))
+                * math.log(
+                    max(1.50, (2.0 * d_wall_mm) / max(0.008 * outer_diameter_mm, 2.0 * a_wire_mm))
+                )
+                * 1e-3
+            )
+        dh_mm = 0.0 if port_height_mm is None else abs(float(port_height_mm) - float(h_tap_mm))
+        l_jog_h = l_per_mm_jog * dh_mm
+
+    z_arm = v_phase * (l_arm_h / max(l_len_m, 1e-7))
+    phi_arm = min(1.42, beta * l_len_m)
+    x_jog = (2.0 * math.pi * f_hz) * l_jog_h
+    cos_p = math.cos(phi_arm)
+    sin_p = math.sin(phi_arm)
+    tf_factor = (cos_p * cos_p) + (((x_jog * cos_p + z_arm * sin_p) / z0_port_ohm) ** 2)
+    qe_total = qe_ideal * tf_factor
+    return float(qe_total), float(l_arm_h * 1e9), float(l_jog_h * 1e9)
+
+
+def compute_coaxial_direct_tap_qe(
+    h_tap_mm: float,
+    *,
+    center_freq_mhz: float = 2400.0,
+    outer_diameter_mm: float = 24.0,
+    inner_diameter_mm: float = 6.68,
+    cross_section: Literal["square", "circular"] = "square",
+    cavity_corner_radius_mm: float = 0.0,
+    post_cross_section: Literal["circular", "square"] = "circular",
+    post_style: Literal[
+        "straight_rod", "top_hat_disk", "hollow_post", "stepped_sir", "t_shaped_sir"
+    ] = "straight_rod",
+    rod_length_mm: float = 25.0,
+    port_face: Literal["side_wall", "end_wall", "bottom_floor"] = "end_wall",
+    port_height_mm: float | None = None,
+    tap_connection_style: Literal["integral_arm", "bent_pin"] = "integral_arm",
+    tap_arm_width_mm: float | None = None,
+    tap_arm_thickness_mm: float | None = None,
+    tap_wall_clearance_mm: float | None = None,
+    feedthrough_pin_radius_mm: float | None = None,
+    z0_port_ohm: float = 50.0,
+    er: float = 1.0,
+) -> float:
+    """Unified coaxial direct-tap external ``Q_e(h_tap)`` including radial arm & vertical jog inductance."""
+    qe_val, _, _ = _compute_coaxial_direct_tap_terms(
+        h_tap_mm,
+        center_freq_mhz=center_freq_mhz,
+        outer_diameter_mm=outer_diameter_mm,
+        inner_diameter_mm=inner_diameter_mm,
+        cross_section=cross_section,
+        cavity_corner_radius_mm=cavity_corner_radius_mm,
+        post_cross_section=post_cross_section,
+        post_style=post_style,
+        rod_length_mm=rod_length_mm,
+        port_face=port_face,
+        port_height_mm=port_height_mm,
+        tap_connection_style=tap_connection_style,
+        tap_arm_width_mm=tap_arm_width_mm,
+        tap_arm_thickness_mm=tap_arm_thickness_mm,
+        tap_wall_clearance_mm=tap_wall_clearance_mm,
+        feedthrough_pin_radius_mm=feedthrough_pin_radius_mm,
+        z0_port_ohm=z0_port_ohm,
+        er=er,
+    )
+    return qe_val
+
+
+def solve_coaxial_direct_tap_height_mm(
+    target_qe: float,
+    *,
+    center_freq_mhz: float = 2400.0,
+    outer_diameter_mm: float = 24.0,
+    inner_diameter_mm: float = 6.68,
+    cross_section: Literal["square", "circular"] = "square",
+    cavity_corner_radius_mm: float = 0.0,
+    post_cross_section: Literal["circular", "square"] = "circular",
+    post_style: Literal[
+        "straight_rod", "top_hat_disk", "hollow_post", "stepped_sir", "t_shaped_sir"
+    ] = "straight_rod",
+    rod_length_mm: float = 25.0,
+    port_face: Literal["side_wall", "end_wall", "bottom_floor"] = "end_wall",
+    port_height_mm: float | None = None,
+    tap_connection_style: Literal["integral_arm", "bent_pin"] = "integral_arm",
+    tap_arm_width_mm: float | None = None,
+    tap_arm_thickness_mm: float | None = None,
+    tap_wall_clearance_mm: float | None = None,
+    feedthrough_pin_radius_mm: float | None = None,
+    z0_port_ohm: float = 50.0,
+    er: float = 1.0,
+    min_tap_mm: float | None = None,
+    max_tap_mm: float | None = None,
+) -> float:
+    """Invert ``compute_coaxial_direct_tap_qe(h_tap) == target_qe`` on the physical decreasing branch."""
+    if target_qe <= 0.0:
+        raise ValueError("target_qe must be positive.")
+
+    f_hz = center_freq_mhz * 1e6
+    qtr_wave_mm = (C0 / (4.0 * f_hz * math.sqrt(er))) * 1e3
+    default_hi = min(0.85 * rod_length_mm, 0.92 * qtr_wave_mm)
+    h_hi = float(max_tap_mm) if max_tap_mm is not None else default_hi
+    h_hi = min(h_hi, 0.94 * qtr_wave_mm)
+    default_lo = min(0.2 * max(h_hi, 0.12), max(0.08, 0.04 * max(h_hi, 0.12)))
+    h_lo = float(min_tap_mm) if min_tap_mm is not None else default_lo
+    if h_hi <= h_lo + 1e-6:
+        return float(max(0.05, h_lo))
+
+    def _eval_q(h_try: float) -> float:
+        return compute_coaxial_direct_tap_qe(
+            h_try,
+            center_freq_mhz=center_freq_mhz,
+            outer_diameter_mm=outer_diameter_mm,
+            inner_diameter_mm=inner_diameter_mm,
+            cross_section=cross_section,
+            cavity_corner_radius_mm=cavity_corner_radius_mm,
+            post_cross_section=post_cross_section,
+            post_style=post_style,
+            rod_length_mm=rod_length_mm,
+            port_face=port_face,
+            port_height_mm=port_height_mm,
+            tap_connection_style=tap_connection_style,
+            tap_arm_width_mm=tap_arm_width_mm,
+            tap_arm_thickness_mm=tap_arm_thickness_mm,
+            tap_wall_clearance_mm=tap_wall_clearance_mm,
+            feedthrough_pin_radius_mm=feedthrough_pin_radius_mm,
+            z0_port_ohm=z0_port_ohm,
+            er=er,
+        )
+
+    dense_h = np.linspace(h_lo, h_hi, 97, dtype=np.float64)
+    dense_q = np.array([_eval_q(float(x)) for x in dense_h], dtype=np.float64)
+    idx_min = int(np.argmin(dense_q))
+    if target_qe >= float(dense_q[0]):
+        return float(h_lo)
+    if target_qe <= float(dense_q[idx_min]):
+        return float(dense_h[idx_min])
+    for k in range(idx_min):
+        if float(dense_q[k]) >= target_qe >= float(dense_q[k + 1]):
+            return float(
+                brentq(
+                    lambda h: _eval_q(float(h)) - target_qe,
+                    float(dense_h[k]),
+                    float(dense_h[k + 1]),
+                    xtol=1e-4,
+                )
+            )
+    return float(dense_h[idx_min])
+
+
 def calibrate_coaxial_tap_qe(
     *,
     tap_style: Literal["direct_tap", "capacitive_probe", "inductive_loop"] = "direct_tap",
@@ -252,12 +549,6 @@ def calibrate_coaxial_tap_qe(
     face_scale = 1.0 if port_face == "side_wall" else (1.06 if port_face == "end_wall" else 0.94)
 
     if tap_style == "direct_tap":
-        # Classic combline direct-tap Qe formula (Dishal / Wong):
-        # Qe_straight(h) = (Z0_port / (2 * Z0_tem)) * (theta0 + 0.5*sin(2*theta0)) / sin^2(beta * h)
-        # When external port height h_port != internal tap height h_tap (stepped/bent L-Z tap bar),
-        # the vertical jog segment adds series inductance L_jog -> X_jog = omega*L_jog,
-        # transforming shunt port conductance by 1 / (1 + (X_jog / Z0_port)^2).
-        f_theta = theta0 + 0.5 * math.sin(2.0 * theta0)
         qtr_wave_mm = (C0 / (4.0 * f_hz * math.sqrt(er))) * 1e3
         h_max = min(0.85 * rod_length_mm, 0.92 * qtr_wave_mm)
         if h_max <= 0.15:
@@ -265,59 +556,70 @@ def calibrate_coaxial_tap_qe(
         h_min = min(0.2 * h_max, max(0.10, 0.04 * h_max))
         grid = np.linspace(h_min, h_max, 25, dtype=np.float64)
 
-        # Inductance per mm of vertical Z-shaped suspended rigid tap bracket vs thin bent wire:
-        # The Z-bracket is suspended above the cavity floor (open magnetic loop underneath -> scale = 1.0),
-        # and its vertical riser sits midway between the post and (wall - tap_wall_clearance_mm).
-        radial_gap_mm = 0.5 * (outer_diameter_mm - inner_diameter_mm)
-        pedestal_height_scale = 1.0
-        if tap_connection_style == "integral_arm":
-            a_eq_mm = max(0.18, 0.25 * (tap_arm_width_mm + tap_arm_thickness_mm))
-            eff_g_wall = max(0.15, min(max(0.18, radial_gap_mm - 0.18), float(tap_wall_clearance_mm)))
-            d_wall_mm = max(0.25, 0.5 * (eff_g_wall + radial_gap_mm))
-            l_per_mm_h = (MU0 / (2.0 * math.pi)) * math.log(max(1.35, (2.0 * d_wall_mm) / a_eq_mm)) * 1e-3
-        else:
-            d_wall_mm = max(0.25, 0.42 * radial_gap_mm)
-            l_per_mm_h = (MU0 / (2.0 * math.pi)) * math.log(max(1.5, (2.0 * d_wall_mm) / 0.35)) * 1e-3
+        def _terms_tap(h_mm: float, h_port_mm: float | None) -> tuple[float, float, float]:
+            return _compute_coaxial_direct_tap_terms(
+                h_mm,
+                center_freq_mhz=center_freq_mhz,
+                outer_diameter_mm=outer_diameter_mm,
+                inner_diameter_mm=inner_diameter_mm,
+                cross_section=cross_section,
+                cavity_corner_radius_mm=cavity_corner_radius_mm,
+                post_cross_section=post_cross_section,
+                post_style=post_style,
+                rod_length_mm=rod_length_mm,
+                port_face=port_face,
+                port_height_mm=h_port_mm,
+                tap_connection_style=tap_connection_style,
+                tap_arm_width_mm=tap_arm_width_mm,
+                tap_arm_thickness_mm=tap_arm_thickness_mm,
+                tap_wall_clearance_mm=tap_wall_clearance_mm,
+                z0_port_ohm=z0_port_ohm,
+                er=er,
+            )
 
-        def _jog_l_nh(h_tap_mm: float, h_port_mm: float | None) -> float:
-            if h_port_mm is None or port_face == "bottom_floor":
-                return 0.0
-            return l_per_mm_h * abs(h_port_mm - h_tap_mm) * 1e9
-
-        def _qe_tap(h_mm: float, h_port_mm: float | None) -> float:
-            sin_bh = max(math.sin(beta * (h_mm * pedestal_height_scale * 1e-3)), 1e-4)
-            qe_base = face_scale * (z0_port_ohm / (2.0 * z0_tem)) * f_theta / (sin_bh * sin_bh)
-            if h_port_mm is None or port_face == "bottom_floor":
-                return qe_base
-            dh_mm = abs(h_port_mm - h_mm)
-            x_jog = (2.0 * math.pi * f_hz) * (l_per_mm_h * dh_mm)
-            return qe_base * (1.0 + (x_jog / z0_port_ohm) ** 2)
-
-        qes = tuple(float(_qe_tap(float(x), eff_port_in)) for x in grid)
-
-        def _inv_tap(tgt: float, h_port_mm: float | None) -> float:
-            # Find the lowest-Qe point on [h_min, h_max] and invert on the physical decreasing branch
-            dense_h = np.linspace(h_min, h_max, 97, dtype=np.float64)
-            dense_q = np.array([_qe_tap(float(x), h_port_mm) for x in dense_h], dtype=np.float64)
-            idx_min = int(np.argmin(dense_q))
-            if tgt >= float(dense_q[0]):
-                return float(h_min)
-            if tgt <= float(dense_q[idx_min]):
-                return float(dense_h[idx_min])
-            for k in range(idx_min):
-                if float(dense_q[k]) >= tgt >= float(dense_q[k + 1]):
-                    return float(
-                        brentq(
-                            lambda h: _qe_tap(h, h_port_mm) - tgt,
-                            float(dense_h[k]),
-                            float(dense_h[k + 1]),
-                            xtol=1e-4,
-                        )
-                    )
-            return float(dense_h[idx_min])
-
-        rec_in = _inv_tap(target_qe_in, eff_port_in)
-        rec_out = _inv_tap(target_qe_out, eff_port_out)
+        qes = tuple(float(_terms_tap(float(x), eff_port_in)[0]) for x in grid)
+        rec_in = solve_coaxial_direct_tap_height_mm(
+            target_qe_in,
+            center_freq_mhz=center_freq_mhz,
+            outer_diameter_mm=outer_diameter_mm,
+            inner_diameter_mm=inner_diameter_mm,
+            cross_section=cross_section,
+            cavity_corner_radius_mm=cavity_corner_radius_mm,
+            post_cross_section=post_cross_section,
+            post_style=post_style,
+            rod_length_mm=rod_length_mm,
+            port_face=port_face,
+            port_height_mm=eff_port_in,
+            tap_connection_style=tap_connection_style,
+            tap_arm_width_mm=tap_arm_width_mm,
+            tap_arm_thickness_mm=tap_arm_thickness_mm,
+            tap_wall_clearance_mm=tap_wall_clearance_mm,
+            z0_port_ohm=z0_port_ohm,
+            er=er,
+            min_tap_mm=h_min,
+            max_tap_mm=h_max,
+        )
+        rec_out = solve_coaxial_direct_tap_height_mm(
+            target_qe_out,
+            center_freq_mhz=center_freq_mhz,
+            outer_diameter_mm=outer_diameter_mm,
+            inner_diameter_mm=inner_diameter_mm,
+            cross_section=cross_section,
+            cavity_corner_radius_mm=cavity_corner_radius_mm,
+            post_cross_section=post_cross_section,
+            post_style=post_style,
+            rod_length_mm=rod_length_mm,
+            port_face=port_face,
+            port_height_mm=eff_port_out,
+            tap_connection_style=tap_connection_style,
+            tap_arm_width_mm=tap_arm_width_mm,
+            tap_arm_thickness_mm=tap_arm_thickness_mm,
+            tap_wall_clearance_mm=tap_wall_clearance_mm,
+            z0_port_ohm=z0_port_ohm,
+            er=er,
+            min_tap_mm=h_min,
+            max_tap_mm=h_max,
+        )
         rec_port_h, min_safe, max_safe, warnings = _evaluate_port_clearance(
             port_face=port_face,
             cavity_height_mm=eff_cav_h,
@@ -343,8 +645,8 @@ def calibrate_coaxial_tap_qe(
             recommended_port_height_mm=rec_port_h,
             min_safe_port_height_mm=min_safe,
             max_safe_port_height_mm=max_safe,
-            jog_inductance_nh_in=_jog_l_nh(rec_in, eff_port_in),
-            jog_inductance_nh_out=_jog_l_nh(rec_out, eff_port_out),
+            jog_inductance_nh_in=_terms_tap(rec_in, eff_port_in)[2],
+            jog_inductance_nh_out=_terms_tap(rec_out, eff_port_out)[2],
             clearance_warnings=warnings,
         )
 
@@ -466,6 +768,173 @@ def calibrate_coaxial_tap_qe(
         max_safe_port_height_mm=max_safe,
         clearance_warnings=warnings,
     )
+
+
+def compute_coaxial_inductive_iris_k(
+    iris_width_mm: float,
+    *,
+    cavity_width_mm: float = 24.0,
+    cavity_height_mm: float = 32.0,
+    rod_diameter_mm: float = 6.68,
+    rod_length_mm: float = 26.0,
+    iris_thickness_mm: float = 2.0,
+    center_freq_mhz: float = 2400.0,
+    er: float = 1.0,
+    cross_section: Literal["square", "circular"] = "square",
+    cavity_corner_radius_mm: float = 0.0,
+    post_cross_section: Literal["circular", "square"] = "circular",
+    post_style: Literal["straight_rod", "top_hat_disk", "hollow_post", "stepped_sir", "t_shaped_sir"] = "straight_rod",
+    top_hat_diameter_mm: float | None = None,
+    top_hat_thickness_mm: float | None = None,
+    iris_coupling_screw_depth_mm: float = 0.0,
+    cross_coupling_style: str = "capacitive_probe",
+) -> float:
+    """Physics-based coaxial inductive coupling window model ``k_ij(w_iris)``.
+
+    Accounts for:
+    1. Bethe cubic magnetic aperture polarizability with coaxial azimuthal H-field corner
+       roll-off ``(w/W)^3 / (1 + 0.12 * (w/W)^2)`` (strictly increasing in ``w_iris``).
+    2. Thick-wall evanescent TE10 attenuation ``exp(-alpha_c * t_wall)`` through septum
+       wall thickness ``t_wall``, where ``alpha_c = sqrt(max(0, (pi / w_iris)^2 - k0^2))``.
+    3. Coaxial resonator magnetic stored-energy concentration ``ln(3.59112) / ln(b_eff / d_stem)``
+       and combline E-H axial distribution ``0.76 + 0.24 * cos(theta0)`` (Maxwell scale-invariant).
+    4. Cavity cross-section / corner fillet outer H-field factor, iris coupling screw E-shielding,
+       and SIR / interdigital orientation modifiers.
+    """
+    w_cav = max(0.4, float(cavity_width_mm))
+    h_cav = max(0.4, float(cavity_height_mm))
+    d_rod = max(0.10, float(rod_diameter_mm))
+    l_rod = max(0.15, float(rod_length_mm))
+    w_iris = max(0.05, float(iris_width_mm))
+    t_wall = max(0.0, float(iris_thickness_mm))
+    f0_mhz = max(1.0, float(center_freq_mhz))
+    er_eff = max(1.0, float(er))
+
+    b_eff = effective_square_cavity_bore_mm(w_cav, cross_section, cavity_corner_radius_mm)
+    eff_post_xs: Literal["circular", "square"] = (
+        "square" if post_style == "t_shaped_sir" else post_cross_section
+    )
+    d_stem_eff = min(b_eff * 0.94, 1.08 * d_rod) if eff_post_xs == "square" else d_rod
+
+    u = min(0.985, max(1e-4, w_iris / w_cav))
+    c0_mm_per_mhz = C0 * 1e-3  # 299_792.458 mm * MHz
+    k0_mm = (2.0 * math.pi * f0_mhz * math.sqrt(er_eff)) / c0_mm_per_mhz
+    alpha_c = math.sqrt(max(0.0, (math.pi / w_iris) ** 2 - k0_mm * k0_mm))
+    wall_atten = math.exp(-alpha_c * t_wall)
+
+    p_mag = (u * u * u) / (1.0 + 0.12 * (u * u))
+    f_rad = math.log(3.59112) / math.log(max(1.18, b_eff / max(0.10, d_stem_eff)))
+    theta0 = min(1.53, max(0.30, k0_mm * l_rod))
+    f_comb = 0.76 + 0.24 * math.cos(theta0)
+
+    if cross_section == "circular":
+        circ_factor = 0.94
+    elif cavity_corner_radius_mm > 1e-4:
+        rc_clamped = min(0.5 * w_cav, max(0.0, float(cavity_corner_radius_mm)))
+        rc_frac = (2.0 * rc_clamped / w_cav) ** 2
+        circ_factor = 1.0 - 0.06 * rc_frac
+    else:
+        circ_factor = 1.0
+
+    screw_d = max(0.0, float(iris_coupling_screw_depth_mm))
+    screw_ref_h = min(30.0, max(0.5, h_cav))
+    screw_factor = 1.0 + 1.35 * (screw_d / screw_ref_h)
+
+    interdigital_gain = 1.28 if cross_coupling_style == "interdigital_inline" else 1.0
+    sir_factor = 1.0
+    if cross_coupling_style != "interdigital_inline" and post_style in (
+        "stepped_sir",
+        "t_shaped_sir",
+        "top_hat_disk",
+    ):
+        eff_hat_d = (
+            float(top_hat_diameter_mm)
+            if top_hat_diameter_mm is not None
+            else d_rod * (1.48 if post_style in ("stepped_sir", "t_shaped_sir") else 1.65)
+        )
+        hat_excess = max(0.0, (eff_hat_d - d_rod) / w_cav)
+        if post_style == "t_shaped_sir":
+            hat_excess *= 0.72
+        sq_mult = 1.12 if eff_post_xs == "square" else 1.0
+        eta_e = min(0.45, 1.15 * hat_excess * sq_mult)
+        if top_hat_thickness_mm is not None and float(top_hat_thickness_mm) > 0.0 and l_rod > 0.25:
+            eta_e = min(0.48, eta_e * (0.90 + 0.35 * min(1.0, float(top_hat_thickness_mm) / l_rod)))
+        shield = min(0.55, 3.3 * (screw_d / screw_ref_h))
+        sir_factor = max(0.52, 1.0 - eta_e * (1.0 - shield))
+
+    return (
+        0.105
+        * p_mag
+        * wall_atten
+        * f_rad
+        * f_comb
+        * circ_factor
+        * screw_factor
+        * interdigital_gain
+        * sir_factor
+    )
+
+
+def solve_coaxial_iris_width_mm(
+    target_k: float,
+    *,
+    cavity_width_mm: float = 24.0,
+    cavity_height_mm: float = 32.0,
+    rod_diameter_mm: float = 6.68,
+    rod_length_mm: float = 26.0,
+    iris_thickness_mm: float = 2.0,
+    center_freq_mhz: float = 2400.0,
+    er: float = 1.0,
+    cross_section: Literal["square", "circular"] = "square",
+    cavity_corner_radius_mm: float = 0.0,
+    post_cross_section: Literal["circular", "square"] = "circular",
+    post_style: Literal["straight_rod", "top_hat_disk", "hollow_post", "stepped_sir", "t_shaped_sir"] = "straight_rod",
+    top_hat_diameter_mm: float | None = None,
+    top_hat_thickness_mm: float | None = None,
+    iris_coupling_screw_depth_mm: float = 0.0,
+    cross_coupling_style: str = "capacitive_probe",
+    min_iris_mm: float | None = None,
+    max_iris_mm: float | None = None,
+) -> float:
+    """Monotonically invert ``compute_coaxial_inductive_iris_k`` for iris aperture width (mm)."""
+    w_cav = max(0.4, float(cavity_width_mm))
+    w_lo = (
+        float(min_iris_mm)
+        if min_iris_mm is not None
+        else min(1.5, max(0.30, w_cav * 0.12))
+    )
+    min_fin_mm = 0.20 if w_cav < 6.0 else 1.20
+    default_hi = min(w_cav * 0.90, max(w_lo + 0.15, w_cav - min_fin_mm))
+    w_hi = max(w_lo + 1e-4, float(max_iris_mm) if max_iris_mm is not None else default_hi)
+
+    def _k_of_w(w_try: float) -> float:
+        return compute_coaxial_inductive_iris_k(
+            w_try,
+            cavity_width_mm=w_cav,
+            cavity_height_mm=cavity_height_mm,
+            rod_diameter_mm=rod_diameter_mm,
+            rod_length_mm=rod_length_mm,
+            iris_thickness_mm=iris_thickness_mm,
+            center_freq_mhz=center_freq_mhz,
+            er=er,
+            cross_section=cross_section,
+            cavity_corner_radius_mm=cavity_corner_radius_mm,
+            post_cross_section=post_cross_section,
+            post_style=post_style,
+            top_hat_diameter_mm=top_hat_diameter_mm,
+            top_hat_thickness_mm=top_hat_thickness_mm,
+            iris_coupling_screw_depth_mm=iris_coupling_screw_depth_mm,
+            cross_coupling_style=cross_coupling_style,
+        )
+
+    k_tgt = max(1e-6, abs(float(target_k)))
+    k_lo = _k_of_w(w_lo)
+    if k_tgt <= k_lo:
+        return float(w_lo)
+    k_hi = _k_of_w(w_hi)
+    if k_tgt >= k_hi:
+        return float(w_hi)
+    return float(brentq(lambda w_try: _k_of_w(w_try) - k_tgt, w_lo, w_hi, xtol=1e-4))
 
 
 def simulate_single_resonator_unit(

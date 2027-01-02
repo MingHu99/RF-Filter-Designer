@@ -252,6 +252,34 @@ def _detune_length_scale(fbw: float, m_ii: float) -> float:
     return max(0.55, min(1.65, half_x + math.sqrt(half_x * half_x + 1.0)))
 
 
+def _open_loop_four_bend_comp_mm(
+    width_mm: float,
+    miter_mm: float,
+    l_half_mm: float,
+    open_gap_mm: float,
+) -> float:
+    """Return 4-corner electrical path-shortening compensation (mm) for ``_open_loop_polygon``.
+
+    ``_build_open_loop_microstrip`` maps resonator length ``L`` to outer square side via
+    ``side = 0.25 * (L + open_gap) + W``, so ``L = 4 * (side - W) - open_gap`` equals the
+    unmitered orthogonal corner-to-corner centerline perimeter (``1.0 * W`` per corner box).
+    At each of the four 90-deg bends, ``_open_loop_polygon`` chamfers the outer corner by
+    ``m_eff = min(miter, 0.75 * W, 0.35 * (side - 2 * W))`` (Douville-James miter canceling
+    excess shunt corner capacitance), shortening the electrical path per corner via:
+      1. Geometric mitered-corner midline reduction:
+         ``W - 2 * hypot(0.5 * W - 0.25 * m_eff, 0.25 * m_eff)`` (~0.227 * W on 50-Ohm RO4350B),
+      2. Quasi-TEM inner-corner current crowding (~0.10 * W per 90-deg re-entrant corner).
+    """
+    w = max(0.0, float(width_mm))
+    if w <= 0.0:
+        return 0.0
+    side_est = max(3.2 * w, 0.25 * (max(0.5, float(l_half_mm)) + max(0.0, float(open_gap_mm))) + w)
+    m_eff = max(0.0, min(max(0.0, float(miter_mm)), 0.75 * w, 0.35 * max(0.0, side_est - 2.0 * w)))
+    geom_short = w - 2.0 * math.hypot(0.5 * w - 0.25 * m_eff, 0.25 * m_eff)
+    crowd_short = 0.10 * w
+    return 4.0 * (geom_short + crowd_short)
+
+
 def _gap_from_coupling_k(
     k_val: float,
     height_mm: float,
@@ -764,10 +792,13 @@ def synthesize_microstrip_filter(
         )
 
     if filter_kind == "microstrip_open_loop":
-        # Square open-loop half-wave resonator (perimeter = 4*(side - W) - open_gap = l_half)
+        # Square open-loop half-wave resonator: `4 * (side - W) - open_gap` in `_open_loop_polygon`
+        # measures the unmitered orthogonal corner-to-corner centerline perimeter, so add the 4-bend
+        # Douville-James miter + inner-corner current-crowding electrical shortening compensation.
         open_gap = max(eff_min_gap, min(2.0 * res_line.width_mm, max(0.25, 0.85 * eff_h)))
+        l_ol_base = l_half + _open_loop_four_bend_comp_mm(res_line.width_mm, miter, l_half, open_gap)
         lengths = tuple(
-            max(0.5, l_half * _detune_length_scale(fbw, float(m[i + 1, i + 1])))
+            max(0.5, l_ol_base * _detune_length_scale(fbw, float(m[i + 1, i + 1])))
             for i in range(n)
         )
         # Use mean detuned resonator length so uniformly detuned filters (M_11 == M_22 != 0) preserve M_ii in 3D CAD
@@ -802,16 +833,25 @@ def synthesize_microstrip_filter(
         )
         all_gaps.extend(gaps)
 
+        col_elec_0 = bool(float(m[1, n]) < 0.0) if folded else False
+
         def loop_tap(side: float, length: float, sin_arg: float) -> float:
             if not folded:
                 return side * math.asin(sin_arg) / math.pi
-            # Node at the midpoint of the closed back. Project its
-            # electrical distance onto the available straight side,
-            # measuring from the first feed center clear of the miter.
             travel = max(0.0, 0.5 * (side - feed_line.width_mm) - 0.15 * res_line.width_mm - miter)
             t_node = length * math.asin(sin_arg) / math.pi
-            offset = t_node - (side - res_line.width_mm)
-            return min(travel, max(0.0, travel + offset))
+            if col_elec_0:
+                # Continuous perimeter coordinate t >= 0 measured from the outer closed-back
+                # symmetry plane / voltage node: [0, back_span] taps along the outer closed back
+                # via a 50-Ohm L-riser; (back_span, back_span + 2*travel] wraps onto the outer
+                # vertical side arm for ultra-wideband low-Qe designs. Factor 0.86 accounts for
+                # finite tap strip width W_f and 3D L-junction reactive coupling.
+                back_span = max(0.0, 0.5 * (side - feed_line.width_mm))
+                return min(back_span + 2.0 * travel, max(0.15, 0.86 * t_node))
+            # Magnetic column-0 cross-coupling (closed backs facing inward across cross_gap):
+            # tap directly along the outer vertical side arm starting clear of the closed-bend miter.
+            t_side_start = max(0.0, (side - res_line.width_mm) - travel)
+            return min(2.0 * travel, max(0.15, t_node - t_side_start))
 
         tap_t_in = loop_tap(side_in, lengths[0], sin_arg_in)
         tap_t_out = loop_tap(side_out, lengths[-1], sin_arg_out)

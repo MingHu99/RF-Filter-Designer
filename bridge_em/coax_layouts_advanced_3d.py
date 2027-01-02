@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from bridge_em.primitives_3d import (
     BoxPrimitive3D,
     CylinderPrimitive3D,
+    PartCategory,
     PartMesh3D,
     _make_part,
 )
@@ -24,7 +25,7 @@ from bridge_em.coax_params import (
     resolve_iris_screw_diameters,
     resolve_cross_probe_pen,
     resolve_feedthrough_dims,
-    resolve_cascaded_triplet_layout,
+    resolve_cascaded_triplet_centers_xy,
     resolve_housing_wall_thicknesses,
 )
 
@@ -1642,27 +1643,418 @@ def resolve_ct_iris_widths(
     return CtIrisWidths(tuple(widths), effective, upper, minimum)
 
 
+@dataclass(frozen=True)
+class CtSteppedHousingPlan:
+    """Exact A2-Stepped conformal housing geometry for centered-spine S-CT filters."""
+
+    base_order: tuple[int, ...]
+    signed_apex_entries: tuple[tuple[int, int, int], ...]
+    centers_xy: tuple[tuple[float, float], ...]
+    x_min_in: float
+    x_max_in: float
+    x_outer_lo: float
+    x_outer_hi: float
+    y_base_in_lo: float
+    y_base_in_hi: float
+    y_base_out_lo: float
+    y_base_out_hi: float
+    y_top_in_lo: float
+    y_top_in_hi: float
+    y_top_out_hi: float
+    y_bot_in_lo: float
+    y_bot_in_hi: float
+    y_bot_out_lo: float
+    y_outer_lo: float
+    y_outer_hi: float
+    top_apex_boxes: tuple[tuple[int, float, float, float, float, float], ...]
+    bot_apex_boxes: tuple[tuple[int, float, float, float, float, float], ...]
+    top_outer_spans: tuple[tuple[float, float], ...]
+    bot_outer_spans: tuple[tuple[float, float], ...]
+    outer_polygon_xy: tuple[tuple[float, float], ...]
+    inner_void_boxes_xy: tuple[tuple[float, float, float, float], ...]
+    p2_side_wall_pos_y: bool
+
+
+def _complement_1d_intervals(
+    lo: float,
+    hi: float,
+    spans: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    segs: list[tuple[float, float]] = []
+    cur = lo
+    for s0, s1 in sorted(spans, key=lambda item: item[0]):
+        a = max(lo, float(s0))
+        b = min(hi, float(s1))
+        if a > cur + 1e-5:
+            segs.append((cur, a))
+        cur = max(cur, b)
+    if hi > cur + 1e-5:
+        segs.append((cur, hi))
+    return segs
+
+
+def _simplify_ortho_ccw_poly(pts: Sequence[tuple[float, float]]) -> tuple[tuple[float, float], ...]:
+    dedup: list[tuple[float, float]] = []
+    for px, py in pts:
+        if not dedup or math.hypot(px - dedup[-1][0], py - dedup[-1][1]) > 1e-6:
+            dedup.append((px, py))
+    if len(dedup) > 1 and math.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) <= 1e-6:
+        dedup.pop()
+    cleaned: list[tuple[float, float]] = []
+    m = len(dedup)
+    for i in range(m):
+        p_prev = dedup[(i - 1) % m]
+        p_cur = dedup[i]
+        p_next = dedup[(i + 1) % m]
+        cross = (p_cur[0] - p_prev[0]) * (p_next[1] - p_cur[1]) - (p_cur[1] - p_prev[1]) * (
+            p_next[0] - p_cur[0]
+        )
+        if abs(cross) > 1e-9:
+            cleaned.append(p_cur)
+    return tuple(cleaned)
+
+
+def resolve_ct_stepped_housing_plan(params: CoaxialCavity3DParams) -> CtSteppedHousingPlan:
+    """Resolve centered-spine (Y=0) + alternating S-CT stepped conformal housing coordinates."""
+    w = float(params.cavity_width_mm)
+    t_sep = float(params.iris_thickness_mm)
+    ct_res = resolve_cascaded_triplet_centers_xy(
+        int(params.order), w, t_sep, params.iris_widths_mm, params.cross_iris
+    )
+    if ct_res is None:
+        raise ValueError("Parameters do not form a valid Cascaded Triplet (CT) layout.")
+    base_order, signed_apex_entries, centers_xy = ct_res
+    n_base = len(base_order)
+    walls = resolve_housing_wall_thicknesses(params)
+    t_x_in, t_x_out = walls["t_x_in"], walls["t_x_out"]
+    t_y_neg, t_y_pos = walls["t_y_neg"], walls["t_y_pos"]
+    t_side = walls["t_side"]
+
+    inner_len_x = n_base * w + (n_base - 1) * t_sep
+    x_min_in = -0.5 * inner_len_x
+    x_max_in = 0.5 * inner_len_x
+    x_outer_lo = x_min_in - t_x_in
+    x_outer_hi = x_max_in + t_x_out
+
+    y_base_in_lo = -0.5 * w
+    y_base_in_hi = 0.5 * w
+    y_base_out_lo = y_base_in_lo - t_y_neg
+    y_base_out_hi = y_base_in_hi + t_y_pos
+
+    y_top_in_lo = 0.5 * w + t_sep
+    y_top_in_hi = 1.5 * w + t_sep
+    y_top_out_hi = y_top_in_hi + t_y_pos
+
+    y_bot_in_lo = -(1.5 * w + t_sep)
+    y_bot_in_hi = -(0.5 * w + t_sep)
+    y_bot_out_lo = y_bot_in_lo - t_y_neg
+
+    raw_top: list[tuple[int, float, float, float]] = []
+    raw_bot: list[tuple[int, float, float, float]] = []
+    for apex_res, _c_left, sign_y in signed_apex_entries:
+        cx_a = centers_xy[apex_res][0]
+        entry = (apex_res, cx_a - 0.5 * w, cx_a + 0.5 * w, cx_a)
+        if sign_y > 0:
+            raw_top.append(entry)
+        else:
+            raw_bot.append(entry)
+    raw_top.sort(key=lambda item: item[1])
+    raw_bot.sort(key=lambda item: item[1])
+
+    def _build_side_boxes(
+        raw_list: list[tuple[int, float, float, float]],
+    ) -> tuple[
+        tuple[tuple[int, float, float, float, float, float], ...],
+        tuple[tuple[float, float], ...],
+    ]:
+        if not raw_list:
+            return (), ()
+        boxes: list[tuple[int, float, float, float, float, float]] = []
+        merged_spans: list[tuple[float, float]] = []
+        m_cnt = len(raw_list)
+        for idx_s, (a_res, ax0, ax1, cx_a) in enumerate(raw_list):
+            px0 = max(x_outer_lo, ax0 - t_side)
+            if px0 - x_outer_lo < 1e-4:
+                px0 = x_outer_lo
+            px1 = min(x_outer_hi, ax1 + t_side)
+            if x_outer_hi - px1 < 1e-4:
+                px1 = x_outer_hi
+            if idx_s > 0:
+                prev_ax1 = raw_list[idx_s - 1][2]
+                if (ax0 - t_side) - (prev_ax1 + t_side) < 1e-4:
+                    px0 = 0.5 * (prev_ax1 + ax0)
+            if idx_s + 1 < m_cnt:
+                next_ax0 = raw_list[idx_s + 1][1]
+                if (next_ax0 - t_side) - (ax1 + t_side) < 1e-4:
+                    px1 = 0.5 * (ax1 + next_ax0)
+            boxes.append((a_res, ax0, ax1, cx_a, px0, px1))
+            if merged_spans and px0 <= merged_spans[-1][1] + 1e-4:
+                merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], px1))
+            else:
+                merged_spans.append((px0, px1))
+        return tuple(boxes), tuple(merged_spans)
+
+    top_boxes, top_outer_spans = _build_side_boxes(raw_top)
+    bot_boxes, bot_outer_spans = _build_side_boxes(raw_bot)
+    y_outer_lo = y_bot_out_lo if bot_boxes else y_base_out_lo
+    y_outer_hi = y_top_out_hi if top_boxes else y_base_out_hi
+
+    poly_pts: list[tuple[float, float]] = []
+    cur_x = x_outer_lo
+    for qx0, qx1 in bot_outer_spans:
+        if qx0 > cur_x + 1e-5:
+            poly_pts.append((cur_x, y_base_out_lo))
+            poly_pts.append((qx0, y_base_out_lo))
+        poly_pts.append((qx0, y_bot_out_lo))
+        poly_pts.append((qx1, y_bot_out_lo))
+        cur_x = qx1
+    if x_outer_hi > cur_x + 1e-5:
+        poly_pts.append((cur_x, y_base_out_lo))
+        poly_pts.append((x_outer_hi, y_base_out_lo))
+
+    cur_x = x_outer_hi
+    for px0, px1 in reversed(top_outer_spans):
+        if cur_x > px1 + 1e-5:
+            poly_pts.append((cur_x, y_base_out_hi))
+            poly_pts.append((px1, y_base_out_hi))
+        poly_pts.append((px1, y_top_out_hi))
+        poly_pts.append((px0, y_top_out_hi))
+        cur_x = px0
+    if cur_x > x_outer_lo + 1e-5:
+        poly_pts.append((cur_x, y_base_out_hi))
+        poly_pts.append((x_outer_lo, y_base_out_hi))
+
+    outer_poly = _simplify_ortho_ccw_poly(poly_pts)
+
+    void_boxes: list[tuple[float, float, float, float]] = [
+        (x_min_in, y_base_in_lo, x_max_in, y_base_in_hi)
+    ]
+    for _ar, ax0, ax1, _cxa, _px0, _px1 in top_boxes:
+        void_boxes.append((ax0, y_base_in_hi, ax1, y_top_in_hi))
+    for _ar, ax0, ax1, _cxa, _px0, _px1 in bot_boxes:
+        void_boxes.append((ax0, y_bot_in_lo, ax1, y_base_in_lo))
+
+    p2_pos_y = any(
+        c_left == n_base - 2 and sign_y < 0
+        for _ar, c_left, sign_y in signed_apex_entries
+    )
+
+    return CtSteppedHousingPlan(
+        base_order=tuple(base_order),
+        signed_apex_entries=tuple(signed_apex_entries),
+        centers_xy=tuple(centers_xy),
+        x_min_in=x_min_in,
+        x_max_in=x_max_in,
+        x_outer_lo=x_outer_lo,
+        x_outer_hi=x_outer_hi,
+        y_base_in_lo=y_base_in_lo,
+        y_base_in_hi=y_base_in_hi,
+        y_base_out_lo=y_base_out_lo,
+        y_base_out_hi=y_base_out_hi,
+        y_top_in_lo=y_top_in_lo,
+        y_top_in_hi=y_top_in_hi,
+        y_top_out_hi=y_top_out_hi,
+        y_bot_in_lo=y_bot_in_lo,
+        y_bot_in_hi=y_bot_in_hi,
+        y_bot_out_lo=y_bot_out_lo,
+        y_outer_lo=y_outer_lo,
+        y_outer_hi=y_outer_hi,
+        top_apex_boxes=top_boxes,
+        bot_apex_boxes=bot_boxes,
+        top_outer_spans=top_outer_spans,
+        bot_outer_spans=bot_outer_spans,
+        outer_polygon_xy=outer_poly,
+        inner_void_boxes_xy=tuple(void_boxes),
+        p2_side_wall_pos_y=p2_pos_y,
+    )
+
+
+def _append_stepped_ct_horizontal_plate(
+    *,
+    parts: list[PartMesh3D],
+    plan: CtSteppedHousingPlan,
+    cavity_w: float,
+    part_id_prefix: str,
+    name_prefix: str,
+    category: PartCategory,
+    material: str,
+    color: str,
+    z_min: float,
+    z_max: float,
+    holes_xy: Sequence[tuple[float, float, float]],
+    opacity: float = 1.0,
+    cutaway_hide: bool = False,
+) -> None:
+    """Emit watertight, zero-overlap stepped horizontal floor or lid plate matching ``plan.outer_polygon_xy``."""
+    holes = _dedupe_holes_uvr(holes_xy)
+    y_thr = 0.5 * cavity_w - 1e-4
+    base_holes = [hl for hl in holes if abs(hl[1]) <= y_thr]
+    top_holes = [hl for hl in holes if hl[1] > y_thr]
+    bot_holes = [hl for hl in holes if hl[1] < -y_thr]
+
+    max_base_y = max((hy + hr for _hx, hy, hr in base_holes), default=0.0)
+    min_base_y = min((hy - hr for _hx, hy, hr in base_holes), default=0.0)
+    min_top_y = min((hy - hr for _hx, hy, hr in top_holes), default=math.inf)
+    max_bot_y = max((hy + hr for _hx, hy, hr in bot_holes), default=-math.inf)
+
+    if plan.top_outer_spans and min_top_y < plan.y_base_out_hi + 0.06:
+        y_core_hi = _clamp(
+            0.5 * (max_base_y + min_top_y),
+            min(plan.y_base_out_hi, max_base_y + 0.02),
+            plan.y_base_out_hi,
+        )
+    else:
+        y_core_hi = plan.y_base_out_hi
+
+    if plan.bot_outer_spans and max_bot_y > plan.y_base_out_lo - 0.06:
+        y_core_lo = _clamp(
+            0.5 * (min_base_y + max_bot_y),
+            plan.y_base_out_lo,
+            max(plan.y_base_out_lo, min_base_y - 0.02),
+        )
+    else:
+        y_core_lo = plan.y_base_out_lo
+
+    _append_panel_with_circular_holes(
+        parts=parts,
+        part_id_prefix=part_id_prefix,
+        name_prefix=name_prefix,
+        category=category,
+        material=material,
+        color=color,
+        axis="z",
+        u_min=plan.x_outer_lo,
+        u_max=plan.x_outer_hi,
+        v_min=y_core_lo,
+        v_max=y_core_hi,
+        w_min=z_min,
+        w_max=z_max,
+        holes_uvr=base_holes,
+        opacity=opacity,
+        cutaway_hide=cutaway_hide,
+        dxf_layer="OUTLINE",
+        dxf_emit=False,
+    )
+
+    for idx_t, (px0, px1) in enumerate(plan.top_outer_spans, start=1):
+        span_holes = [hl for hl in top_holes if px0 - 1e-4 <= hl[0] <= px1 + 1e-4]
+        _append_panel_with_circular_holes(
+            parts=parts,
+            part_id_prefix=f"{part_id_prefix}_top_apex_{idx_t}",
+            name_prefix=f"{name_prefix} (+Y Apex {idx_t})",
+            category=category,
+            material=material,
+            color=color,
+            axis="z",
+            u_min=px0,
+            u_max=px1,
+            v_min=y_core_hi,
+            v_max=plan.y_top_out_hi,
+            w_min=z_min,
+            w_max=z_max,
+            holes_uvr=span_holes,
+            opacity=opacity,
+            cutaway_hide=cutaway_hide,
+            dxf_layer="OUTLINE",
+            dxf_emit=False,
+        )
+    if plan.y_base_out_hi > y_core_hi + 1e-5:
+        for idx_s, (sx0, sx1) in enumerate(
+            _complement_1d_intervals(plan.x_outer_lo, plan.x_outer_hi, plan.top_outer_spans),
+            start=1,
+        ):
+            _append_panel_with_circular_holes(
+                parts=parts,
+                part_id_prefix=f"{part_id_prefix}_top_sh_{idx_s}",
+                name_prefix=f"{name_prefix} (+Y Shoulder {idx_s})",
+                category=category,
+                material=material,
+                color=color,
+                axis="z",
+                u_min=sx0,
+                u_max=sx1,
+                v_min=y_core_hi,
+                v_max=plan.y_base_out_hi,
+                w_min=z_min,
+                w_max=z_max,
+                holes_uvr=(),
+                opacity=opacity,
+                cutaway_hide=cutaway_hide,
+                dxf_layer="OUTLINE",
+                dxf_emit=False,
+            )
+
+    for idx_b, (qx0, qx1) in enumerate(plan.bot_outer_spans, start=1):
+        span_holes = [hl for hl in bot_holes if qx0 - 1e-4 <= hl[0] <= qx1 + 1e-4]
+        _append_panel_with_circular_holes(
+            parts=parts,
+            part_id_prefix=f"{part_id_prefix}_bot_apex_{idx_b}",
+            name_prefix=f"{name_prefix} (-Y Apex {idx_b})",
+            category=category,
+            material=material,
+            color=color,
+            axis="z",
+            u_min=qx0,
+            u_max=qx1,
+            v_min=plan.y_bot_out_lo,
+            v_max=y_core_lo,
+            w_min=z_min,
+            w_max=z_max,
+            holes_uvr=span_holes,
+            opacity=opacity,
+            cutaway_hide=cutaway_hide,
+            dxf_layer="OUTLINE",
+            dxf_emit=False,
+        )
+    if y_core_lo > plan.y_base_out_lo + 1e-5:
+        for idx_s, (sx0, sx1) in enumerate(
+            _complement_1d_intervals(plan.x_outer_lo, plan.x_outer_hi, plan.bot_outer_spans),
+            start=1,
+        ):
+            _append_panel_with_circular_holes(
+                parts=parts,
+                part_id_prefix=f"{part_id_prefix}_bot_sh_{idx_s}",
+                name_prefix=f"{name_prefix} (-Y Shoulder {idx_s})",
+                category=category,
+                material=material,
+                color=color,
+                axis="z",
+                u_min=sx0,
+                u_max=sx1,
+                v_min=plan.y_base_out_lo,
+                v_max=y_core_lo,
+                w_min=z_min,
+                w_max=z_max,
+                holes_uvr=(),
+                opacity=opacity,
+                cutaway_hide=cutaway_hide,
+                dxf_layer="OUTLINE",
+                dxf_emit=False,
+            )
+
+
 def _build_cascaded_triplet_coaxial_parts(
     params: CoaxialCavity3DParams,
     palette: _CoaxialPalette,
     inverted_posts: set[int],
 ) -> tuple[list[PartMesh3D], list[tuple[float, float]], list[tuple[tuple[float, float], tuple[float, float]]]]:
-    """Build staggered 2-row Cascaded Triplet (CT) coaxial cavity block (N >= 3, e.g. N=3,4,5,6,7...).
+    """Build centered-spine A2-Stepped Cascaded Triplet (S-CT) coaxial cavity block (N >= 3).
 
-    Textbook staggered triangular CT layout:
-      * Base row (Y = -0.5*(W+t)): all non-apex cavities (including Port 1 at left & Port 2 at right).
-        Each triplet's cross-coupled pair (a, a+2) sits directly adjacent across a shared vertical X-wall!
-      * Apex row (Y = +0.5*(W+t)): each triplet's middle cavity (a+1) sits directly above the shared
-        vertical wall between (a) and (a+2), sharing two staggered horizontal Y half-walls of span
-        0.5*(W-t) with (a) and (a+2).
-    Zero diagonal flying rods piercing middle cavities; every coupling occurs across a direct shared wall.
+    A2-Stepped conformal architecture:
+      * Centered main spine (Y = 0.0): all non-apex cavities (including Port 1 at left & Port 2 at right).
+        End-wall feeds sit strictly centered at Y = 0.0, and each triplet's cross-coupled pair (a, a+2)
+        shares a full-width vertical X-wall coaxially along Y = 0.0.
+      * Alternating apex pockets: the k-th apex sits at Y = (-1)^k * (W + t), forming a 180-deg
+        point-symmetric S-CT for multi-triplet filters (N=5, 6, 7...) and a centered-port T-stepped
+        housing for single-triplet filters (N=3, 4).
+      * Conformal uniform-wall stepped outer shell, floor, and removable top cover lid eliminate all
+        unused corner filler dead blocks while maintaining 100% 2-manifold watertightness.
     """
-    layout_res = resolve_cascaded_triplet_layout(
-        int(params.order), params.iris_widths_mm, params.cross_iris
-    )
-    if layout_res is None:
-        raise ValueError("Parameters do not form a valid staggered Cascaded Triplet (CT) layout.")
-    base_order, apex_entries = layout_res
+    plan = resolve_ct_stepped_housing_plan(params)
+    base_order = list(plan.base_order)
+    signed_apex_entries = list(plan.signed_apex_entries)
+    apex_entries = [(m, c_l) for m, c_l, _s in signed_apex_entries]
+    centers_xy = list(plan.centers_xy)
     n = params.order
     n_base = len(base_order)
     w = params.cavity_width_mm
@@ -1690,32 +2082,16 @@ def _build_cascaded_triplet_coaxial_parts(
         if float(cw) > 1e-6
     }
 
-    inner_len_x = n_base * w + (n_base - 1) * t_sep
-    x_min_in = -0.5 * inner_len_x
-    x_max_in = 0.5 * inner_len_x
-    cy_base = -0.5 * (w + t_sep)
-    cy_apex = 0.5 * (w + t_sep)
-    y_min_in = -(w + 0.5 * t_sep)
-    y_max_in = w + 0.5 * t_sep
-    x_outer_lo = x_min_in - t_x_in
-    x_outer_hi = x_max_in + t_x_out
-    y_outer_lo = y_min_in - t_y_neg
-    y_outer_hi = y_max_in + t_y_pos
+    x_min_in, x_max_in = plan.x_min_in, plan.x_max_in
+    x_outer_lo, x_outer_hi = plan.x_outer_lo, plan.x_outer_hi
+    cy_base = 0.0
+    y_base_in_lo, y_base_in_hi = plan.y_base_in_lo, plan.y_base_in_hi
+    y_base_out_lo, y_base_out_hi = plan.y_base_out_lo, plan.y_base_out_hi
 
-    centers_xy: list[tuple[float, float]] = [(0.0, 0.0)] * n
     col_bounds_x: list[tuple[float, float]] = []
-    for col_idx, res_i in enumerate(base_order):
+    for col_idx in range(n_base):
         x0_c = x_min_in + col_idx * (w + t_sep)
-        x1_c = x0_c + w
-        col_bounds_x.append((x0_c, x1_c))
-        centers_xy[res_i] = (0.5 * (x0_c + x1_c), cy_base)
-
-    apex_spans: list[tuple[int, int, float, float, float]] = []
-    for apex_res, c_left in apex_entries:
-        cx_a = 0.5 * (col_bounds_x[c_left][1] + col_bounds_x[c_left + 1][0])
-        centers_xy[apex_res] = (cx_a, cy_apex)
-        apex_spans.append((apex_res, c_left, cx_a - 0.5 * w, cx_a + 0.5 * w, cx_a))
-    apex_spans.sort(key=lambda item: item[2])
+        col_bounds_x.append((x0_c, x0_c + w))
 
     parts: list[PartMesh3D] = []
     lid_holes_xy: list[tuple[float, float, float]] = []
@@ -1749,6 +2125,7 @@ def _build_cascaded_triplet_coaxial_parts(
 
     cx_p1 = centers_xy[0][0]
     cx_p2 = centers_xy[n - 1][0]
+    p2_pos_y = plan.p2_side_wall_pos_y
     if params.port_face == "bottom_floor":
         f_off_in = _floor_port_offset(
             params=params, rod_len=params.rod_lengths_mm[0], teflon_r=r_hole, post_inverted=in_inverted
@@ -1762,127 +2139,261 @@ def _build_cascaded_triplet_coaxial_parts(
         if i in inverted_posts and params.tuning_screw_depths_mm[i] > 0.005:
             floor_holes_xy.append((cx, cy, (0.5 * tuning_screw_diams[i]) / math.cos(math.pi / 16.0) + 0.02))
 
-    # 1. Bottom Floor Plate (-t_z_bot .. 0)
-    _append_panel_with_circular_holes(
+    # 1. Stepped Conformal Bottom Floor Plate (-t_z_bot .. 0), zero dead blocks
+    _append_stepped_ct_horizontal_plate(
         parts=parts,
+        plan=plan,
+        cavity_w=w,
         part_id_prefix="housing_floor",
-        name_prefix=f"Machined CT Floor (t={t_z_bot:.2f} mm)",
+        name_prefix=f"Machined Stepped CT Floor (t={t_z_bot:.2f} mm)",
         category="housing",
         material=palette.housing_material,
         color=palette.housing_color,
-        axis="z",
-        u_min=x_outer_lo,
-        u_max=x_outer_hi,
-        v_min=y_outer_lo,
-        v_max=y_outer_hi,
-        w_min=-t_z_bot,
-        w_max=0.0,
-        holes_uvr=_dedupe_holes_uvr(floor_holes_xy),
-        dxf_layer="OUTLINE",
-        dxf_emit=False,
+        z_min=-t_z_bot,
+        z_max=0.0,
+        holes_xy=floor_holes_xy,
     )
 
-    # 2. Outer -X / +X End Walls
+    # 2. Centered -X / +X Port End Walls (width = W + t_y_neg + t_y_pos, centered at Y = 0.0)
     _append_panel_with_circular_holes(
         parts=parts,
         part_id_prefix="housing_wall_left",
-        name_prefix=f"Housing Left (-X) Port Wall (t={t_x_in:.2f} mm)",
+        name_prefix=f"Housing Left (-X) Centered Port Wall (t={t_x_in:.2f} mm)",
         category="housing",
         material=palette.housing_material,
         color=palette.housing_color,
         axis="x",
-        u_min=y_outer_lo,
-        u_max=y_outer_hi,
+        u_min=y_base_out_lo,
+        u_max=y_base_out_hi,
         v_min=0.0,
         v_max=h,
         w_min=x_outer_lo,
         w_max=x_min_in,
         holes_uvr=((cy_base, port_in, r_bore_clr),) if params.port_face == "end_wall" else (),
-        dxf_layer="OUTLINE",
+        dxf_layer="CAVITY_WALLS",
+        dxf_emit=False,
     )
     _append_panel_with_circular_holes(
         parts=parts,
         part_id_prefix="housing_wall_right",
-        name_prefix=f"Housing Right (+X) Port Wall (t={t_x_out:.2f} mm)",
+        name_prefix=f"Housing Right (+X) Centered Port Wall (t={t_x_out:.2f} mm)",
         category="housing",
         material=palette.housing_material,
         color=palette.housing_color,
         axis="x",
-        u_min=y_outer_lo,
-        u_max=y_outer_hi,
+        u_min=y_base_out_lo,
+        u_max=y_base_out_hi,
         v_min=0.0,
         v_max=h,
         w_min=x_max_in,
         w_max=x_outer_hi,
         holes_uvr=((cy_base, port_out, r_bore_clr),) if params.port_face == "end_wall" else (),
-        dxf_layer="OUTLINE",
+        dxf_layer="CAVITY_WALLS",
+        dxf_emit=False,
     )
 
-    # 3. Outer -Y Front Wall (directly adjacent to base row; bored for side_wall ports) & Outer +Y Back Wall
-    _append_cutaway_wall_with_port_pads(
-        parts=parts,
-        part_id_prefix="housing_wall_front",
-        name_prefix=f"Housing Front (-Y) Wall (t={t_y_neg:.2f} mm)",
-        material=palette.housing_material,
-        color=palette.housing_color,
-        x_min=x_min_in,
-        x_max=x_max_in,
-        y_min=y_outer_lo,
-        y_max=y_min_in,
-        z_min=0.0,
-        z_max=h,
-        holes_zx=(
-            ((port_in, cx_p1, r_bore_clr), (port_out, cx_p2, r_bore_clr))
-            if params.port_face == "side_wall"
+    # 3a. Stepped +Y Back Outer Walls (spine shoulders + conformal +Y apex pocket walls, zero dead blocks)
+    top_inner_spans = [(ax0, ax1) for _ar, ax0, ax1, _cxa, _px0, _px1 in plan.top_apex_boxes]
+    for idx_sh, (sx0, sx1) in enumerate(_complement_1d_intervals(x_min_in, x_max_in, top_inner_spans), start=1):
+        pos_y_holes = (
+            ((port_out, cx_p2, r_bore_clr),)
+            if (params.port_face == "side_wall" and p2_pos_y and sx0 + 1e-4 < cx_p2 < sx1 - 1e-4)
             else ()
-        ),
-        dxf_layer="OUTLINE",
-        dxf_emit=True,
-    )
-    parts.append(
-        _make_part(
-            part_id="housing_wall_back",
-            name=f"Housing Back (+Y) Wall (t={t_y_pos:.2f} mm)",
+        )
+        _append_panel_with_circular_holes(
+            parts=parts,
+            part_id_prefix="housing_wall_back" if idx_sh == 1 else f"housing_wall_back_sh_{idx_sh}",
+            name_prefix=f"Housing Back (+Y) Spine Shoulder Wall {idx_sh} (t={t_y_pos:.2f} mm)",
             category="housing",
             material=palette.housing_material,
             color=palette.housing_color,
-            primitives=[BoxPrimitive3D(x_min_in, y_max_in, 0.0, x_max_in, y_outer_hi, h, dxf_layer="OUTLINE")],
+            axis="y",
+            u_min=0.0,
+            u_max=h,
+            v_min=sx0,
+            v_max=sx1,
+            w_min=y_base_in_hi,
+            w_max=y_base_out_hi,
+            holes_uvr=pos_y_holes,
+            dxf_layer="CAVITY_WALLS",
+            dxf_emit=False,
         )
-    )
 
-    # 3b. Solid +Y Filler Blocks occupying every non-apex X-interval on y in [-0.5*t_sep, y_max_in]
-    cursor_x = x_min_in
-    for idx_sp, (_apex_res, _c_left, ax0, ax1, _cx_a) in enumerate(apex_spans):
-        if ax0 > cursor_x + 1e-4:
+    y_top_side_hi = max(y_base_out_hi, plan.y_top_in_hi)
+    for a_res, ax0, ax1, _cxa, px0, px1 in plan.top_apex_boxes:
+        if y_top_side_hi > y_base_out_hi + 1e-5:
+            if ax0 > px0 + 1e-5:
+                parts.append(
+                    _make_part(
+                        part_id=f"housing_wall_back_apex_{a_res + 1}_left",
+                        name=f"Housing +Y Apex R{a_res + 1} Left Wall",
+                        category="housing",
+                        material=palette.housing_material,
+                        color=palette.housing_color,
+                        primitives=[
+                            BoxPrimitive3D(
+                                px0, y_base_out_hi, 0.0, ax0, y_top_side_hi, h,
+                                dxf_layer="CAVITY_WALLS", dxf_emit=False,
+                            )
+                        ],
+                    )
+                )
+            if px1 > ax1 + 1e-5:
+                parts.append(
+                    _make_part(
+                        part_id=f"housing_wall_back_apex_{a_res + 1}_right",
+                        name=f"Housing +Y Apex R{a_res + 1} Right Wall",
+                        category="housing",
+                        material=palette.housing_material,
+                        color=palette.housing_color,
+                        primitives=[
+                            BoxPrimitive3D(
+                                ax1, y_base_out_hi, 0.0, px1, y_top_side_hi, h,
+                                dxf_layer="CAVITY_WALLS", dxf_emit=False,
+                            )
+                        ],
+                    )
+                )
+        else:
             parts.append(
                 _make_part(
-                    part_id=f"ct_filler_top_{idx_sp}",
-                    name=f"CT +Y Solid Filler Block {idx_sp + 1}",
+                    part_id=f"housing_wall_back_apex_{a_res + 1}_cap_inner",
+                    name=f"Housing +Y Apex R{a_res + 1} Inner Cap Wall",
                     category="housing",
                     material=palette.housing_material,
                     color=palette.housing_color,
                     primitives=[
-                        BoxPrimitive3D(cursor_x, -0.5 * t_sep, 0.0, ax0, y_max_in, h, dxf_layer="CAVITY_WALLS")
+                        BoxPrimitive3D(
+                            ax0, plan.y_top_in_hi, 0.0, ax1, y_base_out_hi, h,
+                            dxf_layer="CAVITY_WALLS", dxf_emit=False,
+                        )
                     ],
                 )
             )
-        cursor_x = ax1
-    if x_max_in > cursor_x + 1e-4:
-        parts.append(
-            _make_part(
-                part_id=f"ct_filler_top_{len(apex_spans)}",
-                name=f"CT +Y Solid Filler Block {len(apex_spans) + 1}",
-                category="housing",
-                material=palette.housing_material,
-                color=palette.housing_color,
-                primitives=[
-                    BoxPrimitive3D(cursor_x, -0.5 * t_sep, 0.0, x_max_in, y_max_in, h, dxf_layer="CAVITY_WALLS")
-                ],
+        if plan.y_top_out_hi > y_top_side_hi + 1e-5:
+            parts.append(
+                _make_part(
+                    part_id=f"housing_wall_back_apex_{a_res + 1}_top",
+                    name=f"Housing +Y Apex R{a_res + 1} Top Wall (t={t_y_pos:.2f} mm)",
+                    category="housing",
+                    material=palette.housing_material,
+                    color=palette.housing_color,
+                    primitives=[
+                        BoxPrimitive3D(
+                            px0, y_top_side_hi, 0.0, px1, plan.y_top_out_hi, h,
+                            dxf_layer="CAVITY_WALLS", dxf_emit=False,
+                        )
+                    ],
+                )
             )
+
+    # 3b. Stepped -Y Front Cutaway Walls (spine shoulders + conformal -Y apex pocket walls, cutaway_hide=True)
+    bot_inner_spans = [(ax0, ax1) for _ar, ax0, ax1, _cxa, _px0, _px1 in plan.bot_apex_boxes]
+    neg_y_port_candidates: list[tuple[float, float, float]] = []
+    if params.port_face == "side_wall":
+        neg_y_port_candidates.append((port_in, cx_p1, r_bore_clr))
+        if not p2_pos_y:
+            neg_y_port_candidates.append((port_out, cx_p2, r_bore_clr))
+
+    for idx_sh, (sx0, sx1) in enumerate(_complement_1d_intervals(x_min_in, x_max_in, bot_inner_spans), start=1):
+        seg_holes = tuple(
+            hl for hl in neg_y_port_candidates if sx0 + 1e-4 < hl[1] < sx1 - 1e-4
+        )
+        _append_cutaway_wall_with_port_pads(
+            parts=parts,
+            part_id_prefix="housing_wall_front" if idx_sh == 1 else f"housing_wall_front_sh_{idx_sh}",
+            name_prefix=f"Housing Front (-Y) Spine Shoulder Wall {idx_sh} (t={t_y_neg:.2f} mm)",
+            pad_id_prefix="housing_wall_port_pad" if idx_sh == 1 else f"housing_wall_port_pad_{idx_sh}",
+            material=palette.housing_material,
+            color=palette.housing_color,
+            x_min=sx0,
+            x_max=sx1,
+            y_min=y_base_out_lo,
+            y_max=y_base_in_lo,
+            z_min=0.0,
+            z_max=h,
+            holes_zx=seg_holes,
+            dxf_layer="CAVITY_WALLS",
+            dxf_emit=False,
         )
 
-    # 3c. Center Pillar Stubs under each apex cavity (separating its left & right staggered Y-irises)
-    for apex_res, _c_left, _ax0, _ax1, cx_a in apex_spans:
+    y_bot_side_lo = min(y_base_out_lo, plan.y_bot_in_lo)
+    for a_res, ax0, ax1, _cxa, qx0, qx1 in plan.bot_apex_boxes:
+        if y_base_out_lo > y_bot_side_lo + 1e-5:
+            if ax0 > qx0 + 1e-5:
+                parts.append(
+                    _make_part(
+                        part_id=f"housing_wall_front_apex_{a_res + 1}_left",
+                        name=f"Housing -Y Apex R{a_res + 1} Left Cutaway Wall",
+                        category="housing",
+                        material=palette.housing_material,
+                        color=palette.housing_color,
+                        cutaway_hide=True,
+                        primitives=[
+                            BoxPrimitive3D(
+                                qx0, y_bot_side_lo, 0.0, ax0, y_base_out_lo, h,
+                                dxf_layer="CAVITY_WALLS", dxf_emit=False,
+                            )
+                        ],
+                    )
+                )
+            if qx1 > ax1 + 1e-5:
+                parts.append(
+                    _make_part(
+                        part_id=f"housing_wall_front_apex_{a_res + 1}_right",
+                        name=f"Housing -Y Apex R{a_res + 1} Right Cutaway Wall",
+                        category="housing",
+                        material=palette.housing_material,
+                        color=palette.housing_color,
+                        cutaway_hide=True,
+                        primitives=[
+                            BoxPrimitive3D(
+                                ax1, y_bot_side_lo, 0.0, qx1, y_base_out_lo, h,
+                                dxf_layer="CAVITY_WALLS", dxf_emit=False,
+                            )
+                        ],
+                    )
+                )
+        else:
+            parts.append(
+                _make_part(
+                    part_id=f"housing_wall_front_apex_{a_res + 1}_cap_inner",
+                    name=f"Housing -Y Apex R{a_res + 1} Inner Cap Wall",
+                    category="housing",
+                    material=palette.housing_material,
+                    color=palette.housing_color,
+                    cutaway_hide=True,
+                    primitives=[
+                        BoxPrimitive3D(
+                            ax0, y_base_out_lo, 0.0, ax1, plan.y_bot_in_lo, h,
+                            dxf_layer="CAVITY_WALLS", dxf_emit=False,
+                        )
+                    ],
+                )
+            )
+        if y_bot_side_lo > plan.y_bot_out_lo + 1e-5:
+            parts.append(
+                _make_part(
+                    part_id=f"housing_wall_front_apex_{a_res + 1}_bot",
+                    name=f"Housing -Y Apex R{a_res + 1} Front Cutaway Wall (t={t_y_neg:.2f} mm)",
+                    category="housing",
+                    material=palette.housing_material,
+                    color=palette.housing_color,
+                    cutaway_hide=True,
+                    primitives=[
+                        BoxPrimitive3D(
+                            qx0, plan.y_bot_out_lo, 0.0, qx1, y_bot_side_lo, h,
+                            dxf_layer="CAVITY_WALLS", dxf_emit=False,
+                        )
+                    ],
+                )
+            )
+
+    # 3c. Center Pillar Stubs separating each apex cavity's left & right staggered Y-irises
+    for apex_res, _c_left, sign_y in signed_apex_entries:
+        cx_a = centers_xy[apex_res][0]
+        wy0 = y_base_in_hi if sign_y > 0 else plan.y_bot_in_hi
+        wy1 = plan.y_top_in_lo if sign_y > 0 else y_base_in_lo
         parts.append(
             _make_part(
                 part_id=f"ct_pillar_r{apex_res + 1}",
@@ -1893,10 +2404,10 @@ def _build_cascaded_triplet_coaxial_parts(
                 primitives=[
                     BoxPrimitive3D(
                         cx_a - 0.5 * t_sep,
-                        -0.5 * t_sep,
+                        wy0,
                         0.0,
                         cx_a + 0.5 * t_sep,
-                        0.5 * t_sep,
+                        wy1,
                         h,
                         dxf_layer="CAVITY_WALLS",
                     )
@@ -1913,8 +2424,7 @@ def _build_cascaded_triplet_coaxial_parts(
     iw_margin = 0.15 if w < 5.0 else 0.4
     ct_widths = resolve_ct_iris_widths(w, t_sep, params.iris_widths_mm, apex_entries)
 
-    # 4. Base-Row Vertical X-Septum Walls (c = 0 .. n_base - 2)
-    #    Handles both direct sequential links (k, k+1) AND triplet cross-couplings (a, a+2)!
+    # 4. Centered Spine Vertical X-Septum Walls (c = 0 .. n_base - 2, Y in [-0.5*W, +0.5*W], centered at Y = 0.0)
     ct_corners = _new_quadrant_openings(n)
     if params.port_face == "end_wall":
         _record_quadrant_wall_opening(
@@ -1928,7 +2438,12 @@ def _build_cascaded_triplet_coaxial_parts(
             ct_corners[0], centers_xy[0][0], centers_xy[0][1], "s", cx_p1 - r_hole, cx_p1 + r_hole
         )
         _record_quadrant_wall_opening(
-            ct_corners[n - 1], centers_xy[n - 1][0], centers_xy[n - 1][1], "s", cx_p2 - r_hole, cx_p2 + r_hole
+            ct_corners[n - 1],
+            centers_xy[n - 1][0],
+            centers_xy[n - 1][1],
+            "n" if p2_pos_y else "s",
+            cx_p2 - r_hole,
+            cx_p2 + r_hole,
         )
 
     for col_i in range(n_base - 1):
@@ -1951,7 +2466,9 @@ def _build_cascaded_triplet_coaxial_parts(
                     category="iris_wall",
                     material=palette.housing_material,
                     color=palette.iris_color,
-                    primitives=[BoxPrimitive3D(ix0, y_min_in, 0.0, ix1, -0.5 * t_sep, h, dxf_layer="CAVITY_WALLS")],
+                    primitives=[
+                        BoxPrimitive3D(ix0, y_base_in_lo, 0.0, ix1, y_base_in_hi, h, dxf_layer="CAVITY_WALLS")
+                    ],
                 )
             )
             continue
@@ -1961,10 +2478,10 @@ def _build_cascaded_triplet_coaxial_parts(
                 w, h, params.rod_lengths_mm[lo_p], params.rod_lengths_mm[hi_p]
             )
             _record_quadrant_wall_opening(
-                ct_corners[res_a], centers_xy[res_a][0], centers_xy[res_a][1], "e", cy_base - r_bore_wall, cy_base + r_bore_wall
+                ct_corners[res_a], centers_xy[res_a][0], centers_xy[res_a][1], "e", -r_bore_wall, r_bore_wall
             )
             _record_quadrant_wall_opening(
-                ct_corners[res_b], centers_xy[res_b][0], centers_xy[res_b][1], "w", cy_base - r_bore_wall, cy_base + r_bore_wall
+                ct_corners[res_b], centers_xy[res_b][0], centers_xy[res_b][1], "w", -r_bore_wall, r_bore_wall
             )
             parts.append(
                 _make_part(
@@ -1974,7 +2491,7 @@ def _build_cascaded_triplet_coaxial_parts(
                     material=palette.housing_material,
                     color=palette.iris_color,
                     primitives=[
-                        BoxPrimitive3D(ix0, cy_base + r_bore_wall, 0.0, ix1, -0.5 * t_sep, h, dxf_layer="CAVITY_WALLS")
+                        BoxPrimitive3D(ix0, r_bore_wall, 0.0, ix1, y_base_in_hi, h, dxf_layer="CAVITY_WALLS")
                     ],
                 )
             )
@@ -1986,7 +2503,7 @@ def _build_cascaded_triplet_coaxial_parts(
                     material=palette.housing_material,
                     color=palette.iris_color,
                     primitives=[
-                        BoxPrimitive3D(ix0, y_min_in, 0.0, ix1, cy_base - r_bore_wall, h, dxf_layer="CAVITY_WALLS")
+                        BoxPrimitive3D(ix0, y_base_in_lo, 0.0, ix1, -r_bore_wall, h, dxf_layer="CAVITY_WALLS")
                     ],
                 )
             )
@@ -2000,10 +2517,10 @@ def _build_cascaded_triplet_coaxial_parts(
                     primitives=[
                         BoxPrimitive3D(
                             ix0,
-                            cy_base - r_bore_wall,
+                            -r_bore_wall,
                             0.0,
                             ix1,
-                            cy_base + r_bore_wall,
+                            r_bore_wall,
                             z_slot_bot,
                             dxf_layer="CAVITY_WALLS",
                             dxf_emit=False,
@@ -2035,13 +2552,13 @@ def _build_cascaded_triplet_coaxial_parts(
                 material="ptfe",
                 color="#f1f5f9",
                 axis="x",
-                u_min=cy_base - r_bore_wall,
-                u_max=cy_base + r_bore_wall,
+                u_min=-r_bore_wall,
+                u_max=r_bore_wall,
                 v_min=z_slot_bot,
                 v_max=h,
                 w_min=ix0,
                 w_max=ix1,
-                holes_uvr=((cy_base, z_probe, r_probe_hole),),
+                holes_uvr=((0.0, z_probe, r_probe_hole),),
                 opacity=0.88,
                 dxf_layer="PORTS",
                 dxf_emit=True,
@@ -2055,7 +2572,7 @@ def _build_cascaded_triplet_coaxial_parts(
                     color="#fbbf24",
                     primitives=[
                         CylinderPrimitive3D(
-                            center_start=(ix0 - pen, cy_base, z_probe),
+                            center_start=(ix0 - pen, 0.0, z_probe),
                             axis="x",
                             length=t_sep + 2.0 * pen,
                             radius=r_probe,
@@ -2070,10 +2587,10 @@ def _build_cascaded_triplet_coaxial_parts(
 
         iw = ct_widths.effective[lo_p] if is_seq else _clamp(raw_iw, iw_min, max(iw_min, w - iw_margin))
         _record_quadrant_wall_opening(
-            ct_corners[res_a], centers_xy[res_a][0], centers_xy[res_a][1], "e", cy_base - 0.5 * iw, cy_base + 0.5 * iw
+            ct_corners[res_a], centers_xy[res_a][0], centers_xy[res_a][1], "e", -0.5 * iw, 0.5 * iw
         )
         _record_quadrant_wall_opening(
-            ct_corners[res_b], centers_xy[res_b][0], centers_xy[res_b][1], "w", cy_base - 0.5 * iw, cy_base + 0.5 * iw
+            ct_corners[res_b], centers_xy[res_b][0], centers_xy[res_b][1], "w", -0.5 * iw, 0.5 * iw
         )
         fin_color = "#38bdf8" if is_neg else palette.iris_color
         parts.append(
@@ -2084,7 +2601,7 @@ def _build_cascaded_triplet_coaxial_parts(
                 material=palette.housing_material,
                 color=fin_color,
                 primitives=[
-                    BoxPrimitive3D(ix0, cy_base + 0.5 * iw, 0.0, ix1, -0.5 * t_sep, h, dxf_layer="CAVITY_WALLS")
+                    BoxPrimitive3D(ix0, 0.5 * iw, 0.0, ix1, y_base_in_hi, h, dxf_layer="CAVITY_WALLS")
                 ],
             )
         )
@@ -2096,7 +2613,7 @@ def _build_cascaded_triplet_coaxial_parts(
                 material=palette.housing_material,
                 color=fin_color,
                 primitives=[
-                    BoxPrimitive3D(ix0, y_min_in, 0.0, ix1, cy_base - 0.5 * iw, h, dxf_layer="CAVITY_WALLS")
+                    BoxPrimitive3D(ix0, y_base_in_lo, 0.0, ix1, -0.5 * iw, h, dxf_layer="CAVITY_WALLS")
                 ],
             )
         )
@@ -2110,7 +2627,7 @@ def _build_cascaded_triplet_coaxial_parts(
                 part_id=f"ct_coupling_screw_{tag}",
                 name=f"CT {lo_p + 1}-{hi_p + 1} Coupling Screw (D={sc_diam:.2f}, d={sc_d:.2f} mm)",
                 cx=xm,
-                cy=cy_base,
+                cy=0.0,
                 depth_mm=sc_d,
                 cavity_h=h,
                 wall_t=t_z_top,
@@ -2121,9 +2638,14 @@ def _build_cascaded_triplet_coaxial_parts(
             )
             lid_holes_xy.append((sc_x, sc_y, sc_r / math.cos(math.pi / 16.0) + 0.02))
 
-    # 5. Staggered Horizontal Y-Walls connecting each apex cavity (a+1) to its left (a) & right (a+2) base cavities
+    # 5. Staggered Horizontal Y-Walls connecting each alternating apex cavity (a+1) to base cavities (a) & (a+2)
     l_ov = max(iw_min, 0.5 * (w - t_sep))
-    for apex_res, _c_left, ax0, ax1, cx_a in apex_spans:
+    for apex_res, _c_left, sign_y in signed_apex_entries:
+        cx_a = centers_xy[apex_res][0]
+        ax0, ax1 = cx_a - 0.5 * w, cx_a + 0.5 * w
+        wy0 = y_base_in_hi if sign_y > 0 else plan.y_bot_in_hi
+        wy1 = plan.y_top_in_lo if sign_y > 0 else y_base_in_lo
+        ym = 0.5 * (wy0 + wy1)
         triplet_y_walls = [
             (apex_res - 1, apex_res, ax0, cx_a - 0.5 * t_sep),
             (apex_res, apex_res + 1, cx_a + 0.5 * t_sep, ax1),
@@ -2134,7 +2656,6 @@ def _build_cascaded_triplet_coaxial_parts(
             raw_iw = float(params.iris_widths_mm[lo_p]) if is_seq else float(cross_width_map.get((lo_p, hi_p), 0.0))
             is_neg = (lo_p, hi_p) in neg_pairs
             xm = 0.5 * (wx0 + wx1)
-            ym = 0.0
             tag = f"{lo_p + 1}_{hi_p + 1}"
             if raw_iw <= 1e-6:
                 parts.append(
@@ -2145,7 +2666,7 @@ def _build_cascaded_triplet_coaxial_parts(
                         material=palette.housing_material,
                         color=palette.iris_color,
                         primitives=[
-                            BoxPrimitive3D(wx0, -0.5 * t_sep, 0.0, wx1, 0.5 * t_sep, h, dxf_layer="CAVITY_WALLS")
+                            BoxPrimitive3D(wx0, wy0, 0.0, wx1, wy1, h, dxf_layer="CAVITY_WALLS")
                         ],
                     )
                 )
@@ -2181,7 +2702,7 @@ def _build_cascaded_triplet_coaxial_parts(
                             color=palette.iris_color,
                             primitives=[
                                 BoxPrimitive3D(
-                                    wx0, -0.5 * t_sep, 0.0, xm - r_bore_wall, 0.5 * t_sep, h, dxf_layer="CAVITY_WALLS"
+                                    wx0, wy0, 0.0, xm - r_bore_wall, wy1, h, dxf_layer="CAVITY_WALLS"
                                 )
                             ],
                         )
@@ -2196,7 +2717,7 @@ def _build_cascaded_triplet_coaxial_parts(
                             color=palette.iris_color,
                             primitives=[
                                 BoxPrimitive3D(
-                                    xm + r_bore_wall, -0.5 * t_sep, 0.0, wx1, 0.5 * t_sep, h, dxf_layer="CAVITY_WALLS"
+                                    xm + r_bore_wall, wy0, 0.0, wx1, wy1, h, dxf_layer="CAVITY_WALLS"
                                 )
                             ],
                         )
@@ -2211,10 +2732,10 @@ def _build_cascaded_triplet_coaxial_parts(
                         primitives=[
                             BoxPrimitive3D(
                                 xm - r_bore_wall,
-                                -0.5 * t_sep,
+                                wy0,
                                 0.0,
                                 xm + r_bore_wall,
-                                0.5 * t_sep,
+                                wy1,
                                 z_slot_bot,
                                 dxf_layer="CAVITY_WALLS",
                                 dxf_emit=False,
@@ -2250,8 +2771,8 @@ def _build_cascaded_triplet_coaxial_parts(
                     u_max=h,
                     v_min=xm - r_bore_wall,
                     v_max=xm + r_bore_wall,
-                    w_min=-0.5 * t_sep,
-                    w_max=0.5 * t_sep,
+                    w_min=wy0,
+                    w_max=wy1,
                     holes_uvr=((z_probe, xm, r_probe_hole),),
                     opacity=0.88,
                     dxf_layer="PORTS",
@@ -2262,11 +2783,11 @@ def _build_cascaded_triplet_coaxial_parts(
                         part_id=f"cross_probe_{tag}",
                         name=f"CT Cross {lo_p + 1}-{hi_p + 1} Capacitive E-Probe (pen={pen:.2f} mm)",
                         category="iris_wall",
-                        material="brass",
+                        material=CROSS_PROBE_MATERIAL,
                         color="#fbbf24",
                         primitives=[
                             CylinderPrimitive3D(
-                                center_start=(xm, -0.5 * t_sep - pen, z_probe),
+                                center_start=(xm, wy0 - pen, z_probe),
                                 axis="y",
                                 length=t_sep + 2.0 * pen,
                                 radius=r_probe,
@@ -2307,7 +2828,7 @@ def _build_cascaded_triplet_coaxial_parts(
                         color=fin_color_y,
                         primitives=[
                             BoxPrimitive3D(
-                                wx0, -0.5 * t_sep, 0.0, xm - 0.5 * iw_y, 0.5 * t_sep, h, dxf_layer="CAVITY_WALLS"
+                                wx0, wy0, 0.0, xm - 0.5 * iw_y, wy1, h, dxf_layer="CAVITY_WALLS"
                             )
                         ],
                     )
@@ -2322,7 +2843,7 @@ def _build_cascaded_triplet_coaxial_parts(
                         color=fin_color_y,
                         primitives=[
                             BoxPrimitive3D(
-                                xm + 0.5 * iw_y, -0.5 * t_sep, 0.0, wx1, 0.5 * t_sep, h, dxf_layer="CAVITY_WALLS"
+                                xm + 0.5 * iw_y, wy0, 0.0, wx1, wy1, h, dxf_layer="CAVITY_WALLS"
                             )
                         ],
                     )
@@ -2402,16 +2923,16 @@ def _build_cascaded_triplet_coaxial_parts(
 
     cross_centerlines = [(centers_xy[ii], centers_xy[jj]) for ii, jj, _ in params.cross_iris]
 
-    # 7. Port 1 (R1 at left end of base row) & Port 2 (RN at right end of base row)
+    # 7. Port 1 (R1 at left end of Y=0 spine) & Port 2 (RN at right end of Y=0 spine)
     if params.port_face == "bottom_floor":
         p1_mount, p1_dir = "floor", "-x"
         p2_mount, p2_dir = "floor", "+x"
     elif params.port_face == "end_wall":
         p1_mount, p1_dir = "wall", "-x"
         p2_mount, p2_dir = "wall", "+x"
-    else:  # side_wall (-Y directly through front wall t_y_neg)
+    else:  # side_wall (Port 1 on -Y; Port 2 on +Y when last column has a -Y apex, else -Y)
         p1_mount, p1_dir = "wall", "-y"
-        p2_mount, p2_dir = "wall", "-y"
+        p2_mount, p2_dir = "wall", ("+y" if p2_pos_y else "-y")
 
     _append_coaxial_port_assembly(
         parts=parts,
@@ -2446,26 +2967,21 @@ def _build_cascaded_triplet_coaxial_parts(
         raw_tap_h=raw_tap_out,
     )
 
-    # 8. Drilled Removable XY Top Cover Lid
-    _append_panel_with_circular_holes(
+    # 8. Drilled Stepped Removable XY Top Cover Lid, zero dead blocks
+    _append_stepped_ct_horizontal_plate(
         parts=parts,
+        plan=plan,
+        cavity_w=w,
         part_id_prefix="housing_lid_top",
-        name_prefix=f"Removable Top Cover Lid (t={t_z_top:.2f} mm)",
+        name_prefix=f"Removable Stepped Top Cover Lid (t={t_z_top:.2f} mm)",
         category="lid",
         material=palette.lid_material,
         color=palette.lid_color,
-        axis="z",
-        u_min=x_outer_lo,
-        u_max=x_outer_hi,
-        v_min=y_outer_lo,
-        v_max=y_outer_hi,
-        w_min=h,
-        w_max=h + t_z_top,
-        holes_uvr=_dedupe_holes_uvr(lid_holes_xy),
+        z_min=h,
+        z_max=h + t_z_top,
+        holes_xy=lid_holes_xy,
         opacity=0.32,
         cutaway_hide=True,
-        dxf_layer="OUTLINE",
-        dxf_emit=False,
     )
 
     return parts, centers_xy, cross_centerlines

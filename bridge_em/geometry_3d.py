@@ -113,6 +113,7 @@ from bridge_em.coax_params import (  # noqa: F401
     is_cascaded_triplet_coax_params,
     is_cul_de_sac_coax_params,
     is_u_folded_coax_params,
+    resolve_cascaded_triplet_centers_xy,
     resolve_cascaded_triplet_layout,
     _resolve_inverted_posts,
     recommend_housing_wall_thicknesses,
@@ -162,6 +163,7 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
             _build_cascaded_triplet_coaxial_parts,
             _build_cul_de_sac_coaxial_parts,
             resolve_ct_iris_widths,
+            resolve_ct_stepped_housing_plan,
         )
 
         if use_cul_de_sac:
@@ -218,6 +220,7 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
     n = params.order
     w = params.cavity_width_mm
     walls = resolve_housing_wall_thicknesses(params)
+    ct_stepped_plan = None
     if use_cul_de_sac:
         n_center = n - 2
         t_cds = float(params.iris_thickness_mm)
@@ -226,11 +229,14 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
     elif use_ct:
         ct_layout = resolve_cascaded_triplet_layout(n, params.iris_widths_mm, params.cross_iris)
         assert ct_layout is not None
+        ct_stepped_plan = resolve_ct_stepped_housing_plan(params)
         n_base_ct = len(ct_layout[0])
         ct_widths = resolve_ct_iris_widths(w, params.iris_thickness_mm, params.iris_widths_mm, ct_layout[1])
         t_ct = float(params.iris_thickness_mm)
         inner_len_x = n_base_ct * w + (n_base_ct - 1) * t_ct
-        inner_len_y = 2.0 * w + t_ct
+        inner_len_y = (
+            (3.0 * w + 2.0 * t_ct) if ct_stepped_plan.bot_apex_boxes else (2.0 * w + t_ct)
+        )
     elif use_box_grid:
         n_cols = n // 2
         t_col_box = float(params.iris_thickness_mm)
@@ -255,10 +261,16 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
     else:
         inner_len_x = n * w + sum(iris_ts)
         inner_len_y = w
-    outer_x_min = -0.5 * inner_len_x - walls["t_x_in"]
-    outer_x_max = 0.5 * inner_len_x + walls["t_x_out"]
-    outer_y_min = -0.5 * inner_len_y - walls["t_y_neg"]
-    outer_y_max = 0.5 * inner_len_y + walls["t_y_pos"]
+    if ct_stepped_plan is not None:
+        outer_x_min = ct_stepped_plan.x_outer_lo
+        outer_x_max = ct_stepped_plan.x_outer_hi
+        outer_y_min = ct_stepped_plan.y_outer_lo
+        outer_y_max = ct_stepped_plan.y_outer_hi
+    else:
+        outer_x_min = -0.5 * inner_len_x - walls["t_x_in"]
+        outer_x_max = 0.5 * inner_len_x + walls["t_x_out"]
+        outer_y_min = -0.5 * inner_len_y - walls["t_y_neg"]
+        outer_y_max = 0.5 * inner_len_y + walls["t_y_pos"]
 
     from bridge_em.coax_fasteners import build_coax_fastener_3d_parts, build_coax_fastener_plan
     from bridge_em.dfm_rules import evaluate_coax_dfm_rules
@@ -287,6 +299,17 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
         for p in (canon_spec.get("ports") or ())
         if p.get("outer") is not None
     ]
+    if ct_stepped_plan is not None and params.port_face == "side_wall" and len(port_centers_xyz) >= 2:
+        port_centers_xyz = [
+            (port_centers_xyz[0][0], ct_stepped_plan.y_base_out_lo, port_centers_xyz[0][2]),
+            (
+                port_centers_xyz[1][0],
+                ct_stepped_plan.y_base_out_hi
+                if ct_stepped_plan.p2_side_wall_pos_y
+                else ct_stepped_plan.y_base_out_lo,
+                port_centers_xyz[1][2],
+            ),
+        ]
     import re
 
     tuning_screw_xy: list[tuple[float, float, float]] = []
@@ -336,6 +359,12 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
         port_bore_radius_mm=float(r_hole),
         tuning_screw_xy=tuning_screw_xy,
         cavity_centers_xy=[(float(c[0]), float(c[1])) for c in centers_xy],
+        outer_polygon_xy=(
+            ct_stepped_plan.outer_polygon_xy if ct_stepped_plan is not None else None
+        ),
+        inner_void_boxes_xy=(
+            ct_stepped_plan.inner_void_boxes_xy if ct_stepped_plan is not None else None
+        ),
     )
     parts.extend(build_coax_fastener_3d_parts(mechanical_fasteners))
     bbox = _compute_model_bbox(parts)
@@ -473,6 +502,23 @@ def build_coaxial_cavity_model(params: CoaxialCavity3DParams) -> Filter3DModel:
             "housing_outer_bounds_xy_mm": (
                 (round(outer_x_min, 6), round(outer_y_min, 6)),
                 (round(outer_x_max, 6), round(outer_y_max, 6)),
+            ),
+            **(
+                {
+                    "housing_outer_polygon_xy_mm": tuple(
+                        (round(px, 6), round(py, 6)) for px, py in ct_stepped_plan.outer_polygon_xy
+                    ),
+                    "ct_top_apex_x_spans_mm": tuple(
+                        (round(ax0, 6), round(ax1, 6))
+                        for _ar, ax0, ax1, _cxa, _px0, _px1 in ct_stepped_plan.top_apex_boxes
+                    ),
+                    "ct_bot_apex_x_spans_mm": tuple(
+                        (round(ax0, 6), round(ax1, 6))
+                        for _ar, ax0, ax1, _cxa, _px0, _px1 in ct_stepped_plan.bot_apex_boxes
+                    ),
+                }
+                if ct_stepped_plan is not None
+                else {}
             ),
             "cavity_centers_xy_mm": tuple(centers_xy),
             "cross_coupling_centerlines_xy_mm": tuple(cross_centerlines),

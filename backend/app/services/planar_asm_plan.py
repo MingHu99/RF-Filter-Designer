@@ -731,6 +731,18 @@ def build_planar_asm_var_plan(
             and n >= 4
             and n % 2 == 0
         )
+        col_elec_0 = False
+        if is_folded_ol:
+            pair_1n_found = False
+            for item in payload.get("cross_coupling_gaps") or ():
+                if isinstance(item, (list, tuple)) and len(item) >= 4:
+                    a_i, b_j = min(int(item[0]), int(item[1])), max(int(item[0]), int(item[1]))
+                    if (a_i, b_j) == (1, n) and float(item[2]) > 0.0:
+                        col_elec_0 = bool(item[3])
+                        pair_1n_found = True
+                        break
+            if not pair_1n_found:
+                col_elec_0 = bool(payload.get("cross_coupling_electric", True))
 
         def _tap_upper(t0: float, len_end: float) -> float:
             if kind == "microstrip_open_loop":
@@ -741,7 +753,10 @@ def build_planar_asm_var_plan(
                     max(3.5 * w0, 0.25 * (len_end + float(payload.get("open_loop_gap_mm", 0.4))) + w0)
                 )
                 travel = max(0.0, 0.5 * side0 - 0.5 * feed_w - 0.15 * w0 - miter0)
-                return 2.0 * travel if is_folded_ol else max(t0, max(0.25, travel))
+                if is_folded_ol:
+                    back_span = max(0.0, 0.5 * (side0 - feed_w)) if col_elec_0 else 0.0
+                    return max(t0, back_span + 2.0 * travel)
+                return max(t0, max(0.25, travel))
             if kind == "microstrip_interdigital":
                 return max(t0, min(0.92 * len_end, 1.80 * t0))
             if kind == "microstrip_stub_lc":
@@ -757,6 +772,8 @@ def build_planar_asm_var_plan(
 
         def _tap_step(initial: float, upper: float) -> float:
             if kind == "microstrip_open_loop":
+                if is_folded_ol and col_elec_0:
+                    return min(upper, max(0.40, min(1.10, 0.28 * max(initial, 1.5))))
                 return min(upper, max(0.4, 0.12 * upper))
             return max(0.06, 0.12 * initial)
 

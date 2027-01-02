@@ -78,6 +78,7 @@ from app.services.hfss_auto_asm_plan import (
     build_asm_variable_plan,
     extract_coarse_vector,
     solve_scaled_lm_step,
+    transfer_escalated_jacobian,
     update_scaled_broyden,
 )
 from app.services.hfss_auto_asm_state import AutoAsmJobState
@@ -136,6 +137,7 @@ __all__ = [
     "build_asm_variable_plan",
     "extract_coarse_vector",
     "solve_scaled_lm_step",
+    "transfer_escalated_jacobian",
     "update_scaled_broyden",
     "_estimate_oof_resonance_mhz",
     "_evaluate_s2p_metrics",
@@ -655,6 +657,7 @@ class HfssAutoAsmManager:
                     prev_active_err: float | None = None
                     tr_state = TrustRegionState(trust_radius=1.0, lam=0.03)
                     escalated_to_stage2 = bool(init_escalated)
+                    stage2_rebuild_count = 0
                     centering_applied = False
                     iter_limit = int(max_iterations)
 
@@ -1185,30 +1188,38 @@ class HfssAutoAsmManager:
                                 it += 1
                                 continue
 
-                        # Autonomous Stage-2 Coupling-Screw Escalation (zero human / zero LLM):
-                        # When any full-height iris hits its mechanical width ceiling while still under-coupled,
-                        # auto-select metric screw (M4/M3/M2/M1.6/M1.2 by frequency), rebuild Stage-2 HFSS design
-                        # with coupling screw(s) replacing saturated iris_w, reset Broyden Jacobian cleanly, and continue!
+                        # Autonomous Per-Iris Stage-2 Coupling-Screw Escalation (zero human / zero LLM):
+                        # Whenever ANY remaining un-escalated full-height main iris saturates at its upper
+                        # width ceiling while still under-coupled — even if another iris already escalated
+                        # in an earlier iteration — activate its corresponding iris_screw_i_j variable,
+                        # rebuild a fresh HFSS Stage-2 design with all active coupling screws, preserve
+                        # learned Jacobian/Broyden sensitivities for already-active variables, and continue!
                         if (
                             mode == "design_screwless"
                             and auto_escalate_coupling_screws
-                            and (not escalated_to_stage2)
                             and (not oof_unreliable)
-                            and it >= 2
+                            and (not diverged)
+                            and (it >= 2 or (it >= 1 and not cme_poor))
                             and hasattr(worker, "rebuild_stage")
                         ):
+                            cav_w_chk = float(coax_params.cavity_width_mm)
+                            ceil_tol = 0.05 if cav_w_chk < 6.0 else 0.08
+                            deficit_tol = 0.035
                             sat_deficits: dict[int, float] = {}
                             for idx_v, vs in enumerate(cur_vars_plan):
                                 if vs.kind == "iris_w":
-                                    at_ceiling = float(x_cur[idx_v]) >= float(hi_vec[idx_v]) - 0.08
-                                    deficit = float(abs(x_c_star[idx_v]) - abs(x_c[idx_v]))
-                                    if at_ceiling and deficit > 0.055:
+                                    at_ceiling = float(x_cur[idx_v]) >= float(hi_vec[idx_v]) - ceil_tol
+                                    sgn_star = -1.0 if float(x_c_star[idx_v]) < 0.0 else 1.0
+                                    deficit = float(sgn_star * (x_c_star[idx_v] - x_c[idx_v]))
+                                    if at_ceiling and deficit > deficit_tol:
                                         sat_deficits[int(vs.index[0])] = deficit
                             if sat_deficits:
                                 escalated_to_stage2 = True
-                                st.escalated_iris_indices = sorted(
-                                    set(st.escalated_iris_indices) | set(sat_deficits.keys())
-                                )
+                                stage2_rebuild_count += 1
+                                all_escalated_set = set(st.escalated_iris_indices) | set(sat_deficits.keys())
+                                st.escalated_iris_indices = sorted(all_escalated_set)
+                                old_vars_plan = list(cur_vars_plan)
+                                B_carry = B.copy()
                                 cur_rod_base = list(design_snap["rod_lengths_mm"])
                                 cur_screw_base = list(design_snap["screw_depths_mm"])
                                 cur_iris_w_base = list(design_snap["iris_widths_mm"])
@@ -1219,19 +1230,31 @@ class HfssAutoAsmManager:
                                 )
                                 cav_w_f = float(coax_params.cavity_width_mm)
                                 cav_h_f = float(coax_params.cavity_height_mm)
+                                h_scale = max(0.04, cav_h_f / 32.0)
+                                min_fin_lock = 0.20 if cav_w_f < 6.0 else 1.6
+                                sc_lo_init = max(0.12 if cav_h_f < 5.0 else 0.6, 2.2 * h_scale)
+                                sc_hi_init = max(
+                                    sc_lo_init + (0.08 if cav_h_f < 5.0 else 0.5),
+                                    min(0.55 * cav_h_f, cav_h_f - (0.25 if cav_h_f < 5.0 else 2.0)),
+                                )
                                 for ir_i, def_val in sat_deficits.items():
-                                    locked_w = round(min(cur_iris_w_base[ir_i], max(3.0, cav_w_f - 1.6)), 3)
+                                    locked_w = round(
+                                        min(cur_iris_w_base[ir_i], max(0.35 if cav_w_f < 6.0 else 3.0, cav_w_f - min_fin_lock)),
+                                        4,
+                                    )
                                     ir_diam = float(resolved_iris_diams[ir_i])
-                                    ir_sens_scale = float(np.clip((ir_diam / 3.0) ** 1.5, 0.25, 2.2))
+                                    rel_diam = ir_diam / max(0.20, 3.0 * (cav_w_f / 24.0))
+                                    ir_sens_scale = float(np.clip(rel_diam**1.5, 0.25, 2.2))
+                                    eff_sens_per_mm = (0.048 / h_scale) * ir_sens_scale
                                     init_sc = round(
                                         float(
                                             np.clip(
-                                                3.0 + def_val / (0.055 * ir_sens_scale),
-                                                2.5,
-                                                min(14.0, 0.55 * cav_h_f),
+                                                2.8 * h_scale + def_val / max(eff_sens_per_mm, 1e-4),
+                                                sc_lo_init,
+                                                sc_hi_init,
                                             )
                                         ),
-                                        3,
+                                        4,
                                     )
                                     cur_iris_w_base[ir_i] = locked_w
                                     cur_iris_sc_base[ir_i] = init_sc
@@ -1240,7 +1263,7 @@ class HfssAutoAsmManager:
                                         cur_iris_w_base[mir_i] = locked_w
                                         cur_iris_sc_base[mir_i] = init_sc
 
-                                # Preserve user's exact engineering screw diameters AND converged Stage-1 cross-couplings!
+                                # Preserve user's exact engineering screw diameters AND converged cross-couplings!
                                 s2_payload = dict(run_payload)
                                 s2_payload["rod_lengths_mm"] = list(cur_rod_base)
                                 s2_payload["tuning_screw_depths_mm"] = list(cur_screw_base)
@@ -1268,12 +1291,21 @@ class HfssAutoAsmManager:
                                 s2_spec = bridge_solvers.extract_native_coax_hfss_spec(
                                     s2_params, half_symmetry=eff_half, symmetry_mode=eff_sym_mode
                                 )
-                                s2_suffix = "ASM_S2"
+                                s2_suffix = (
+                                    "ASM_S2"
+                                    if stage2_rebuild_count == 1
+                                    else f"ASM_S2_{stage2_rebuild_count}"
+                                )
                                 s2_base = f"RF_Filter_coaxial_cavity_N{n}_{s2_suffix}"
                                 s2_even = f"{s2_base}_Even_H"
                                 s2_odd = f"{s2_base}_Odd_E"
                                 s2_full = f"{s2_base}_Half_H" if eff_sym_mode == "longitudinal_h" else s2_base
-                                s2_script = job_dir / "build_asm_stage2.py"
+                                s2_script_name = (
+                                    "build_asm_stage2.py"
+                                    if stage2_rebuild_count == 1
+                                    else f"build_asm_stage2_{stage2_rebuild_count}.py"
+                                )
+                                s2_script = job_dir / s2_script_name
                                 s2_script.write_text(
                                     bridge_solvers.build_universal_aedt_script(
                                         filter_kind="coaxial_cavity",
@@ -1308,20 +1340,30 @@ class HfssAutoAsmManager:
                                     f"检测到耦合窗 ({sat_labels}) 触顶仍欠耦合，按工程配置切入耦合螺钉并重建 Stage-2 求解域..."
                                 )
                                 write_json_atomic(job_dir / "auto_asm_state.json", st.to_dict())
-                                # Persist Stage-1 best variables onto Stage-1 design before branching to Stage-2
+                                # Persist current stage best variables before branching to new Stage-2 design
                                 if has_stage_best and best_stage_x is not None and best_stage_plan:
                                     s1_best_dict: dict[str, str] = {}
                                     for val_s1, vs_s1 in zip(best_stage_x, best_stage_plan, strict=True):
                                         for hvn_s1 in vs_s1.hfss_vars:
                                             s1_best_dict[hvn_s1] = f"{float(val_s1):.4f}mm"
                                     worker.apply_vars(variables=s1_best_dict)
-                                worker.rebuild_stage(
-                                    build_script_path=str(s2_script),
-                                    half_symmetry=worker_even_odd,
-                                    even_name=s2_even if worker_even_odd else "",
-                                    odd_name=s2_odd if worker_even_odd else "",
-                                    full_name=s2_full,
-                                )
+                                try:
+                                    worker.rebuild_stage(
+                                        build_script_path=str(s2_script),
+                                        half_symmetry=worker_even_odd,
+                                        even_name=s2_even if worker_even_odd else "",
+                                        odd_name=s2_odd if worker_even_odd else "",
+                                        full_name=s2_full,
+                                        delete_previous_designs=(stage2_rebuild_count >= 2),
+                                    )
+                                except TypeError:
+                                    worker.rebuild_stage(
+                                        build_script_path=str(s2_script),
+                                        half_symmetry=worker_even_odd,
+                                        even_name=s2_even if worker_even_odd else "",
+                                        odd_name=s2_odd if worker_even_odd else "",
+                                        full_name=s2_full,
+                                    )
                                 td_spec_s2 = s2_spec.get("top_dielectric") if isinstance(s2_spec, dict) else None
                                 cur_vars_plan = build_asm_variable_plan(
                                     order=n,
@@ -1345,7 +1387,7 @@ class HfssAutoAsmManager:
                                     active_cross_iris_pairs=active_cross_iris_pairs,
                                     active_main_iris_slots=active_main_iris_slots,
                                     negative_pairs=target_negative_pairs,
-                                    escalated_iris_indices=set(sat_deficits.keys()),
+                                    escalated_iris_indices=set(st.escalated_iris_indices),
                                     tuning_screw_diameters=resolved_tuning_diams,
                                     iris_screw_diameters=resolved_iris_diams,
                                     channel_mode=str(getattr(s2_params, "channel_mode", eff_channel_mode)),
@@ -1371,7 +1413,7 @@ class HfssAutoAsmManager:
                                 )
                                 step_vec = np.array([v.max_step for v in cur_vars_plan], dtype=np.float64)
                                 diag_anchor = np.array([v.init_diag_sens for v in cur_vars_plan], dtype=np.float64)
-                                B = build_coax_physics_jacobian(
+                                B_phys_s2 = build_coax_physics_jacobian(
                                     [v.kind for v in cur_vars_plan],
                                     [v.index for v in cur_vars_plan],
                                     diag_anchor,
@@ -1379,6 +1421,12 @@ class HfssAutoAsmManager:
                                     order=n,
                                     fbw=fbw_asm,
                                     paired_symmetry=plan_paired_sym,
+                                )
+                                B = transfer_escalated_jacobian(
+                                    B_carry,
+                                    old_vars_plan,
+                                    B_phys_s2,
+                                    cur_vars_plan,
                                 )
                                 interaction_mask = build_coax_interaction_mask(
                                     [v.kind for v in cur_vars_plan],
@@ -1397,10 +1445,11 @@ class HfssAutoAsmManager:
                                 stage_best_rank_key = (3, float("inf"))
                                 prev_x = None
                                 prev_xc = None
+                                prev_use_fine = None
                                 active_target_xc = x_c_star.copy()
                                 prev_active_err = None
                                 tr_state = TrustRegionState(trust_radius=1.0, lam=0.03)
-                                iter_limit = min(int(max_iterations) + 6, max(iter_limit, it + 1 + 7))
+                                iter_limit = min(int(max_iterations) + 8, max(iter_limit, it + 1 + 6))
                                 st.max_iterations = iter_limit
                                 write_json_atomic(job_dir / "auto_asm_state.json", st.to_dict())
                                 it += 1

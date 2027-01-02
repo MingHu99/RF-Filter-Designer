@@ -253,8 +253,13 @@ def build_asm_variable_plan(
     # Port tap height(s)
     tap_lo = 0.12 if cavity_h < 5.0 else 1.2
     tap_margin = 0.15 if cavity_h < 5.0 else 1.5
-    tap_step = min(0.6, max(0.08, 0.15 * cavity_h))
-    tap_sens = round(max(0.22, 1.8 / max(float(rod_lengths[0]), 0.4)), 4) if is_mmw else 0.22
+    tap_step = (
+        min(0.25, max(0.06, 0.12 * cavity_h))
+        if is_mmw
+        else min(1.0, max(0.20, 0.10 * cavity_h))
+    )
+    # Physical direct-tap scaling: d|M_S1|/dh ≈ 0.70 * |M_S1| / h_tap ≈ 0.75 / h_tap
+    tap_sens = round(float(np.clip(0.75 / max(float(tap_heights[0]), 0.15), 0.08, 6.0)), 4)
     vars_plan.append(
         AsmVarSpec(
             name="tap_h_in",
@@ -270,18 +275,19 @@ def build_asm_variable_plan(
     )
     if not half_symmetry:
         out_inverted = (cross_style == "interdigital_inline") and ((n - 1) % 2 == 1)
+        tap_sens_out = round(float(np.clip(0.75 / max(float(tap_heights[1]), 0.15), 0.08, 6.0)), 4)
         if out_inverted:
             # Inverted output post hangs from z=cavity_h down to cavity_h - rod_L[-1];
             # solvers.py defines HFSS variable tap_h_out in world Z = cavity_h - raw_tap_out.
             out_lo = max(tap_lo, cavity_h - rod_lengths[-1] + tap_margin)
             out_hi = max(out_lo + 0.1, cavity_h - tap_lo)
             out_init = float(np.clip(cavity_h - float(tap_heights[1]), out_lo, out_hi))
-            out_sens = -tap_sens  # moving toward z=cavity_h (shorted top root) reduces Qe -> lowers M_NL
+            out_sens = -tap_sens_out  # moving toward z=cavity_h (shorted top root) reduces Qe -> lowers M_NL
         else:
             out_lo = tap_lo
-            out_hi = max(tap_lo + 0.1, rod_lengths[-1] - tap_margin)
+            out_hi = max(out_lo + 0.1, rod_lengths[-1] - tap_margin)
             out_init = float(tap_heights[1])
-            out_sens = tap_sens
+            out_sens = tap_sens_out
         vars_plan.append(
             AsmVarSpec(
                 name="tap_h_out",
@@ -328,8 +334,9 @@ def build_asm_variable_plan(
         neg_set_plan = negative_pairs or set()
         max_iris_sc = max(0.35, cavity_h - (0.25 if cavity_h < 5.0 else 2.0))
         iris_lo = max(0.35, 0.15 * cavity_w) if cavity_w < 6.0 else max(2.0, 0.15 * cavity_w)
-        iris_hi = max(iris_lo + 0.15, cavity_w - (0.20 if cavity_w < 6.0 else 1.2))
-        iris_step = min(1.6, max(0.15, 0.25 * cavity_w))
+        min_fin_asm = 0.20 if cavity_w < 6.0 else 1.2
+        iris_hi = max(iris_lo + 0.15, min(0.925 * cavity_w, cavity_w - min_fin_asm))
+        iris_step = min(2.4, max(0.15, 0.10 * cavity_w))
         ct_widths = None
         if cross_pairs and all(abs(a - b) == 2 for a, b in cross_pairs):
             from app.runtime_paths import ensure_bundle_root_on_sys_path
@@ -351,6 +358,11 @@ def build_asm_variable_plan(
             sgn_ir = -1.0 if (i, i + 1) in neg_set_plan else 1.0
             if i in esc_set:
                 ir_scale = float(np.clip((ir_diam_list[i] / 3.0) ** 1.5, 0.15, 2.2))
+                ir_max_step = (
+                    round(min(0.35 * max_iris_sc, max(0.08, 0.25 * max_iris_sc)), 4)
+                    if is_mmw
+                    else round(float(np.clip(2.5 / math.sqrt(ir_scale), 0.3, 4.5)), 4)
+                )
                 vars_plan.append(
                     AsmVarSpec(
                         name=f"iris_screw_{i + 1}_{i + 2}",
@@ -359,7 +371,7 @@ def build_asm_variable_plan(
                         index=(i,),
                         lo=0.10 if cavity_h < 5.0 else 0.5,
                         hi=max_iris_sc,
-                        max_step=round(float(np.clip(2.5 / math.sqrt(ir_scale), 0.3, 4.5)), 4),
+                        max_step=ir_max_step,
                         init_val=max(0.15 if cavity_h < 5.0 else 1.0, float(iris_sc_list[i])),
                         init_diag_sens=round(sgn_ir * 0.075 * ir_scale, 4),
                     )
@@ -491,6 +503,48 @@ def solve_scaled_lm_step(
         lam=lam,
         trust_radius=trust_radius,
     )
+
+
+def _coarse_entry_key(vs: AsmVarSpec) -> tuple[str, tuple[int, ...]]:
+    """Canonical coarse-response row identifier across iris_w -> iris_screw escalation."""
+    if vs.kind in ("rod", "screw"):
+        return ("res", vs.index)
+    if vs.kind == "tap":
+        return ("tap", vs.index)
+    if vs.kind in ("iris_w", "iris_screw", "pitch"):
+        return ("main_coup", vs.index)
+    return ("cross_coup", vs.index)
+
+
+def transfer_escalated_jacobian(
+    B_old: np.ndarray,
+    old_plan: list[AsmVarSpec],
+    B_phys_new: np.ndarray,
+    new_plan: list[AsmVarSpec],
+) -> np.ndarray:
+    """Preserve learned Jacobian columns for already-active variables during iris screw escalation.
+
+    Columns whose physical variable ``(vs.kind, vs.index)`` already existed in ``old_plan``
+    retain their learned Broyden/adjoint derivatives ``d(x_c[r])/d(x[c])`` across all matching
+    coarse response rows, while newly activated ``iris_screw`` columns use ``B_phys_new``.
+    """
+    b_out = np.array(B_phys_new, dtype=np.float64, copy=True)
+    b_prev = np.asarray(B_old, dtype=np.float64)
+    if b_prev.shape != (len(old_plan), len(old_plan)) or b_out.shape != (len(new_plan), len(new_plan)):
+        return b_out
+
+    old_col_map = {(vs.kind, vs.index): idx for idx, vs in enumerate(old_plan)}
+    old_row_map = {_coarse_entry_key(vs): idx for idx, vs in enumerate(old_plan)}
+
+    for c_new, vs_col in enumerate(new_plan):
+        c_old = old_col_map.get((vs_col.kind, vs_col.index))
+        if c_old is None:
+            continue
+        for r_new, vs_row in enumerate(new_plan):
+            r_old = old_row_map.get(_coarse_entry_key(vs_row))
+            if r_old is not None:
+                b_out[r_new, c_new] = b_prev[r_old, c_old]
+    return b_out
 
 
 def update_scaled_broyden(

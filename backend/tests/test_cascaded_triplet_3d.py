@@ -165,11 +165,14 @@ def test_vertex_sharing_dual_triplet_n5_watertight_dxf_and_dfm() -> None:
     spec = extract_native_coax_hfss_spec(params, half_symmetry=False)
     assert spec["layout"] == "cascaded_triplet"
     centers = spec["centers"]
-    # R2 (idx 1) and R4 (idx 3) sit on +Y row separated by exact pitch W + t = 27.0 mm
+    # Centered spine [R1, R3, R5] sits strictly at Y = 0.0; R2 (+Y) and R4 (-Y) form 180-deg S-CT
+    assert math.isclose(centers[0][1], 0.0, abs_tol=1e-4)
+    assert math.isclose(centers[2][1], 0.0, abs_tol=1e-4)
+    assert math.isclose(centers[4][1], 0.0, abs_tol=1e-4)
     dx_apex = abs(centers[3][0] - centers[1][0])
     assert math.isclose(dx_apex, 24.0 + 3.0, abs_tol=1e-4)
-    assert math.isclose(centers[1][1], centers[3][1], abs_tol=1e-4)
-    assert centers[1][1] > centers[0][1]
+    assert math.isclose(centers[1][1], +(24.0 + 3.0), abs_tol=1e-4)
+    assert math.isclose(centers[3][1], -(24.0 + 3.0), abs_tol=1e-4)
     assert spec["cross_bridges"] == []
     assert len(spec["cross_probes"]) == 1  # negative (1,3)
     assert len(spec["open_cross_irises"]) == 1  # positive (3,5)

@@ -97,10 +97,11 @@ def test_folded_cq_coupling_and_tap_limits():
     params = microstrip_params_from_synth(result)
     assert params.cross_coupling_electric
     assert 0.25 < params.gaps_mm[0] < params.gaps_mm[1] < params.cross_coupling_gap_mm
-    assert 0 <= params.tap_offset_mm < 0.5
+    assert 2.5 < params.tap_offset_mm < 4.5
     model = build_microstrip_filter_model(params)
     assert len(model.metadata["port_specs"]) == 2
     by_id = {p.id: p for p in model.parts}
+    assert {"tap_riser_in", "tap_riser_out"} <= set(by_id)
     # Middle turnaround pair (R2, R3) must face closed backs (no open gap on Y=0 inner edge)
     r2_pts = by_id["open_loop_2"].primitives[0].points_xy
     r3_pts = by_id["open_loop_3"].primitives[0].points_xy
@@ -109,7 +110,8 @@ def test_folded_cq_coupling_and_tap_limits():
     # Closed back is a single continuous horizontal edge (only 2 vertices at r2_ymin / r3_ymax)
     assert sum(1 for _, y in r2_pts if abs(y - r2_ymin) < 1e-4) == 2
     assert sum(1 for _, y in r3_pts if abs(y - r3_ymax) < 1e-4) == 2
-    # Increasing tap_offset_mm moves port_in away from top closed bend toward bottom open gap
+    # Increasing tap_offset_mm from 0.0 (closed-back symmetry plane) moves tap_riser_in outward along
+    # the top closed back, and beyond back_span wraps onto the left vertical arm toward the open gap.
     p0 = build_microstrip_filter_model(
         microstrip_params_from_synth(result).model_copy(update={"tap_offset_mm": 0.0, "tap_offset_in_mm": 0.0, "tap_offset_out_mm": 0.0})
         if hasattr(params, "model_copy")
@@ -118,9 +120,19 @@ def test_folded_cq_coupling_and_tap_limits():
     p1 = build_microstrip_filter_model(
         params.__class__(**{**params.__dict__, "tap_offset_mm": 1.5, "tap_offset_in_mm": 1.5, "tap_offset_out_mm": 1.5})
     )
+    p_side = build_microstrip_filter_model(
+        params.__class__(**{**params.__dict__, "tap_offset_mm": 6.5, "tap_offset_in_mm": 6.5, "tap_offset_out_mm": 6.5})
+    )
+    dx_riser_0 = sum(x for x, _ in next(p for p in p0.parts if p.id == "tap_riser_in").primitives[0].points_xy) / 4.0 - sum(
+        x for x, _ in next(p for p in p0.parts if p.id == "open_loop_1").primitives[0].points_xy
+    ) / 16.0
+    dx_riser_1 = sum(x for x, _ in next(p for p in p1.parts if p.id == "tap_riser_in").primitives[0].points_xy) / 4.0 - sum(
+        x for x, _ in next(p for p in p1.parts if p.id == "open_loop_1").primitives[0].points_xy
+    ) / 16.0
+    assert dx_riser_1 < dx_riser_0 - 1.4
     y_in_0 = sum(y for _, y in next(p for p in p0.parts if p.id == "port_in").primitives[0].points_xy) / 4.0
-    y_in_1 = sum(y for _, y in next(p for p in p1.parts if p.id == "port_in").primitives[0].points_xy) / 4.0
-    assert y_in_1 < y_in_0 - 1.0
+    y_in_side = sum(y for _, y in next(p for p in p_side.parts if p.id == "port_in").primitives[0].points_xy) / 4.0
+    assert y_in_side < y_in_0 - 2.0
 
 
 def test_siw_posts_follow_iris_without_pitch_quantization():

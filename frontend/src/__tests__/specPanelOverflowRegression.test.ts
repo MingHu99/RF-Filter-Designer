@@ -152,4 +152,11 @@ describe('SpecPanel alert overflow regression (250–280px default sidebar)', ()
     expect(specPanelSource).toContain('flex flex-col flex-nowrap items-stretch')
     expect(specPanelSource).toContain('max-w-full whitespace-normal text-left h-auto py-1 leading-tight')
   })
+
+  it('only clears mask editing state on peek close when sidebar is actually collapsed', () => {
+    // Regression guard: when specCollapsed is false, specPeekOpen is always false,
+    // so clearing editingMaskId on `!specPeekOpen` caused the mask editor to flash and immediately close.
+    expect(specPanelSource).toContain('if (specCollapsed && !specPeekOpen && editingMaskId !== null)')
+    expect(specPanelSource).not.toMatch(/if\s*\(\s*!specPeekOpen\s*&&\s*editingMaskId\s*!==\s*null\s*\)/)
+  })
 })

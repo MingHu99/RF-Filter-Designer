@@ -443,7 +443,7 @@ def test_p1_5_p1_6_p2_1_p2_3_p2_4_scripts_shield_dr_and_planar_hfss() -> None:
         center_freq_mhz=2400.0,
         bandwidth_mhz=120.0,
     )
-    assert "pad_lat = max(2.0 * sub_h" in planar_hfss
+    assert 'pad_lat = float(CFG.get("air_pad_xy_mm") or max(4.0 * sub_h' in planar_hfss
     assert '"Tool Parts:=", "Substrate"' in planar_hfss
 
     # P2-4: Standalone pyAEDT script handles planar/SIW ports (not 0 ports!)

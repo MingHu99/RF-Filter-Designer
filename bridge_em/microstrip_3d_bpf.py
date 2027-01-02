@@ -679,7 +679,7 @@ def _build_open_loop_microstrip(params: Microstrip3DParams) -> Filter3DModel:
                     _open_loop_polygon(cx, cy, si, w, params.open_loop_gap_mm, gap_dir=gdir, miter=params.miter_cut_mm),
                 )
             )
-        # Input port on R1 left edge, Output port on RN left edge (folded CQ); honor independent I/O tap offsets!
+        # Input port on R1, Output port on RN (folded CQ); honor independent I/O tap offsets!
         tap_lim_in = max(0.0, 0.5 * sides[0] - 0.5 * feed_w - 0.15 * w - mc)
         tap_lim_out = max(0.0, 0.5 * sides[-1] - 0.5 * feed_w - 0.15 * w - mc)
         raw_tap_in = (
@@ -692,35 +692,142 @@ def _build_open_loop_microstrip(params: Microstrip3DParams) -> Filter3DModel:
             if params.tap_offset_out_mm is not None and params.tap_offset_out_mm >= 0.0
             else (float(params.tap_offset_mm) if params.tap_offset_mm is not None else 0.0)
         )
-        tap_off_in = min(2.0 * tap_lim_in, max(0.0, raw_tap_in))
-        tap_off_out = min(2.0 * tap_lim_out, max(0.0, raw_tap_out))
-        # Measure tap along the flat outer arm from the closed-bend miter clearance
-        # toward the open-gap side so increasing tap_offset moves away from the
-        # closed-back voltage node and strengthens external coupling (expected_sign = +1).
-        s_in = -1.0 if col_elec[0] else 1.0
-        s_out = 1.0 if col_elec[0] else -1.0
         x_in = centers[0][0] - 0.5 * sides[0]
-        y_in = centers[0][1] + s_in * (tap_off_in - tap_lim_in)
         x_out = centers[-1][0] - 0.5 * sides[-1]
-        y_out = centers[-1][1] + s_out * (tap_off_out - tap_lim_out)
         x_port_edge = min(x_in, x_out) - feed_l
-        copper_specs.insert(
-            0,
-            (
-                "port_in",
-                f"Port 1 Tapped Feed (W={feed_w:.2f} mm)",
-                "port",
-                ((x_port_edge, y_in - 0.5 * feed_w), (x_in, y_in - 0.5 * feed_w), (x_in, y_in + 0.5 * feed_w), (x_port_edge, y_in + 0.5 * feed_w)),
-            ),
-        )
-        copper_specs.append(
-            (
-                "port_out",
-                f"Port 2 Tapped Feed (W={feed_w:.2f} mm)",
-                "port",
-                ((x_port_edge, y_out - 0.5 * feed_w), (x_out, y_out - 0.5 * feed_w), (x_out, y_out + 0.5 * feed_w), (x_port_edge, y_out + 0.5 * feed_w)),
-            ),
-        )
+        if col_elec[0]:
+            # Electric column-0 cross-coupling (open gaps facing inward across Y=0; outer +Y/-Y closed backs unobstructed):
+            # Parameterize tap_offset continuously from the closed-back voltage node (t=0 at x=cx, M_S1=0)
+            # outward along the closed back [0, back_span] via a 50-Ohm L-riser, then down the outer
+            # vertical side arm (back_span, back_span + 2*tap_lim] so d(|M_S1|)/d(tap_offset) > 0 everywhere.
+            back_span_in = max(0.0, 0.5 * (sides[0] - feed_w))
+            back_span_out = max(0.0, 0.5 * (sides[-1] - feed_w))
+            tap_off_in = min(back_span_in + 2.0 * tap_lim_in, max(0.0, raw_tap_in))
+            tap_off_out = min(back_span_out + 2.0 * tap_lim_out, max(0.0, raw_tap_out))
+            tap_clr = max(0.85, 2.0 * sub_h)
+
+            if tap_off_in <= back_span_in + 1e-9:
+                x_tap_in = centers[0][0] - tap_off_in
+                y_r1_top = centers[0][1] + 0.5 * sides[0]
+                y_feed_in_bot = y_r1_top + tap_clr
+                y_feed_in_top = y_feed_in_bot + feed_w
+                y_attach_in = max(y_r1_top - 0.85 * w, y_r1_top - mc - 0.02)
+                copper_specs.insert(
+                    0,
+                    (
+                        "port_in",
+                        f"Port 1 Tapped Feed (W={feed_w:.2f}, t_in={tap_off_in:.2f} mm)",
+                        "port",
+                        (
+                            (x_port_edge, y_feed_in_bot),
+                            (x_tap_in + 0.5 * feed_w, y_feed_in_bot),
+                            (x_tap_in + 0.5 * feed_w, y_feed_in_top),
+                            (x_port_edge, y_feed_in_top),
+                        ),
+                    ),
+                )
+                copper_specs.insert(
+                    1,
+                    (
+                        "tap_riser_in",
+                        f"Port 1 Tap Riser (t_in={tap_off_in:.2f} mm)",
+                        "copper_trace",
+                        (
+                            (x_tap_in - 0.5 * feed_w, y_attach_in),
+                            (x_tap_in + 0.5 * feed_w, y_attach_in),
+                            (x_tap_in + 0.5 * feed_w, y_feed_in_bot),
+                            (x_tap_in - 0.5 * feed_w, y_feed_in_bot),
+                        ),
+                    ),
+                )
+            else:
+                u_in = min(2.0 * tap_lim_in, tap_off_in - back_span_in)
+                y_in = centers[0][1] + tap_lim_in - u_in
+                copper_specs.insert(
+                    0,
+                    (
+                        "port_in",
+                        f"Port 1 Tapped Feed (W={feed_w:.2f}, t_in={tap_off_in:.2f} mm)",
+                        "port",
+                        (
+                            (x_port_edge, y_in - 0.5 * feed_w),
+                            (x_in, y_in - 0.5 * feed_w),
+                            (x_in, y_in + 0.5 * feed_w),
+                            (x_port_edge, y_in + 0.5 * feed_w),
+                        ),
+                    ),
+                )
+
+            if tap_off_out <= back_span_out + 1e-9:
+                x_tap_out = centers[-1][0] - tap_off_out
+                y_rn_bot = centers[-1][1] - 0.5 * sides[-1]
+                y_feed_out_top = y_rn_bot - tap_clr
+                y_feed_out_bot = y_feed_out_top - feed_w
+                y_attach_out = min(y_rn_bot + 0.85 * w, y_rn_bot + mc + 0.02)
+                copper_specs.append(
+                    (
+                        "tap_riser_out",
+                        f"Port 2 Tap Riser (t_out={tap_off_out:.2f} mm)",
+                        "copper_trace",
+                        (
+                            (x_tap_out - 0.5 * feed_w, y_feed_out_top),
+                            (x_tap_out + 0.5 * feed_w, y_feed_out_top),
+                            (x_tap_out + 0.5 * feed_w, y_attach_out),
+                            (x_tap_out - 0.5 * feed_w, y_attach_out),
+                        ),
+                    ),
+                )
+                copper_specs.append(
+                    (
+                        "port_out",
+                        f"Port 2 Tapped Feed (W={feed_w:.2f}, t_out={tap_off_out:.2f} mm)",
+                        "port",
+                        (
+                            (x_port_edge, y_feed_out_bot),
+                            (x_tap_out + 0.5 * feed_w, y_feed_out_bot),
+                            (x_tap_out + 0.5 * feed_w, y_feed_out_top),
+                            (x_port_edge, y_feed_out_top),
+                        ),
+                    ),
+                )
+            else:
+                u_out = min(2.0 * tap_lim_out, tap_off_out - back_span_out)
+                y_out = centers[-1][1] - tap_lim_out + u_out
+                copper_specs.append(
+                    (
+                        "port_out",
+                        f"Port 2 Tapped Feed (W={feed_w:.2f}, t_out={tap_off_out:.2f} mm)",
+                        "port",
+                        (
+                            (x_port_edge, y_out - 0.5 * feed_w),
+                            (x_out, y_out - 0.5 * feed_w),
+                            (x_out, y_out + 0.5 * feed_w),
+                            (x_port_edge, y_out + 0.5 * feed_w),
+                        ),
+                    ),
+                )
+        else:
+            tap_off_in = min(2.0 * tap_lim_in, max(0.0, raw_tap_in))
+            tap_off_out = min(2.0 * tap_lim_out, max(0.0, raw_tap_out))
+            y_in = centers[0][1] + (tap_off_in - tap_lim_in)
+            y_out = centers[-1][1] - (tap_off_out - tap_lim_out)
+            copper_specs.insert(
+                0,
+                (
+                    "port_in",
+                    f"Port 1 Tapped Feed (W={feed_w:.2f} mm)",
+                    "port",
+                    ((x_port_edge, y_in - 0.5 * feed_w), (x_in, y_in - 0.5 * feed_w), (x_in, y_in + 0.5 * feed_w), (x_port_edge, y_in + 0.5 * feed_w)),
+                ),
+            )
+            copper_specs.append(
+                (
+                    "port_out",
+                    f"Port 2 Tapped Feed (W={feed_w:.2f} mm)",
+                    "port",
+                    ((x_port_edge, y_out - 0.5 * feed_w), (x_out, y_out - 0.5 * feed_w), (x_out, y_out + 0.5 * feed_w), (x_port_edge, y_out + 0.5 * feed_w)),
+                ),
+            )
     elif use_ct_triplet:
         # Classic 3-pole Cascaded Triplet (CT) triangular open-loop topology:
         # R1 and R3 face horizontally across exact cross-coupling gap g_13; R2 sits centered above them.

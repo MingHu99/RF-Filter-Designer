@@ -32,6 +32,106 @@ from bridge_em.geometry_3d import (
 )
 
 
+def _clip_port_bores_to_stepped_poly(
+    port_bores: Sequence[dict[str, float | str]],
+    outer_poly_xy: Sequence[tuple[float, float]] | None,
+) -> list[dict[str, float | str]]:
+    """Clip Y-oriented side-wall port bores to the exact stepped housing Y-span at ``cx``."""
+    if not outer_poly_xy or len(outer_poly_xy) < 6:
+        return list(port_bores)
+    pts = [(float(p[0]), float(p[1])) for p in outer_poly_xy]
+    m = len(pts)
+    clipped: list[dict[str, float | str]] = []
+    for b in port_bores:
+        if str(b.get("axis")) != "y":
+            clipped.append(b)
+            continue
+        cx = float(b["cx"])
+        ys_at_cx: list[float] = []
+        for i in range(m):
+            x0, y0 = pts[i]
+            x1, y1 = pts[(i + 1) % m]
+            if abs(y1 - y0) <= 1e-6 and min(x0, x1) - 1e-5 <= cx <= max(x0, x1) + 1e-5:
+                ys_at_cx.append(0.5 * (y0 + y1))
+        if not ys_at_cx:
+            clipped.append(b)
+            continue
+        nb = dict(b)
+        if str(b.get("wall_side")) == "-y":
+            nb["y0"] = max(float(b["y0"]), min(ys_at_cx))
+        elif str(b.get("wall_side")) == "+y":
+            nb["y1"] = min(float(b["y1"]), max(ys_at_cx))
+        clipped.append(nb)
+    return clipped
+
+
+def _emit_stepped_ct_inner_cavity_walls_xy(
+    canvas: _DxfCanvas,
+    model: Filter3DModel,
+    *,
+    port_bores: Sequence[dict[str, float | str]],
+    y_shift: float,
+) -> None:
+    """Emit clean port-interrupted inner CAVITY_WALLS contour for stepped S-CT housing."""
+    meta = model.metadata
+    centers = list(meta.get("cavity_centers_xy_mm") or ())
+    cav_w = float(meta.get("cavity_width_mm", 0.0))
+    t_sep = float(meta.get("iris_thickness_mm", 0.0))
+    if not centers or cav_w <= 0.0:
+        return
+    ix0_w = min(float(c[0]) for c in centers) - 0.5 * cav_w
+    ix1_w = max(float(c[0]) for c in centers) + 0.5 * cav_w
+    y_in_lo = -0.5 * cav_w
+    y_in_hi = 0.5 * cav_w
+
+    left_gaps = [
+        (float(b["cy"]) - float(b["r_bore"]), float(b["cy"]) + float(b["r_bore"]))
+        for b in port_bores
+        if str(b["axis"]) == "x" and str(b["wall_side"]) == "-x"
+    ]
+    right_gaps = [
+        (float(b["cy"]) - float(b["r_bore"]), float(b["cy"]) + float(b["r_bore"]))
+        for b in port_bores
+        if str(b["axis"]) == "x" and str(b["wall_side"]) == "+x"
+    ]
+    bot_gaps = [
+        (float(b["cx"]) - float(b["r_bore"]), float(b["cx"]) + float(b["r_bore"]))
+        for b in port_bores
+        if str(b["axis"]) == "y" and str(b["wall_side"]) == "-y"
+    ]
+    top_gaps = [
+        (float(b["cx"]) - float(b["r_bore"]), float(b["cx"]) + float(b["r_bore"]))
+        for b in port_bores
+        if str(b["axis"]) == "y" and str(b["wall_side"]) == "+y"
+    ]
+
+    for sy0, sy1 in _subtract_intervals(y_in_lo, y_in_hi, left_gaps):
+        canvas.line("CAVITY_WALLS", ix0_w, sy0 + y_shift, ix0_w, sy1 + y_shift)
+    for sy0, sy1 in _subtract_intervals(y_in_lo, y_in_hi, right_gaps):
+        canvas.line("CAVITY_WALLS", ix1_w, sy0 + y_shift, ix1_w, sy1 + y_shift)
+
+    top_apex_spans = [(float(a0), float(a1)) for a0, a1 in (meta.get("ct_top_apex_x_spans_mm") or ())]
+    bot_apex_spans = [(float(a0), float(a1)) for a0, a1 in (meta.get("ct_bot_apex_x_spans_mm") or ())]
+
+    for sx0, sx1 in _subtract_intervals(ix0_w, ix1_w, [*top_apex_spans, *top_gaps]):
+        canvas.line("CAVITY_WALLS", sx0, y_in_hi + y_shift, sx1, y_in_hi + y_shift)
+    for ax0, ax1 in top_apex_spans:
+        yt0 = y_in_hi + t_sep
+        yt1 = yt0 + cav_w
+        canvas.line("CAVITY_WALLS", ax0, yt0 + y_shift, ax0, yt1 + y_shift)
+        canvas.line("CAVITY_WALLS", ax0, yt1 + y_shift, ax1, yt1 + y_shift)
+        canvas.line("CAVITY_WALLS", ax1, yt0 + y_shift, ax1, yt1 + y_shift)
+
+    for sx0, sx1 in _subtract_intervals(ix0_w, ix1_w, [*bot_apex_spans, *bot_gaps]):
+        canvas.line("CAVITY_WALLS", sx0, y_in_lo + y_shift, sx1, y_in_lo + y_shift)
+    for ax0, ax1 in bot_apex_spans:
+        yb1 = y_in_lo - t_sep
+        yb0 = yb1 - cav_w
+        canvas.line("CAVITY_WALLS", ax0, yb0 + y_shift, ax0, yb1 + y_shift)
+        canvas.line("CAVITY_WALLS", ax0, yb0 + y_shift, ax1, yb0 + y_shift)
+        canvas.line("CAVITY_WALLS", ax1, yb0 + y_shift, ax1, yb1 + y_shift)
+
+
 def _emit_plan_view_xy(
     canvas: _DxfCanvas,
     model: Filter3DModel,
@@ -50,7 +150,25 @@ def _emit_plan_view_xy(
 ) -> None:
     """Emit an XY plan or horizontal section view (C-C bottom upright posts / D-D top inverted posts / full Top)."""
     inv_set = inverted_indices or set()
-    if model.filter_kind == "coaxial_cavity" and (
+    outer_poly_xy = (
+        model.metadata.get("housing_outer_polygon_xy_mm")
+        if model.filter_kind == "coaxial_cavity"
+        else None
+    )
+    eff_port_bores = _clip_port_bores_to_stepped_poly(port_bores, outer_poly_xy)
+    if model.filter_kind == "coaxial_cavity" and outer_poly_xy:
+        canvas.closed_polyline(
+            "OUTLINE",
+            tuple((float(px), float(py) + y_shift) for px, py in outer_poly_xy),
+        )
+        if model.metadata.get("cross_section") != "circular":
+            _emit_stepped_ct_inner_cavity_walls_xy(
+                canvas,
+                model,
+                port_bores=eff_port_bores if machining_only else (),
+                y_shift=y_shift,
+            )
+    elif model.filter_kind == "coaxial_cavity" and (
         model.metadata.get("port_face") == "bottom_floor" or split_plane == "ZX" or machining_only
     ):
         outer_xy = model.metadata.get("housing_outer_bounds_xy_mm")
@@ -155,8 +273,8 @@ def _emit_plan_view_xy(
                 y_shift=y_shift,
                 face_filter=hole_face_filter,
             )
-        if machining_only and port_bores:
-            _emit_port_bores_top(canvas, port_bores, y_shift=y_shift)
+        if machining_only and eff_port_bores:
+            _emit_port_bores_top(canvas, eff_port_bores, y_shift=y_shift)
     elif machining_only and model.filter_kind in _NON_COAX_3D_CAVITY_KINDS:
         if threaded_holes:
             _emit_gb_threaded_holes_top(
@@ -494,11 +612,17 @@ def _emit_machining_section_views(
     iy0, iy1 = walls["iy0"], walls["iy1"]
     layout = str(meta.get("layout", ""))
     is_folded = layout in ("u_folded", "box_grid", "cul_de_sac", "cascaded_triplet")
+    is_center_spine = layout in ("cul_de_sac", "cascaded_triplet") and abs(y_cut_a) <= 0.25 * cav_w
+    eff_sec_bores = _clip_port_bores_to_stepped_poly(
+        port_bores, meta.get("housing_outer_polygon_xy_mm")
+    )
     hatch_sp = max(0.32, min(1.8, 0.14 * max(cav_h, cav_w, 2.0)))
 
     # Filter A-A features to the A-A cutting plane row on folded models (never mash front+back rows)
+    aa_row_tol = (0.49 * cav_w) if is_center_spine else (0.55 * cav_w)
+
     def _in_aa_row_y(y_val: float) -> bool:
-        return (not is_folded) or (abs(y_val - y_cut_a) <= 0.55 * cav_w)
+        return (not is_folded) or (abs(y_val - y_cut_a) <= aa_row_tol)
 
     holes_aa = [h for h in threaded_holes if _in_aa_row_y(float(h["y"]))]
     # Filter B-B threaded holes strictly to the x_cut_b cut plane so out-of-plane bottom holes from
@@ -506,7 +630,7 @@ def _emit_machining_section_views(
     holes_bb = [h for h in threaded_holes if abs(float(h["x"]) - x_cut_b) <= 0.48 * cav_w + 1e-3]
     bores_aa = [
         b
-        for b in port_bores
+        for b in eff_sec_bores
         if (not is_folded)
         or (
             str(b["axis"]) == "y"
@@ -519,7 +643,7 @@ def _emit_machining_section_views(
     ]
     bores_bb = [
         b
-        for b in port_bores
+        for b in eff_sec_bores
         if (
             (str(b["axis"]) in ("y", "z") and float(b["x0"]) - 1e-3 <= x_cut_b <= float(b["x1"]) + 1e-3)
             or (str(b["axis"]) == "x" and float(b["x1"]) > x_cut_b + 1e-3)
@@ -749,8 +873,7 @@ def _emit_machining_section_views(
                 p_cy = 0.5 * (pmin[1] + pmax[1])
                 p_cx = 0.5 * (pmin[0] + pmax[0])
                 if is_folded:
-                    allow_center_cds = layout == "cul_de_sac" and abs(y_cut_a) <= 0.25 * cav_w
-                    if (abs(p_cy) > 0.25 * cav_w or allow_center_cds) and _in_aa_row_y(p_cy):
+                    if (abs(p_cy) > 0.25 * cav_w or is_center_spine) and _in_aa_row_y(p_cy):
                         _project_primitive_xz(canvas, "CAVITY_WALLS", prim, y_front_base)
                     # B-B: sliced central septum (outline + 45 deg section hatch!) + first +X column iris fins
                     if pmin[0] - 1e-3 <= x_cut_b <= pmax[0] + 1e-3:

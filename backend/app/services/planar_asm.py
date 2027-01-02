@@ -767,11 +767,22 @@ class PlanarAutoAsmManager:
 
                     worker.start()
 
+                    def _build_calibrated_initial_jacobian() -> np.ndarray:
+                        b0 = build_initial_jacobian(plan, x_c_star, fbw=fbw, filter_kind=kind)
+                        for idx_v, spec_v in enumerate(plan):
+                            if spec_v.kind == "tap_offset" and spec_v.hi > 0.5 and spec_v.init_val < 0.20 * spec_v.hi:
+                                # Guard legacy near-zero tap_offset payloads from 1/0.15 Jacobian inflation
+                                eff_x0 = max(0.15, float(spec_v.init_val), 0.22 * float(spec_v.hi))
+                                t_v = abs(float(x_c_star[idx_v]))
+                                sens_v = 1.2 * max(0.30, t_v) / eff_x0
+                                b0[idx_v, idx_v] = spec_v.expected_sign * max(0.15, min(15.0, sens_v))
+                        return b0
+
                     x_cur = np.array([v.init_val for v in plan], dtype=np.float64)
                     x_best = x_cur.copy()
                     x_last_built = x_cur.copy()
                     eq_last_built: bool | None = True if eff_two_stage else None
-                    B = build_initial_jacobian(plan, x_c_star, fbw=fbw, filter_kind=kind)
+                    B = _build_calibrated_initial_jacobian()
                     diag_anchor = np.diag(B).copy()
                     planar_scales = np.maximum(0.01, 1.0 / np.maximum(np.abs(diag_anchor), 1e-3))
                     planar_mask = build_planar_interaction_mask(plan, n)
@@ -1128,7 +1139,7 @@ class PlanarAutoAsmManager:
                                 st.best_s_params = sp_cur
                                 best_bpf_ok = aux_cur["bpf_ok"]
                                 # Reset Jacobian & trust-region state for Stage-2 discrete-via physics
-                                B = build_initial_jacobian(plan, x_c_star, fbw=fbw, filter_kind=kind)
+                                B = _build_calibrated_initial_jacobian()
                                 diag_anchor = np.diag(B).copy()
                                 planar_scales = np.maximum(0.01, 1.0 / np.maximum(np.abs(diag_anchor), 1e-3))
                                 tr_state = TrustRegionState(trust_radius=1.0, lam=0.15)
@@ -1298,6 +1309,26 @@ class PlanarAutoAsmManager:
                             terminal_message = f"平面全波 Auto-ASM 已收敛 (RL={rl_cur:.2f} dB ≥ {target_rl_db:.1f} dB)。"
                             break
 
+                        # Select fidelity profile for iteration `it` upfront so OSM never fires on
+                        # a coarse/Fast baseline or simultaneously with a mesh/sweep fidelity upgrade.
+                        eq_flag = False if in_stage2 else stage1_eq
+                        step_profile = _select_planar_fidelity_profile(
+                            is_lpf=is_lpf,
+                            rl_db=rl_cur,
+                            target_rl_db=target_rl_db,
+                            iteration=it,
+                            max_iterations=max_iterations,
+                            in_stage2=in_stage2,
+                            filter_kind=kind,
+                        )
+                        delta_s = float(step_profile.max_delta_s)
+                        passes = int(step_profile.max_passes)
+                        sweep_type = str(step_profile.sweep_type)
+                        will_upgrade_fidelity = (
+                            (delta_s < cur_eval_delta_s - 0.004)
+                            or (cur_eval_sweep_type == "Fast" and sweep_type == "Interpolating")
+                        )
+
                         # Compute next step
                         step_note_prefix = ""
                         is_oof_step = False
@@ -1325,10 +1356,15 @@ class PlanarAutoAsmManager:
                                 f"×{oof_cur[1]:.3f})；"
                             )
                         else:
-                            # Item 3: End-stage Output Space Mapping (OSM) + passband |S11| minimax polishing
+                            # Item 3: End-stage Output Space Mapping (OSM) + passband |S11| minimax polishing.
+                            # Strictly restricted to already-verified high-fidelity Interpolating baselines
+                            # with a formed passband and tight residual (never on Fast or during fidelity switch).
                             if (
-                                rmse_cur <= 0.14
-                                and res_cur <= 0.25
+                                not _needs_verification(cur_eval_delta_s, cur_eval_sweep_type)
+                                and not will_upgrade_fidelity
+                                and rmse_cur <= 0.14
+                                and res_cur <= 0.18
+                                and rl_cur >= max(8.0, 0.5 * target_rl_db)
                                 and rl_cur < target_rl_db
                                 and aux_cur.get("eff_ext_cm") is not None
                                 and aux_cur.get("disp_meta") is not None
@@ -1394,26 +1430,11 @@ class PlanarAutoAsmManager:
                             break
 
                         st.current_iter = it
-                        st.message = f"正在运行第 {it}/{max_iterations} 轮 ({cur_stage}, ||Δx||={step_norm:.3f} mm)..."
-                        st.updated_at = time.time()
-
-                        eq_flag = False if in_stage2 else stage1_eq
-                        step_profile = _select_planar_fidelity_profile(
-                            is_lpf=is_lpf,
-                            rl_db=rl_cur,
-                            target_rl_db=target_rl_db,
-                            iteration=it,
-                            max_iterations=max_iterations,
-                            in_stage2=in_stage2,
-                            filter_kind=kind,
-                        )
-                        delta_s = float(step_profile.max_delta_s)
-                        passes = int(step_profile.max_passes)
-                        sweep_type = str(step_profile.sweep_type)
                         st.message = (
                             f"正在运行第 {it}/{max_iterations} 轮 ({cur_stage}, ||Δx||={step_norm:.3f} mm, "
                             f"{sweep_type}/ΔS={delta_s:.3f}/{passes} passes)..."
                         )
+                        st.updated_at = time.time()
 
                         (
                             cand_payload,
@@ -1504,7 +1525,7 @@ class PlanarAutoAsmManager:
                             improved = oof_improved or (rl_cand > rl_cur + 0.05) or (res_cand < res_cur * 0.96)
                             tr_updated_by_rho = False
                             mesh_changed = _fidelity_changed(
-                                prev_delta_s, prev_sweep_type, cand_eval_delta_s, cand_eval_sweep_type
+                                cur_eval_delta_s, cur_eval_sweep_type, cand_eval_delta_s, cand_eval_sweep_type
                             )
                             if not is_oof_step:
                                 B_prev_step = B
@@ -1531,9 +1552,7 @@ class PlanarAutoAsmManager:
                                     tr_updated_by_rho = True
                                     # Reset polluted Broyden Jacobian on sustained stagnation (matching coax ASM)
                                     if tr_state.stagnation_count >= 2 and len(adj_updated) < len(plan):
-                                        B_phys = build_initial_jacobian(
-                                            plan, x_c_star, fbw=fbw, filter_kind=kind
-                                        )
+                                        B_phys = _build_calibrated_initial_jacobian()
                                         if not adj_updated:
                                             B = B_phys
                                         else:
@@ -1564,13 +1583,11 @@ class PlanarAutoAsmManager:
                                         )
                                 elif mesh_changed:
                                     jacobian_note = (
-                                        f"（网格/扫频档位切换 ΔS={prev_delta_s}→{cand_eval_delta_s}, "
-                                        f"{prev_sweep_type}→{cand_eval_sweep_type}，已跳过割线更新防污染）"
+                                        f"（网格/扫频档位切换 ΔS={cur_eval_delta_s}→{cand_eval_delta_s}, "
+                                        f"{cur_eval_sweep_type}→{cand_eval_sweep_type}，已跳过割线更新防污染）"
                                     )
                                 elif step_norm > 1e-5:
                                     jacobian_note = f"（CME RMSE={max(rmse_cur, rmse_cand):.3f}>0.18，已跳过雅可比更新）"
-                            prev_delta_s = cand_eval_delta_s
-                            prev_sweep_type = cand_eval_sweep_type
 
                             tol_cand = _compute_tol_report(B, aux_cand)
                             yield_promoted = (
@@ -1587,26 +1604,47 @@ class PlanarAutoAsmManager:
                                 (cand_eval_delta_s < cur_eval_delta_s - 0.004)
                                 or (cur_eval_sweep_type == "Fast" and cand_eval_sweep_type == "Interpolating")
                             )
-                            if improved or fidelity_upgraded:
+                            severe_fidelity_degradation = bool(
+                                fidelity_upgraded
+                                and not improved
+                                and (
+                                    res_cand > max(0.45, 1.45 * res_cur)
+                                    or rl_cand < rl_cur - 2.2
+                                    or il_cand > max(10.0, il_cur + 4.5)
+                                    or (oof_cand[0] and not oof_cur[0])
+                                    or rmse_cand > 0.18
+                                )
+                            )
+                            if improved or (fidelity_upgraded and not severe_fidelity_degradation):
                                 x_cur = x_cand
                                 rl_cur, il_cur, res_cur, xc_cur = rl_cand, il_cand, res_cand, xc_cand
                                 rmse_cur, oof_cur, aux_cur = rmse_cand, oof_cand, aux_cand
                                 cur_eval_delta_s = cand_eval_delta_s
                                 cur_eval_sweep_type = cand_eval_sweep_type
+                                prev_delta_s = cand_eval_delta_s
+                                prev_sweep_type = cand_eval_sweep_type
                                 if fidelity_upgraded and not improved:
                                     jacobian_note += "（已切至高保真网格重设基线）"
+                                    tr_state = TrustRegionState(
+                                        trust_radius=max(0.25, min(tr_state.trust_radius, 0.85)),
+                                        lam=min(4.0, max(tr_state.lam, 0.25)),
+                                        stagnation_count=tr_state.stagnation_count,
+                                    )
                                 elif not tr_updated_by_rho:
                                     tr_state = TrustRegionState(
                                         trust_radius=min(1.35, tr_state.trust_radius * 1.15),
                                         lam=max(0.03, tr_state.lam * 0.75),
                                         stagnation_count=0,
                                     )
-                            elif not tr_updated_by_rho:
-                                tr_state = TrustRegionState(
-                                    trust_radius=max(0.25, tr_state.trust_radius * 0.55),
-                                    lam=min(4.0, tr_state.lam * 2.5),
-                                    stagnation_count=tr_state.stagnation_count + 1,
-                                )
+                            else:
+                                if severe_fidelity_degradation:
+                                    jacobian_note += "（高保真候选严重恶化，已拒绝污染基线并收缩信赖域）"
+                                if not tr_updated_by_rho:
+                                    tr_state = TrustRegionState(
+                                        trust_radius=max(0.25, tr_state.trust_radius * (0.50 if severe_fidelity_degradation else 0.55)),
+                                        lam=min(4.0, max(0.35 if severe_fidelity_degradation else 0.03, tr_state.lam * 2.5)),
+                                        stagnation_count=tr_state.stagnation_count + 1,
+                                    )
                             is_better_best = (
                                 yield_promoted
                                 or rl_cand > st.best_rl_db

@@ -118,6 +118,8 @@ def _solve_combline_notch_rod_length_mm(
     z0_cav = (eta0 / (2.0 * math.pi)) * math.log(max(1.15, eff_outer_mm / float(rod_d_mm)))
     r_rod_m = 0.5 * float(rod_d_mm) * 1e-3
     top_area_m2 = math.pi * r_rod_m * r_rod_m
+    rod_perim_m = 2.0 * math.pi * r_rod_m
+    s_wall_m = max(1e-6, 0.5 * max(0.02 * eff_outer_mm, eff_outer_mm - float(rod_d_mm)) * 1e-3)
     r_s_m = max(1e-6, float(screw_r_mm) * 1e-3)
     a_screw_m2 = math.pi * r_s_m * r_s_m
     a_s_eff = (
@@ -141,7 +143,10 @@ def _solve_combline_notch_rod_length_mm(
             if d_m > 0.0
             else 0.0
         )
-        return 1.35 * eps0 * top_area_m2 / g_m + delta_c_screw
+        # Match canonical Whinnery-Jamieson / Marcuvitz / Somlo coaxial open-end capacitance
+        cf_norm = 0.5083 + (2.0 / math.pi) * math.log(1.0 + 0.3825 * (s_wall_m / g_m))
+        c_open = eps0 * top_area_m2 / g_m + eps0 * rod_perim_m * cf_norm
+        return c_open + delta_c_screw
 
     min_gap_mm = max(0.008, min(0.45, 0.015 * float(cav_h_mm)))
     max_qtr_mm = 0.995 * (c0_m_s / (4.0 * f_hz)) * 1e3

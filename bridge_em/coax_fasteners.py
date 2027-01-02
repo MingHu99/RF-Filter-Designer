@@ -17,6 +17,7 @@ Consumed cleanly via thin hooks in ``geometry_3d.py``, ``dxf_export.py``, and ``
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 from typing import Any
 
@@ -162,6 +163,92 @@ def _resolve_port_wall_side(
     return "-x" if abs(px - ox0) <= abs(px - ox1) else "+x"
 
 
+def _point_in_poly_2d(px: float, py: float, poly: Sequence[tuple[float, float]]) -> bool:
+    """Return True if (px, py) lies strictly inside or within 1e-7 of simple polygon ``poly``."""
+    inside = False
+    m = len(poly)
+    for i in range(m):
+        x0, y0 = poly[i]
+        x1, y1 = poly[(i + 1) % m]
+        if ((y0 > py) != (y1 > py)) and (px < (x1 - x0) * (py - y0) / (y1 - y0) + x0):
+            inside = not inside
+    return inside
+
+
+def _dist_point_to_poly_edges_2d(px: float, py: float, poly: Sequence[tuple[float, float]]) -> float:
+    """Minimum Euclidean distance from (px, py) to all boundary edges of ``poly``."""
+    best = math.inf
+    m = len(poly)
+    for i in range(m):
+        x0, y0 = poly[i]
+        x1, y1 = poly[(i + 1) % m]
+        dx, dy = x1 - x0, y1 - y0
+        l2 = dx * dx + dy * dy
+        if l2 <= 1e-12:
+            d = math.hypot(px - x0, py - y0)
+        else:
+            t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / l2))
+            d = math.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+        if d < best:
+            best = d
+    return best
+
+
+def _dist_point_to_aabb_2d(px: float, py: float, box: tuple[float, float, float, float]) -> float:
+    """Distance from (px, py) to axis-aligned 2D box (x0, y0, x1, y1); 0.0 if inside."""
+    dx = max(0.0, box[0] - px, px - box[2])
+    dy = max(0.0, box[1] - py, py - box[3])
+    return math.hypot(dx, dy)
+
+
+def _inset_ccw_ortho_polygon(
+    poly: Sequence[tuple[float, float]],
+    *,
+    ox0: float,
+    ox1: float,
+    t_x_in: float,
+    t_x_out: float,
+    t_y_neg: float,
+    t_y_pos: float,
+    t_side: float,
+    wall_fraction: float | None = 0.5,
+    wall_minus_offset: float | None = None,
+) -> list[tuple[float, float]]:
+    """Inset every edge of a CCW orthogonal outer polygon inward into its perimeter wall."""
+    m = len(poly)
+    lines: list[tuple[str, float]] = []
+    for i in range(m):
+        x0, y0 = poly[i]
+        x1, y1 = poly[(i + 1) % m]
+        if abs(y1 - y0) <= 1e-6:
+            out_neg_y = x1 > x0
+            t_e = t_y_neg if out_neg_y else t_y_pos
+            d_in = (t_e - wall_minus_offset) if wall_minus_offset is not None else ((wall_fraction or 0.5) * t_e)
+            lines.append(("h", (y0 + d_in) if out_neg_y else (y0 - d_in)))
+        else:
+            out_pos_x = y1 > y0
+            if out_pos_x:
+                t_e = t_x_out if abs(x0 - ox1) < 1e-4 else t_side
+                d_in = (t_e - wall_minus_offset) if wall_minus_offset is not None else ((wall_fraction or 0.5) * t_e)
+                lines.append(("v", x0 - d_in))
+            else:
+                t_e = t_x_in if abs(x0 - ox0) < 1e-4 else t_side
+                d_in = (t_e - wall_minus_offset) if wall_minus_offset is not None else ((wall_fraction or 0.5) * t_e)
+                lines.append(("v", x0 + d_in))
+
+    out_pts: list[tuple[float, float]] = []
+    for i in range(m):
+        k_prev, v_prev = lines[(i - 1) % m]
+        k_cur, v_cur = lines[i]
+        if k_prev == "h" and k_cur == "v":
+            out_pts.append((v_cur, v_prev))
+        elif k_prev == "v" and k_cur == "h":
+            out_pts.append((v_prev, v_cur))
+        else:
+            out_pts.append(poly[i])
+    return out_pts
+
+
 def build_coax_fastener_plan(
     *,
     outer_bounds_xy: tuple[tuple[float, float], tuple[float, float]],
@@ -175,6 +262,8 @@ def build_coax_fastener_plan(
     port_bore_radius_mm: float = 1.25,
     tuning_screw_xy: list[tuple[float, float, float]] | None = None,
     cavity_centers_xy: list[tuple[float, float]] | None = None,
+    outer_polygon_xy: Sequence[tuple[float, float]] | None = None,
+    inner_void_boxes_xy: Sequence[tuple[float, float, float, float]] | None = None,
 ) -> dict[str, Any]:
     """Compute non-colliding perimeter lid bolts, connector flange holes, and RF gasket groove."""
     (ox0, oy0), (ox1, oy1) = outer_bounds_xy
@@ -182,6 +271,7 @@ def build_coax_fastener_plan(
     t_x_out = float(walls.get("t_x_out", 2.0))
     t_y_neg = float(walls.get("t_y_neg", 2.0))
     t_y_pos = float(walls.get("t_y_pos", 2.0))
+    t_side = float(walls.get("t_side", min(t_y_neg, t_y_pos)))
     t_z_bot = float(walls.get("t_z_bot", 2.0))
     t_z_top = float(walls.get("t_z_top", 2.0))
 
@@ -190,8 +280,16 @@ def build_coax_fastener_plan(
     ix0, ix1 = ox0 + t_x_in, ox1 - t_x_out
     iy0, iy1 = oy0 + t_y_neg, oy1 - t_y_pos
 
+    has_stepped_poly = bool(outer_polygon_xy and len(outer_polygon_xy) >= 6)
+    stepped_poly = tuple((float(p[0]), float(p[1])) for p in outer_polygon_xy) if has_stepped_poly else ()  # type: ignore[union-attr]
+    void_boxes = tuple(inner_void_boxes_xy or ())
+
     min_perim_wall = (
-        min(t_x_in, t_x_out, t_y_neg, t_y_pos)
+        (
+            min(t_x_in, t_x_out, t_y_neg, t_y_pos, t_side)
+            if has_stepped_poly
+            else min(t_x_in, t_x_out, t_y_neg, t_y_pos)
+        )
         if split_plane == "XY"
         else min(t_x_in, t_x_out, t_z_bot, t_z_top)
     )
@@ -232,7 +330,90 @@ def build_coax_fastener_plan(
         max_pitch = max(7.0, min(16.0, 0.45 * max(ox1 - ox0, oy1 - oy0)))
         port_clear_dist = r_port_clr + 0.5 * d_nom + 0.50
 
-        if split_plane == "XY":
+        if split_plane == "XY" and has_stepped_poly:
+            z_entry = oz1 if split_side == "+z" else oz0
+            cl_poly = _inset_ccw_ortho_polygon(
+                stepped_poly,
+                ox0=ox0,
+                ox1=ox1,
+                t_x_in=t_x_in,
+                t_x_out=t_x_out,
+                t_y_neg=t_y_neg,
+                t_y_pos=t_y_pos,
+                t_side=t_side,
+                wall_fraction=0.5,
+            )
+            cand_xy: list[tuple[float, float]] = []
+            m_cl = len(cl_poly)
+            for idx_e in range(m_cl):
+                xa, ya = cl_poly[idx_e]
+                xb, yb = cl_poly[(idx_e + 1) % m_cl]
+                seg_len = math.hypot(xb - xa, yb - ya)
+                if seg_len <= 1e-6:
+                    continue
+                n_sub = max(1, int(math.ceil(seg_len / max_pitch)))
+                for s_i in range(n_sub):
+                    frac = s_i / n_sub
+                    cand_xy.append((xa + (xb - xa) * frac, ya + (yb - ya) * frac))
+
+            lig_guard = 0.5 * d_nom + 0.30
+            min_bolt_sep = max(2.2 * d_nom, 0.38 * max_pitch)
+            accepted_xy: list[tuple[float, float]] = []
+            idx_b = 0
+            for bx, by in cand_xy:
+                if not _point_in_poly_2d(bx, by, stepped_poly):
+                    continue
+                if _dist_point_to_poly_edges_2d(bx, by, stepped_poly) < lig_guard - 1e-6:
+                    continue
+                if any(_dist_point_to_aabb_2d(bx, by, vb) < lig_guard - 1e-6 for vb in void_boxes):
+                    continue
+                if any(math.hypot(bx - ax_p, by - ay_p) < min_bolt_sep for ax_p, ay_p in accepted_xy):
+                    continue
+                too_close = False
+                for px, py, _ in ports_list:
+                    w_side = _resolve_port_wall_side(px, py, 0.0, port_face, ox0, ox1, oy0, oy1, oz0)
+                    if w_side in ("-x", "+x"):
+                        w_t_p = t_x_in if w_side == "-x" else t_x_out
+                        if abs(bx - px) <= w_t_p + 0.5 * d_nom and abs(by - py) < port_clear_dist:
+                            too_close = True
+                            break
+                    elif w_side in ("-y", "+y"):
+                        w_t_p = t_y_neg if w_side == "-y" else t_y_pos
+                        if abs(by - py) <= w_t_p + 0.5 * d_nom and abs(bx - px) < port_clear_dist:
+                            too_close = True
+                            break
+                    else:
+                        if math.hypot(bx - px, by - py) < port_clear_dist:
+                            too_close = True
+                            break
+                if too_close:
+                    continue
+                for sx, sy, sr in screws:
+                    if math.hypot(bx - sx, by - sy) < sr + 0.5 * d_nom + 0.40:
+                        too_close = True
+                        break
+                if too_close:
+                    continue
+                accepted_xy.append((bx, by))
+                idx_b += 1
+                lid_bolts.append(
+                    {
+                        "id": f"lid_bolt_{idx_b}",
+                        "spec": b_lbl,
+                        "diameter_mm": d_nom,
+                        "tap_drill_mm": tap_d,
+                        "counterbore_mm": round(2.0 * head_r_safe, 3),
+                        "head_radius_mm": round(head_r_safe, 3),
+                        "head_height_mm": round(head_h_safe, 3),
+                        "axis": "z",
+                        "face": split_side,
+                        "x_mm": round(bx, 3),
+                        "y_mm": round(by, 3),
+                        "z_mm": round(z_entry, 3),
+                        "thread_depth_mm": round(min(3.5 * d_nom, max(2.0, 0.75 * cavity_height_mm)), 2),
+                    }
+                )
+        elif split_plane == "XY":
             x_l = ox0 + 0.5 * t_x_in
             x_r = ox1 - 0.5 * t_x_out
             y_b = oy0 + 0.5 * t_y_neg
@@ -390,21 +571,40 @@ def build_coax_fastener_plan(
 
         for h_idx, (du, dv) in enumerate(flange_pat["offsets_uv_mm"], start=1):
             if w_side in ("-x", "+x"):
-                hx = ox0 if w_side == "-x" else ox1
+                hx = px if has_stepped_poly else (ox0 if w_side == "-x" else ox1)
                 hy, hz = py + du, pz + dv
                 if not ((oy0 + margin <= hy <= oy1 - margin) and (oz0 + margin <= hz <= oz1 - margin)):
                     continue
+                if has_stepped_poly:
+                    probe_x = hx + (0.5 * wall_t if w_side == "-x" else -0.5 * wall_t)
+                    if not (
+                        _point_in_poly_2d(probe_x, hy - margin, stepped_poly)
+                        and _point_in_poly_2d(probe_x, hy + margin, stepped_poly)
+                    ):
+                        continue
                 ax_f = "x"
             elif w_side in ("-y", "+y"):
-                hy = oy0 if w_side == "-y" else oy1
+                hy = py if has_stepped_poly else (oy0 if w_side == "-y" else oy1)
                 hx, hz = px + du, pz + dv
                 if not ((ox0 + margin <= hx <= ox1 - margin) and (oz0 + margin <= hz <= oz1 - margin)):
                     continue
+                if has_stepped_poly:
+                    probe_y = hy + (0.5 * wall_t if w_side == "-y" else -0.5 * wall_t)
+                    if not (
+                        _point_in_poly_2d(hx - margin, probe_y, stepped_poly)
+                        and _point_in_poly_2d(hx + margin, probe_y, stepped_poly)
+                    ):
+                        continue
                 ax_f = "y"
             else:
                 hz = oz0
                 hx, hy = px + du, py + dv
                 if not ((ox0 + margin <= hx <= ox1 - margin) and (oy0 + margin <= hy <= oy1 - margin)):
+                    continue
+                if has_stepped_poly and not (
+                    _point_in_poly_2d(hx, hy, stepped_poly)
+                    and _dist_point_to_poly_edges_2d(hx, hy, stepped_poly) >= margin - 1e-6
+                ):
                     continue
                 ax_f = "z"
 
@@ -503,6 +703,33 @@ def build_coax_fastener_plan(
                 "ligament_to_bolt_mm": round(avail_in - g_out_off, 3),
                 "note": f"导电橡胶/金属簧片密封止口槽 ({g_w:.2f}×{g_d:.2f} mm，内外壁安全余量 ≥0.35 mm)",
             }
+            if has_stepped_poly:
+                g_in_poly = _inset_ccw_ortho_polygon(
+                    stepped_poly,
+                    ox0=ox0,
+                    ox1=ox1,
+                    t_x_in=t_x_in,
+                    t_x_out=t_x_out,
+                    t_y_neg=t_y_neg,
+                    t_y_pos=t_y_pos,
+                    t_side=t_side,
+                    wall_fraction=None,
+                    wall_minus_offset=g_in_off,
+                )
+                g_out_poly = _inset_ccw_ortho_polygon(
+                    stepped_poly,
+                    ox0=ox0,
+                    ox1=ox1,
+                    t_x_in=t_x_in,
+                    t_x_out=t_x_out,
+                    t_y_neg=t_y_neg,
+                    t_y_pos=t_y_pos,
+                    t_side=t_side,
+                    wall_fraction=None,
+                    wall_minus_offset=g_out_off,
+                )
+                gasket_groove["inner_poly_xy"] = tuple((round(x, 3), round(y, 3)) for x, y in g_in_poly)
+                gasket_groove["outer_poly_xy"] = tuple((round(x, 3), round(y, 3)) for x, y in g_out_poly)
 
     return {
         "split_plane": split_plane,
@@ -589,9 +816,14 @@ def emit_coax_fasteners_dxf_plan(canvas: Any, fasteners: dict[str, Any] | None) 
     gg = fasteners.get("gasket_groove")
     if isinstance(gg, dict) and gg.get("enabled") and gg.get("plane") == "XY":
         # Emit explicit inner & outer groove channel walls on CAVITY_WALLS (never HIDDEN!)
+        in_poly = gg.get("inner_poly_xy")
+        out_poly = gg.get("outer_poly_xy")
         in_r = gg.get("inner_rect_xy")
         out_r = gg.get("outer_rect_xy")
-        if in_r and out_r:
+        if in_poly and out_poly:
+            canvas.closed_polyline("CAVITY_WALLS", tuple((float(p[0]), float(p[1])) for p in in_poly))
+            canvas.closed_polyline("CAVITY_WALLS", tuple((float(p[0]), float(p[1])) for p in out_poly))
+        elif in_r and out_r:
             canvas.rect("CAVITY_WALLS", float(in_r[0]), float(in_r[1]), float(in_r[2]), float(in_r[3]))
             canvas.rect("CAVITY_WALLS", float(out_r[0]), float(out_r[1]), float(out_r[2]), float(out_r[3]))
         else:

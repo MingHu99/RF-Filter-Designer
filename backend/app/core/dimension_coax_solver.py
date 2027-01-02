@@ -14,6 +14,8 @@ import numpy as np
 
 from app.core.coax_loading import (
     TopDielectricRingSpec,
+    compute_coaxial_open_end_capacitance_f,
+    compute_coaxial_open_end_fringe_capacitance_f,
     compute_straight_rod_top_capacitance_f,
     resolve_top_dielectric_loading,
 )
@@ -266,19 +268,51 @@ def dimension_coaxial_cavity(
     lambda_mm = (C0 / (f_hz * math.sqrt(er))) * 1e3
     rod_length_mm = lambda_mm * (electrical_length_deg / 360.0)
 
-    # Parallel-plate estimate of tuning gap needed to achieve C_L = cot(theta0)/(w0*Z0)
+    # Exact inversion of unified open-end capacitance C_open(b, a, g) = cot(theta0)/(w0*Z0)
     theta_rad = math.radians(electrical_length_deg)
     c_load_f = (1.0 / math.tan(theta_rad)) / (2.0 * math.pi * f_hz * z0_tem)
     rod_area_m2 = math.pi * ((0.5 * a_mm * 1e-3) ** 2)
-    eps0 = 8.854187817e-12
-    # Include ~1.35x fringing capacitance factor for cylindrical post facing lid
-    raw_gap_mm = (1.35 * eps0 * er * rod_area_m2 / c_load_f) * 1e3
-    if raw_gap_mm >= 0.25:
-        gap_mm = raw_gap_mm
+    rod_perim_m = math.pi * (a_mm * 1e-3)
+    g_min_mm = 0.25
+    g_max_mm = max(2.0 * b_mm, 0.5 * lambda_mm)
+    c_at_gmin = compute_coaxial_open_end_capacitance_f(
+        top_area_m2=rod_area_m2,
+        perimeter_m=rod_perim_m,
+        outer_diameter_mm=b_mm,
+        eff_inner_span_mm=a_mm,
+        gap_mm=g_min_mm,
+        er_bg=er,
+    )
+    c_at_gmax = compute_coaxial_open_end_capacitance_f(
+        top_area_m2=rod_area_m2,
+        perimeter_m=rod_perim_m,
+        outer_diameter_mm=b_mm,
+        eff_inner_span_mm=a_mm,
+        gap_mm=g_max_mm,
+        er_bg=er,
+    )
+    if c_at_gmax < c_load_f < c_at_gmin:
+        gap_mm = float(
+            brentq(
+                lambda g_try: compute_coaxial_open_end_capacitance_f(
+                    top_area_m2=rod_area_m2,
+                    perimeter_m=rod_perim_m,
+                    outer_diameter_mm=b_mm,
+                    eff_inner_span_mm=a_mm,
+                    gap_mm=g_try,
+                    er_bg=er,
+                )
+                - c_load_f,
+                g_min_mm,
+                g_max_mm,
+                xtol=1e-5,
+            )
+        )
     else:
-        # When physical min gap (0.25 mm) clamps C_L below target, re-solve rod_length_mm
-        # via the exact combline eigenmode equation so the returned cavity genuinely resonates at f0.
-        gap_mm = 0.25
+        # When physical min gap (0.25 mm) or infinite-lid open-end Somlo capacitance bounds C_L,
+        # clamp gap_mm and re-solve rod_length_mm via the exact combline eigenmode equation so
+        # the returned cavity genuinely resonates at f0.
+        gap_mm = g_min_mm if c_load_f >= c_at_gmin else min(0.5 * b_mm, g_max_mm)
         l_lo = max(0.25, 0.05 * lambda_mm)
         l_hi = max(l_lo + 1.0, 0.25 * lambda_mm * 1.02)
 
@@ -576,13 +610,24 @@ def _solve_combline_resonance_mhz(
         )
         r_hat = 0.5 * d_hat * 1e-3
         hat_area = (d_hat * 1e-3) ** 2 if is_sq else (math.pi * r_hat * r_hat)
-        # Larger top capacitive flange adds parallel-plate + perimeter fringing capacitance
-        c_load = 1.28 * eps0 * er * hat_area / g_m + _screw_tip_delta_cap(hat_area)
-        # Slight shunt wall capacitance from top-hat rim to cavity wall
+        hat_perim = (4.0 * d_hat * 1e-3) if is_sq else (2.0 * math.pi * r_hat)
+        d_hat_eq = min(outer_diameter_mm * 0.94, 1.18034 * d_hat) if is_sq else d_hat
+        # Unified top-end disk capacitance + finite-thickness rim-to-sidewall shunt loading
+        c_load = (
+            compute_coaxial_open_end_capacitance_f(
+                top_area_m2=hat_area,
+                perimeter_m=hat_perim,
+                outer_diameter_mm=outer_diameter_mm,
+                eff_inner_span_mm=d_hat_eq,
+                gap_mm=gap_mm,
+                er_bg=er,
+            )
+            + _screw_tip_delta_cap(hat_area)
+        )
         r_hat_eff = (0.59017 * d_hat * 1e-3) if is_sq else r_hat
         rim_gap_m = max(0.3e-3, 0.5 * outer_diameter_mm * 1e-3 - r_hat_eff)
         min_hat_t = 0.12 if rod_length_mm < 2.5 else 0.5
-        c_load += 2.0 * math.pi * eps0 * er * (max(top_hat_thickness_mm, min_hat_t) * 1e-3) / math.log(
+        c_load += 1.25 * math.pi * eps0 * er * (max(top_hat_thickness_mm, min_hat_t) * 1e-3) / math.log(
             (r_hat_eff + rim_gap_m) / max(r_hat_eff, 1e-6)
         )
         spur_shift = 1.08
@@ -602,11 +647,22 @@ def _solve_combline_resonance_mhz(
         r_screw = 0.5 * min(tuning_screw_diameter_mm, max(0.08, d_bore - screw_clr)) * 1e-3
         eff_bore_depth = _resolve_hollow_bore_depth_mm(rod_length_mm, hollow_bore_depth_mm, strict=False)
         outer_area = (side_m * side_m) if is_sq else (math.pi * r_outer * r_outer)
+        outer_perim = (4.0 * side_m) if is_sq else (2.0 * math.pi * r_outer)
+        eff_in_span = _effective_coaxial_inner_mm(
+            inner_diameter_mm, outer_diameter_mm, "square" if is_sq else "circular"
+        )
+        s_wall_m = max(1e-6, 0.5 * max(0.02 * outer_diameter_mm, outer_diameter_mm - eff_in_span) * 1e-3)
         bore_area = math.pi * r_bore * r_bore
-        # Annular (or square-minus-circle) top rim capacitance + recessed blind-bore floor fringing
+        # Annular (or square-minus-circle) top rim parallel-plate + unified outer radial fringing + recessed floor
         annulus_area = max(outer_area - bore_area, 0.15 * outer_area)
         g_recess_m = g_m + (eff_bore_depth * 1e-3) * (1.0 + 0.45 * eff_bore_depth / max(d_bore, 0.15))
-        c_load = 1.35 * eps0 * er * annulus_area / g_m + 1.15 * eps0 * er * bore_area / g_recess_m
+        c_outer_fringe = compute_coaxial_open_end_fringe_capacitance_f(
+            perimeter_m=outer_perim,
+            radial_wall_clearance_m=s_wall_m,
+            gap_m=g_m,
+            er_bg=er,
+        )
+        c_load = eps0 * er * annulus_area / g_m + c_outer_fringe + 1.15 * eps0 * er * bore_area / g_recess_m
         # Overlap depth inside open top bore when tuning screw plunges toward/into bore
         if tuning_screw_depth_mm > 0.0:
             overlap_mm = min(
@@ -642,13 +698,13 @@ def _solve_combline_resonance_mhz(
             max(0.12, rod_length_mm - 0.15),
         )
         alpha = min(0.85, max(0.05, h_upper_mm / max(rod_length_mm, 0.25)))
-        # Sidewall capacitive loading of the wider upper SIR section scales with alpha = h_upper / L
+        # Excess sidewall capacitance (C2' - C1')*h_upper = (1 - rz)*c_step_wall over uniform Z1 stem
         rim_gap_m = max(0.5 * (outer_diameter_mm - d_hat_eq) * 1e-3, 0.25e-3)
         c_step_wall = (
             2.0 * math.pi * eps0 * er * (h_upper_mm * 1e-3)
             / max(math.log((r_hat + rim_gap_m) / max(r_hat, 1e-6)), 0.12)
         )
-        step_load_scale = 0.82 + 0.45 * alpha  # ~1.01 at alpha=0.42
+        step_load_scale = 0.82 + 0.45 * alpha  # ~1.01 at alpha=0.42 (HFSS-calibrated 20mm & 49.64 GHz SIR)
         c_load = (
             (1.35 * step_load_scale / rz) * eps0 * er * hat_area / g_m
             + 0.35 * c_step_wall
@@ -688,30 +744,45 @@ def _solve_combline_resonance_mhz(
         # Two vertical Y-wing faces (rod_d × h_upper) facing the close cavity sidewalls at gap_y = 0.5*(cav_w - d_hat)
         gap_y_m = max(0.5 * (outer_diameter_mm - d_hat) * 1e-3, 0.12e-3)
         c_y_wings = 2.0 * eps0 * er * (w_y * 1e-3 * h_upper_mm * 1e-3) / gap_y_m
-        # 3D open-end perimeter fringing capacitance (calibrated vs 50 GHz HFSS 2026.1)
-        c_fringe_top = 0.28 * eps0 * er * hat_perim
-        step_load_scale = max(rz, 0.85 + 0.40 * alpha)
+        c_hat_open = compute_coaxial_open_end_capacitance_f(
+            top_area_m2=hat_area,
+            perimeter_m=hat_perim,
+            outer_diameter_mm=outer_diameter_mm,
+            eff_inner_span_mm=d_hat_eq,
+            gap_mm=gap_mm,
+            er_bg=er,
+        )
+        sir_open_ref = rz + 0.65 * (1.0 - rz)
         c_load = (
-            (1.35 * step_load_scale / rz) * eps0 * er * hat_area / g_m
-            + c_fringe_top
-            + 0.30 * c_step_wall
-            + 0.75 * c_y_wings
+            sir_open_ref * c_hat_open
+            + (1.0 - rz) * (0.50 * c_step_wall + 0.90 * c_y_wings)
             + _screw_tip_delta_cap(hat_area)
         )
         spur_alpha_eff = max(0.35, 1.0 - 1.4 * abs(alpha - 0.48))
         spur_shift = 1.0 + 0.42 * (1.0 - rz) * spur_alpha_eff
     else:
         top_area = (side_m * side_m) if is_sq else (math.pi * a_m * a_m)
-        if resolved_diel is not None and resolved_diel.enabled:
+        if not is_sq:
             c_top_f, _, _ = compute_straight_rod_top_capacitance_f(
                 rod_diameter_mm=inner_diameter_mm,
                 gap_mm=gap_mm,
                 er_bg=er,
                 resolved_diel=resolved_diel,
+                outer_diameter_mm=outer_diameter_mm,
             )
             c_load = c_top_f + _screw_tip_delta_cap(top_area)
         else:
-            c_load = 1.35 * eps0 * er * top_area / g_m + _screw_tip_delta_cap(top_area)
+            sq_perim_m = 4.0 * side_m
+            eff_sq_span_mm = _effective_coaxial_inner_mm(inner_diameter_mm, outer_diameter_mm, "square")
+            c_top_sq = compute_coaxial_open_end_capacitance_f(
+                top_area_m2=top_area,
+                perimeter_m=sq_perim_m,
+                outer_diameter_mm=outer_diameter_mm,
+                eff_inner_span_mm=eff_sq_span_mm,
+                gap_mm=gap_mm,
+                er_bg=er,
+            )
+            c_load = c_top_sq + _screw_tip_delta_cap(top_area)
         spur_shift = 1.0
 
     # Quarter-wave unloaded reference frequency (theta = pi/2)

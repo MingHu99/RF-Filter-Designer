@@ -1776,16 +1776,17 @@ def resolve_cascaded_triplet_layout(
     iris_widths_mm: Sequence[float],
     cross_iris: Sequence[tuple[int, int, float]],
 ) -> tuple[list[int], list[tuple[int, int]]] | None:
-    """Resolve staggered 2-row Cascaded Triplet (CT) layout when all cross-couplings are skip-2 triplets.
+    """Resolve centered-spine Cascaded Triplet (A2-Stepped S-CT) layout for skip-2 triplets.
 
     Returns ``(base_order, apex_entries)`` where:
-      * ``base_order`` lists the 0-based resonator indices along the base row (Y = -0.5*(W+t)),
+      * ``base_order`` lists the 0-based resonator indices along the centered main spine (Y = 0.0),
         always starting with Port 1 (0) and ending with Port 2 (order - 1).
-      * ``apex_entries`` lists ``(apex_res_idx, left_base_col)`` for every triplet middle resonator
-        placed on the staggered +Y row (Y = +0.5*(W+t)), centered over the shared vertical septum
-        between ``base_order[left_base_col]`` and ``base_order[left_base_col + 1]``.
+      * ``apex_entries`` lists ``(apex_res_idx, left_base_col)`` for every triplet middle resonator.
+        The k-th apex (0-based k = 0, 1, ...) is placed at ``Y = (-1)^k * (W + t)`` (+Y for k=0,2,...,
+        -Y for k=1,3,...), centered over the shared vertical X-septum between
+        ``base_order[left_base_col]`` and ``base_order[left_base_col + 1]``.
 
-    Handles arbitrary orders >= 3 (e.g. N=3 single CT, N=4 CT, N=5 vertex-sharing dual-CT,
+    Handles arbitrary orders >= 3 (e.g. N=3/4 single CT, N=5 vertex-sharing 180-deg S-CT,
     N=6/7/8/9 disjoint or vertex-sharing cascaded triplets) with zero overlapping cavities and
     direct shared walls for every main and cross-coupling pair.
     """
@@ -1825,8 +1826,49 @@ def resolve_cascaded_triplet_layout(
     return base_order, apex_entries
 
 
+def resolve_cascaded_triplet_centers_xy(
+    order: int,
+    cavity_width_mm: float,
+    iris_thickness_mm: float,
+    iris_widths_mm: Sequence[float],
+    cross_iris: Sequence[tuple[int, int, float]],
+) -> tuple[list[int], list[tuple[int, int, int]], list[tuple[float, float]]] | None:
+    """Resolve centered-spine (Y = 0) and alternating-apex (+/- (W + t)) XY cavity centers for CT.
+
+    Returns ``(base_order, signed_apex_entries, centers_xy)`` where each entry of
+    ``signed_apex_entries`` is ``(apex_res_idx, left_base_col, sign_y)`` with ``sign_y = (-1)**k``.
+    """
+    res = resolve_cascaded_triplet_layout(order, iris_widths_mm, cross_iris)
+    if res is None:
+        return None
+    base_order, apex_entries = res
+    n = int(order)
+    n_base = len(base_order)
+    w = float(cavity_width_mm)
+    t_sep = float(iris_thickness_mm)
+    inner_len_x = n_base * w + (n_base - 1) * t_sep
+    x_min_in = -0.5 * inner_len_x
+
+    centers_xy: list[tuple[float, float]] = [(0.0, 0.0)] * n
+    col_cx: list[float] = []
+    for col_idx, res_i in enumerate(base_order):
+        cx_c = x_min_in + 0.5 * w + col_idx * (w + t_sep)
+        col_cx.append(cx_c)
+        centers_xy[res_i] = (cx_c, 0.0)
+
+    signed_apex_entries: list[tuple[int, int, int]] = []
+    for k_idx, (apex_res, c_left) in enumerate(apex_entries):
+        sign_y = 1 if (k_idx % 2 == 0) else -1
+        cx_a = 0.5 * (col_cx[c_left] + col_cx[c_left + 1])
+        cy_a = float(sign_y) * (w + t_sep)
+        centers_xy[apex_res] = (cx_a, cy_a)
+        signed_apex_entries.append((apex_res, c_left, sign_y))
+
+    return base_order, signed_apex_entries, centers_xy
+
+
 def is_cascaded_triplet_coax_params(params: CoaxialCavity3DParams) -> bool:
-    """Return True when ``params`` represents a staggered 2-row Cascaded Triplet (CT) filter."""
+    """Return True when ``params`` represents a centered-spine Cascaded Triplet (A2-Stepped S-CT) filter."""
     if str(params.channel_mode) == "open_channel":
         return False
     if is_box_grid_coax_params(params) or is_cul_de_sac_coax_params(params):
@@ -1940,7 +1982,25 @@ def resolve_housing_wall_thicknesses(params: CoaxialCavity3DParams) -> dict[str,
     use_zx_split = resolve_coax_use_zx_split(params)
     port_face = str(params.port_face)
 
-    if use_cul_de_sac or use_ct:
+    if use_ct:
+        ct_lay = resolve_cascaded_triplet_layout(
+            int(params.order), params.iris_widths_mm, params.cross_iris
+        )
+        n_base_w = len(ct_lay[0]) if ct_lay is not None else int(params.order)
+        p2_on_pos_y = bool(
+            ct_lay is not None
+            and any(
+                c_l == n_base_w - 2 and (k_a % 2 == 1)
+                for k_a, (_m_a, c_l) in enumerate(ct_lay[1])
+            )
+        )
+        t_z_top = t_cover
+        t_z_bot = t_port if port_face == "bottom_floor" else t_res
+        t_x_in = t_port if port_face == "end_wall" else t_side
+        t_x_out = t_port if port_face == "end_wall" else t_side
+        t_y_neg = t_port if port_face == "side_wall" else t_side
+        t_y_pos = t_port if (port_face == "side_wall" and p2_on_pos_y) else t_side
+    elif use_cul_de_sac:
         t_z_top = t_cover
         t_z_bot = t_port if port_face == "bottom_floor" else t_res
         t_x_in = t_port if port_face == "end_wall" else t_side

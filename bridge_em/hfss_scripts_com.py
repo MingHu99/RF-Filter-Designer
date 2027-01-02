@@ -1351,8 +1351,9 @@ if is_planar_siw:
         ]
         if not shield_enabled_5:
             lambda_0_5 = 299.792458 / max({f0_ghz:.4f}, 0.1)
-            pad_z_5 = max(5.0 * sub_h_5, min(lambda_0_5 / 4.0, 20.0))
-            pad_lat_5 = max(2.0 * sub_h_5, min(lambda_0_5 / 8.0, 15.0))
+            wp_h_5 = max(5.0 * sub_h_5, min(6.0 * sub_h_5, 0.08 * lambda_0_5))
+            pad_z_5 = max(wp_h_5 + 2.0 * sub_h_5, min(0.12 * lambda_0_5, max(10.5 * sub_h_5, 1.5)))
+            pad_lat_5 = max(4.0 * sub_h_5, min(0.04 * lambda_0_5, 6.0 * sub_h_5))
             ax0_5 = sx0_5 if ("-x" in ported_x_sides) else (sx0_5 - pad_lat_5)
             ax1_5 = sx1_5 if ("+x" in ported_x_sides) else (sx1_5 + pad_lat_5)
             ay0_5 = sy0_5 - pad_lat_5
@@ -1377,18 +1378,22 @@ if is_planar_siw:
                     if not fc_5 or len(fc_5) < 3:
                         continue
                     fx_5, fy_5, fz_5 = float(fc_5[0]), float(fc_5[1]), float(fc_5[2])
-                    if abs(fz_5 - az0_5) <= 1e-3:
-                        continue  # Ground plane bottom
+                    on_bot_air = abs(fz_5 - az0_5) <= 1e-3 and (
+                        fx_5 < sx0_5 - 1e-3 or fx_5 > sx1_5 + 1e-3 or fy_5 < sy0_5 - 1e-3 or fy_5 > sy1_5 + 1e-3
+                    )
+                    if abs(fz_5 - az0_5) <= 1e-3 and not on_bot_air:
+                        continue  # Board bottom ground plane
                     on_neg_x = abs(fx_5 - ax0_5) <= 1e-3
                     on_pos_x = abs(fx_5 - ax1_5) <= 1e-3
                     on_neg_y = abs(fy_5 - ay0_5) <= 1e-3
                     on_pos_y = abs(fy_5 - ay1_5) <= 1e-3
                     on_top_z = abs(fz_5 - az1_5) <= 1e-3
-                    if on_neg_x and "-x" in ported_x_sides and fz_5 <= sub_h_5 + 0.05:
+                    in_board_y = (sy0_5 - 1e-3) <= fy_5 <= (sy1_5 + 1e-3)
+                    if on_neg_x and "-x" in ported_x_sides and in_board_y and fz_5 <= sub_h_5 + 0.05:
                         continue
-                    if on_pos_x and "+x" in ported_x_sides and fz_5 <= sub_h_5 + 0.05:
+                    if on_pos_x and "+x" in ported_x_sides and in_board_y and fz_5 <= sub_h_5 + 0.05:
                         continue
-                    if on_neg_x or on_pos_x or on_neg_y or on_pos_y or on_top_z:
+                    if on_bot_air or on_neg_x or on_pos_x or on_neg_y or on_pos_y or on_top_z:
                         rad_face_ids_5.append(f_obj_5.id)
             except Exception:
                 rad_face_ids_5 = []
@@ -1397,7 +1402,13 @@ if is_planar_siw:
             else:
                 hfss.assign_radiation_boundary_to_objects([air_box_name])
         else:
-            shield_air_h_5 = max(1.0, float(DESIGN.get("shield_air_height_mm") or 6.0))
+            lambda_0_5 = 299.792458 / max({f0_ghz:.4f}, 0.1)
+            _raw_sh_5 = DESIGN.get("shield_air_height_mm")
+            _def_sh_5 = max(8.0 * sub_h_5, min(9.0 * sub_h_5, 0.12 * lambda_0_5))
+            shield_air_h_5 = max(
+                1.0,
+                float(_raw_sh_5) if (_raw_sh_5 is not None and float(_raw_sh_5) > 0.0) else _def_sh_5,
+            )
             hfss.modeler.create_box(
                 origin=[sx0_5, sy0_5, sub_h_5],
                 sizes=[sx1_5 - sx0_5, sy1_5 - sy0_5, shield_air_h_5],

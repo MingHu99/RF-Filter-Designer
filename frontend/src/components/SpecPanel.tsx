@@ -283,11 +283,11 @@ export const SpecPanel = memo(function SpecPanel({
   useDialogFocusTrap(specCollapsed && specPeekOpen, peekDrawerRef, closePeekDrawer)
 
   useEffect(() => {
-    if (!specPeekOpen && editingMaskId !== null) {
+    if (specCollapsed && !specPeekOpen && editingMaskId !== null) {
       setEditingMaskId(null)
       setEditErr(null)
     }
-  }, [specPeekOpen, editingMaskId])
+  }, [specCollapsed, specPeekOpen, editingMaskId])
 
   useEffect(() => {
     setMaskStart(String(Math.round(mapNormalizedOmegaToMhz(spec, 1.45))))

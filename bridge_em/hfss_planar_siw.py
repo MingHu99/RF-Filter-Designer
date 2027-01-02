@@ -19,6 +19,7 @@ Replaces brittle static STEP imports with native AEDT COM modeling scripts suppo
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from bridge_em.geometry_3d import (
@@ -50,6 +51,85 @@ def _adaptive_pass_floor(max_passes: int, max_delta_s: float) -> tuple[int, int]
     if float(max_delta_s) >= 0.035:
         return 2, 1
     return 2, 2
+
+
+def compute_planar_airbox_sizing(
+    sub_h_mm: float,
+    f0_ghz: float,
+    *,
+    shield_enabled: bool = False,
+    shield_air_height_mm: float | None = None,
+) -> dict[str, float]:
+    """Compute Ansys-guideline 3D EM airbox & WavePort dimensions for microstrip/SIW models.
+
+    Follows Ansys HFSS Microstrip Design Guide ratios for quasi-TEM planar structures:
+      * WavePort height (from z=0 ground): ``wp_h = clamp(0.08 * lambda_0, 5h, 6h)``.
+      * Open-air top thickness ``air_pad_z`` above substrate:
+          - Nominal ``~10.5h`` (with ``1.5 mm`` ultra-thin board floor -> ``5.334 mm`` for
+            ``0.508 mm @ 2.4 GHz``), capped at ``0.12 * lambda_0`` against large-box modes,
+            and strictly floored at ``wp_h + 2h`` so WavePorts never touch the ceiling.
+      * Open-air lateral overhang ``air_pad_xy`` on non-port sides (``+/-Y`` and unported ``+/-X``):
+          - ``max(4h, min(0.04 * lambda_0, 6h))`` (``4h..6h``; ``3.048 mm`` at ``0.508 mm @ 2.4 GHz``),
+            keeping 1st-order Radiation boundaries off ``er > 1`` dielectric sidewalls while
+            keeping port planes at ``0 mm`` overhang (exact coplanarity with board & WavePorts).
+      * Metal shield enclosure height ``shield_air_h``:
+          - Explicit ``shield_air_height_mm > 0`` takes priority; otherwise defaults to
+            ``max(8h, min(9h, 0.12 * lambda_0))`` (``8h..9h``) to suppress parasitic TE101 box modes.
+    """
+    h = max(0.05, float(sub_h_mm))
+    lambda0_mm = C0_MM_GHZ / max(float(f0_ghz), 0.1)
+    wp_h_nom = round(max(5.0 * h, min(6.0 * h, 0.08 * lambda0_mm)), 5)
+    wp_clearance_floor = round(wp_h_nom + 2.0 * h, 5)
+    air_pad_z = round(
+        max(
+            wp_clearance_floor,
+            min(0.12 * lambda0_mm, max(10.5 * h, 1.5)),
+        ),
+        5,
+    )
+    air_pad_xy = round(max(4.0 * h, min(0.04 * lambda0_mm, 6.0 * h)), 5)
+    default_shield_h = round(max(8.0 * h, min(9.0 * h, 0.12 * lambda0_mm)), 5)
+    if shield_air_height_mm is not None and float(shield_air_height_mm) > 0.0:
+        shield_air_h = round(float(shield_air_height_mm), 5)
+    else:
+        shield_air_h = default_shield_h
+    active_air_h = shield_air_h if shield_enabled else air_pad_z
+    effective_wp_h = round(min(h + active_air_h - 0.05, wp_h_nom), 5)
+    return {
+        "lambda0_mm": lambda0_mm,
+        "wp_h_mm": effective_wp_h,
+        "wp_h_nominal_mm": wp_h_nom,
+        "air_pad_z_mm": air_pad_z,
+        "air_pad_xy_mm": air_pad_xy,
+        "shield_air_h_mm": shield_air_h,
+        "default_shield_air_h_mm": default_shield_h,
+        "z_top_mm": round(h + active_air_h, 5),
+    }
+
+
+def compute_microstrip_copper_mesh_max_length_mm(
+    f0_ghz: float,
+    er: float,
+    sub_h_mm: float,
+    ref_trace_w_mm: float | None = None,
+) -> float:
+    """Compute balanced Pass-1 ``CopperSurfaceMesh`` ``MaxLength`` (mm) for microstrip top traces.
+
+    Balances two competing 3D FEM requirements across UHF through mmWave:
+      1. Prevents Pass-1 mesh starvation on floating inner resonators (e.g. ``open_loop_2/3``,
+         where HFSS's unseeded ``lambda_d / 3`` default puts only 1 segment per arm) by capping
+         ``MaxLength <= lambda_d / 18`` (>= 4 symmetric segments per ``~lambda_g / 8`` folded arm).
+      2. Avoids 3-4x surface-triangle & substrate-tet blow-up caused by ``MaxLength <= 1.25 * W``
+         (whose rectangle diagonal ``hypot(dx, W) > MaxLength`` forced sub-width transverse/diagonal
+         splitting across every feed line and resonator arm) by keeping ``MaxLength >= 2.2 * W``
+         (single-row strip triangulation, ~3.1x fewer surface triangles at 2.4 GHz RO4350B) and
+         scaling proportionally at ``>= lambda_d / 28`` for large low-frequency UHF boards.
+    """
+    h = max(0.05, float(sub_h_mm))
+    lam_d_mm = (C0_MM_GHZ / max(float(f0_ghz), 0.1)) / math.sqrt(max(float(er), 1.0))
+    ref_w = float(ref_trace_w_mm) if (ref_trace_w_mm is not None and float(ref_trace_w_mm) > 0.05) else max(0.4, 2.0 * h)
+    mesh_len = max(0.15, min(lam_d_mm / 18.0, max(2.2 * ref_w, 4.2 * h, lam_d_mm / 28.0)))
+    return round(mesh_len, 5)
 
 
 def _extract_planar_spec(
@@ -156,10 +236,27 @@ def _extract_planar_spec(
                     )
 
     sub_h_mm = float(meta.get("substrate_height_mm", 0.508))
-    lambda0_mm = C0_MM_GHZ / max(f0_ghz, 0.1)
-    air_pad_z = max(
-        6.0 * sub_h_mm,
-        min(0.35 * lambda0_mm, max(3.5, 0.25 * lambda0_mm)),
+    er_val = float(meta.get("substrate_er", 3.55))
+    shield_enabled = bool(meta.get("shield_enabled", False))
+    raw_shield_h = meta.get("shield_air_height_mm")
+    airbox = compute_planar_airbox_sizing(
+        sub_h_mm,
+        f0_ghz,
+        shield_enabled=shield_enabled,
+        shield_air_height_mm=float(raw_shield_h) if (raw_shield_h is not None and float(raw_shield_h) > 0.0) else None,
+    )
+    port_specs_list = list(meta.get("port_specs") or ())
+    port_ws = [
+        float(p.get("width_mm", 0.0))
+        for p in port_specs_list
+        if isinstance(p, dict) and float(p.get("width_mm", 0.0)) > 0.05
+    ]
+    ref_trace_w_mm = min(port_ws) if port_ws else max(0.4, 2.0 * sub_h_mm)
+    cu_mesh_max_len_mm = compute_microstrip_copper_mesh_max_length_mm(
+        f0_ghz=f0_ghz,
+        er=er_val,
+        sub_h_mm=sub_h_mm,
+        ref_trace_w_mm=ref_trace_w_mm,
     )
 
     return {
@@ -181,7 +278,7 @@ def _extract_planar_spec(
         "com_prog_id": str(com_prog_id or "Ansoft.ElectronicsDesktop"),
         "com_lock_path": str(com_lock_path or ""),
         "substrate_preset": str(meta.get("substrate_preset", "custom")),
-        "er": float(meta.get("substrate_er", 3.55)),
+        "er": er_val,
         "tan_d": float(meta.get("substrate_tan_d", 0.0027)),
         "sub_h_mm": sub_h_mm,
         "cu_t_mm": float(meta.get("copper_thickness_mm", 0.0175)),
@@ -191,9 +288,12 @@ def _extract_planar_spec(
         "board_y0": round(float(by0), 5),
         "board_x1": round(float(bx1), 5),
         "board_y1": round(float(by1), 5),
-        "air_pad_z_mm": round(air_pad_z, 4),
-        "shield_enabled": bool(meta.get("shield_enabled", False)),
-        "shield_air_h_mm": float(meta.get("shield_air_height_mm") or air_pad_z),
+        "air_pad_z_mm": airbox["air_pad_z_mm"],
+        "air_pad_xy_mm": airbox["air_pad_xy_mm"],
+        "wp_h_mm": airbox["wp_h_mm"],
+        "cu_mesh_max_len_mm": cu_mesh_max_len_mm,
+        "shield_enabled": shield_enabled,
+        "shield_air_h_mm": airbox["shield_air_h_mm"],
         "cavity_shape": str(meta.get("cavity_shape", "")),
         "layout": str(meta.get("layout", "inline")),
         "feed_type": str(meta.get("feed_type", "microstrip")),
@@ -203,7 +303,7 @@ def _extract_planar_spec(
         "iris_apertures": list(meta.get("iris_apertures") or ()),
         "via_diameter_mm": float(meta.get("via_diameter_mm", 0.30)),
         "via_pitch_mm": float(meta.get("via_pitch_mm", 0.55)),
-        "port_specs": list(meta.get("port_specs") or ()),
+        "port_specs": port_specs_list,
         "probe_specs": list(meta.get("probe_specs") or ()),
         "copper_polys": copper_polys,
         "slot_polys": slot_polys,
@@ -284,10 +384,10 @@ def build_native_planar_or_siw_hfss_script(
     else:
         sweep_lines.extend(
             [
-                '        "InterpTolerance:=", 0.5,',
+                '        "InterpTolerance:=", 0.1,',
                 '        "InterpMaxSolns:=", 250,',
-                '        "InterpMinSolns:=", 0,',
-                '        "InterpMinSubranges:=", 1,',
+                '        "InterpMinSolns:=", 12,',
+                '        "InterpMinSubranges:=", 2,',
             ]
         )
     sweep_block = "\n".join(sweep_lines)
@@ -881,6 +981,35 @@ def build_native_planar_siw(oDesktop, oProject):
     cu_sheet_objs = [gnd_sheet] + ([top_master] if top_master else [])
     _assign_finite_cu(oBoundary, "Copper_Rough_Cond", cu_sheet_objs, rq_um)
 
+    # Seed symmetric initial surface mesh on microstrip top copper traces so floating inner
+    # high-Q resonators (e.g. open_loop_2/3) never suffer Pass-1 adaptive mesh starvation!
+    if top_master and kind != "siw_cavity":
+        try:
+            oMesh = oDesign.GetModule("MeshSetup")
+            if hasattr(oMesh, "AssignLengthOp"):
+                _lam_d_mm = (299.792458 / max(float(CFG["f0_ghz"]), 0.1)) / math.sqrt(max(float(CFG["er"]), 1.0))
+                _port_ws = [
+                    float(_p.get("width_mm", 0.0))
+                    for _p in (CFG.get("port_specs") or [])
+                    if float(_p.get("width_mm", 0.0)) > 0.05
+                ]
+                _ref_w = min(_port_ws) if _port_ws else max(0.4, 2.0 * sub_h)
+                _cu_mesh_len = float(
+                    CFG.get("cu_mesh_max_len_mm")
+                    or max(0.15, min(_lam_d_mm / 18.0, max(2.2 * _ref_w, 4.2 * sub_h, _lam_d_mm / 28.0)))
+                )
+                oMesh.AssignLengthOp([
+                    "NAME:CopperSurfaceMesh",
+                    "RefineInside:=", False,
+                    "Enabled:=", True,
+                    "Objects:=", [top_master],
+                    "RestrictElem:=", False,
+                    "RestrictLength:=", True,
+                    "MaxLength:=", "%.4fmm" % _cu_mesh_len,
+                ])
+        except Exception:
+            pass
+
     # 3. SIW Equivalent Solid-Wall Mode (Stage-1 coarse ASM) OR Discrete Metalized Via Fence (Stage-2 fine!)
     metal_solids = []
     if kind == "siw_cavity" and CFG["equivalent_wall_mode"] and CFG["cavities"]:
@@ -908,17 +1037,19 @@ def build_native_planar_siw(oDesktop, oProject):
 
     # 4. Non-overlapping Upper/Surrounding Airbox:
     # - Shielded mode: tightly spans board [bx0..bx1] x [by0..by1] x [sub_h..sub_h+air_h]
-    # - Open-air mode: pad laterally by >= max(2*sub_h, lambda_0/8) on +/-Y and non-port +/-X
+    # - Open-air mode: pad laterally by 4h..6h on +/-Y and non-port +/-X (0 mm on port planes)
     #   and wrap z=0..sub_h+air_h (carving Substrate out) so 1st-order Radiation never sits flush on er>1 sidewalls!
     pre_port_sides_x = set()
     if not CFG["probe_specs"]:
         for _ps0 in CFG["port_specs"]:
-            pre_port_sides_x.add(str(_ps0.get("side", "-x")))
+            _side0 = str(_ps0.get("side", "-x"))
+            if _side0 in ("-x", "+x"):
+                pre_port_sides_x.add(_side0)
     if CFG["shield_enabled"]:
         ax0, ax1, ay0, ay1 = bx0, bx1, by0, by1
     else:
         lam0_mm = 299.792458 / max(float(CFG["f0_ghz"]), 0.1)
-        pad_lat = max(2.0 * sub_h, min(0.125 * lam0_mm, 15.0))
+        pad_lat = float(CFG.get("air_pad_xy_mm") or max(4.0 * sub_h, min(0.04 * lam0_mm, 6.0 * sub_h)))
         ax0 = bx0 if ("-x" in pre_port_sides_x) else (bx0 - pad_lat)
         ax1 = bx1 if ("+x" in pre_port_sides_x) else (bx1 + pad_lat)
         ay0 = by0 - pad_lat
@@ -1049,9 +1180,17 @@ def build_native_planar_siw(oDesktop, oProject):
             deemb_mm = float(ps.get("deembed_mm", 0.0))
             side_s = str(ps.get("side", "-x"))
             port_sides_x.add(side_s)
-            # Textbook HFSS microstrip WavePort box: width >= max(5W, W + 6h), height >= 6h
+            # Textbook HFSS microstrip WavePort box: width >= max(5W, W + 6h), height 5h..6h
+            lam0_wp = 299.792458 / max(float(CFG["f0_ghz"]), 0.1)
+            wp_h_nom = float(CFG.get("wp_h_mm") or max(5.0 * sub_h, min(6.0 * sub_h, 0.08 * lam0_wp)))
+            wp_h = min(sub_h + air_h - 0.05, wp_h_nom)
             wp_w = min(bdy - 0.1, max(5.0 * pw_trace, pw_trace + 6.0 * sub_h))
-            wp_h = min(sub_h + air_h - 0.05, max(6.0 * sub_h, 5.0 * sub_h + 0.5))
+            for _j_ps, _other_ps in enumerate(CFG["port_specs"], start=1):
+                if _j_ps != idx_p and str(_other_ps.get("side", "-x")) == side_s:
+                    _dy_ps = abs(py_c - float(_other_ps["y_center"]))
+                    if _dy_ps > 0.2:
+                        wp_w = min(wp_w, _dy_ps - 0.2)
+            wp_w = max(min(bdy - 0.1, pw_trace + 0.2), wp_w)
             py0 = max(by0 + 0.05, py_c - 0.5 * wp_w)
             py1 = min(by1 - 0.05, py_c + 0.5 * wp_w)
             pface = "PortFace_%d" % idx_p
